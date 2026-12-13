@@ -121,7 +121,9 @@ pub async fn install(
     match source {
         Source::Modrinth => install_modrinth(launcher, config, project_id, reporter).await,
         Source::CurseForge => curseforge::install_mod(launcher, config, project_id, reporter).await,
-        Source::Ftb => bail!("FTB only hosts modpacks"),
+        Source::Ftb | Source::AtLauncher | Source::Technic => {
+            bail!("{source} only hosts modpacks")
+        }
     }
 }
 

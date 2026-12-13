@@ -11,6 +11,7 @@ pub const APP_CONTACT: &str = "github.com/windtf/baleya";
 /// An expected file hash, used to verify downloads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hash {
+    Md5(String),
     Sha1(String),
     Sha256(String),
     Sha512(String),
@@ -19,6 +20,7 @@ pub enum Hash {
 impl Hash {
     fn hasher(&self) -> Hasher {
         match self {
+            Hash::Md5(_) => Hasher::Md5(md5::Md5::new()),
             Hash::Sha1(_) => Hasher::Sha1(sha1::Sha1::new()),
             Hash::Sha256(_) => Hasher::Sha256(sha2::Sha256::new()),
             Hash::Sha512(_) => Hasher::Sha512(sha2::Sha512::new()),
@@ -27,12 +29,13 @@ impl Hash {
 
     fn expected(&self) -> &str {
         match self {
-            Hash::Sha1(h) | Hash::Sha256(h) | Hash::Sha512(h) => h,
+            Hash::Md5(h) | Hash::Sha1(h) | Hash::Sha256(h) | Hash::Sha512(h) => h,
         }
     }
 }
 
 enum Hasher {
+    Md5(md5::Md5),
     Sha1(sha1::Sha1),
     Sha256(sha2::Sha256),
     Sha512(sha2::Sha512),
@@ -41,6 +44,7 @@ enum Hasher {
 impl Hasher {
     fn update(&mut self, data: &[u8]) {
         match self {
+            Hasher::Md5(h) => h.update(data),
             Hasher::Sha1(h) => h.update(data),
             Hasher::Sha256(h) => h.update(data),
             Hasher::Sha512(h) => h.update(data),
@@ -49,6 +53,7 @@ impl Hasher {
 
     fn finish(self) -> String {
         match self {
+            Hasher::Md5(h) => hex::encode(h.finalize()),
             Hasher::Sha1(h) => hex::encode(h.finalize()),
             Hasher::Sha256(h) => hex::encode(h.finalize()),
             Hasher::Sha512(h) => hex::encode(h.finalize()),

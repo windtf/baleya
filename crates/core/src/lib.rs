@@ -6,6 +6,7 @@
 //! the resulting server as a child process. The GUI and the CLI are thin layers
 //! on top of [`Launcher`].
 
+pub mod atlauncher;
 pub mod curseforge;
 pub mod eula;
 pub mod ftb;
@@ -23,6 +24,7 @@ pub mod progress;
 pub mod properties;
 pub mod runner;
 pub mod source;
+pub mod technic;
 pub mod util;
 
 use std::sync::Arc;

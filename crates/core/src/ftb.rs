@@ -420,6 +420,7 @@ fn plan_files(files: &[File]) -> Result<(Vec<PlanFile>, Vec<ManualDownload>)> {
                 file_name: file.name.clone(),
                 page_url,
                 path,
+                sha1: (!file.sha1.is_empty()).then(|| file.sha1.to_lowercase()),
             });
             continue;
         }

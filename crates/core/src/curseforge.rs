@@ -570,10 +570,10 @@ pub async fn plan_from_zip(
         loader,
         loader_version,
         files,
-        overrides: vec![Overrides {
-            archive: archive.to_path_buf(),
-            folders: vec![format!("{}/", manifest.overrides.trim_end_matches('/'))],
-        }],
+        overrides: vec![Overrides::new(
+            archive,
+            vec![format!("{}/", manifest.overrides.trim_end_matches('/'))],
+        )],
         manual,
         link,
         icon_url,
@@ -621,6 +621,7 @@ fn plan_files(
                     |p| p.file_page(file.id),
                 ),
                 path,
+                sha1: file.sha1(),
             });
             continue;
         };
@@ -715,14 +716,17 @@ pub async fn install_mod(
                 project.name, config.loader, config.game_version
             )
         })?;
-        let url = file.download_url.clone().with_context(|| {
-            format!(
-                "{}'s author does not allow other apps to download it. Download it from {} \
-                 and put it in the server's mods folder.",
-                project.name,
-                project.file_page(file.id)
-            )
-        })?;
+        let url = match file.download_url.clone() {
+            Some(url) => url,
+            None => modrinth_copy(launcher, &file).await.with_context(|| {
+                format!(
+                    "{}'s author does not allow other apps to download it. Download it from \
+                     {} and put it in the server's mods folder.",
+                    project.name,
+                    project.file_page(file.id)
+                )
+            })?,
+        };
         let dest = crate::util::safe_join(&mods_dir, &file.file_name)
             .with_context(|| format!("unsafe file name {}", file.file_name))?;
         let message = format!("Downloading {}", project.name);
@@ -748,6 +752,17 @@ pub async fn install_mod(
     }
     progress::step(reporter, "Done");
     Ok(installed)
+}
+
+/// The link to the same file on Modrinth, for a file CurseForge will not
+/// let Baleya download.
+async fn modrinth_copy(launcher: &Launcher, file: &CfFile) -> Option<String> {
+    let sha1 = file.sha1()?;
+    let found = crate::modrinth::files_by_sha1(launcher, vec![sha1.clone()])
+        .await
+        .map_err(|e| tracing::warn!("could not ask Modrinth for {}: {e:#}", file.file_name))
+        .ok()?;
+    found.get(&sha1).map(|f| f.url.clone())
 }
 
 #[cfg(test)]

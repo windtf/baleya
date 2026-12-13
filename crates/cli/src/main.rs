@@ -47,7 +47,7 @@ enum Command {
         accept_eula: bool,
     },
     /// Create a server from a modpack: an .mrpack or CurseForge .zip file, or
-    /// a modpack version from Modrinth, CurseForge or FTB.
+    /// a modpack version from Modrinth, CurseForge, FTB, ATLauncher or Technic.
     Modpack {
         #[arg(long, default_value = "modrinth", value_parser = parse_source)]
         source: Source,
@@ -123,7 +123,9 @@ fn reporter() -> Reporter {
 }
 
 fn parse_source(s: &str) -> Result<Source, String> {
-    Source::from_id(s).ok_or_else(|| format!("unknown source {s}; use modrinth, curseforge or ftb"))
+    Source::from_id(s).ok_or_else(|| {
+        format!("unknown source {s}; use modrinth, curseforge, ftb, atlauncher or technic")
+    })
 }
 
 fn parse_loader(s: &str) -> Result<Loader> {

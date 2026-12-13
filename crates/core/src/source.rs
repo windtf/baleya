@@ -1,10 +1,11 @@
-//! The places Baleya finds mods and modpacks: Modrinth, CurseForge and FTB.
+//! The places Baleya finds mods and modpacks: Modrinth, CurseForge, FTB,
+//! ATLauncher and Technic.
 //!
 //! Every source returns the same types, so the UI treats them alike. Each
 //! source lives in its own module; the functions here pick the right one.
 
 use crate::loader::Loader;
-use crate::{Launcher, curseforge, ftb, modrinth};
+use crate::{Launcher, atlauncher, curseforge, ftb, modrinth, technic};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -16,16 +17,27 @@ pub enum Source {
     Modrinth,
     CurseForge,
     Ftb,
+    #[serde(rename = "atlauncher")]
+    AtLauncher,
+    Technic,
 }
 
 impl Source {
-    pub const ALL: [Source; 3] = [Source::Modrinth, Source::CurseForge, Source::Ftb];
+    pub const ALL: [Source; 5] = [
+        Source::Modrinth,
+        Source::CurseForge,
+        Source::Ftb,
+        Source::AtLauncher,
+        Source::Technic,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Source::Modrinth => "Modrinth",
             Source::CurseForge => "CurseForge",
             Source::Ftb => "FTB",
+            Source::AtLauncher => "ATLauncher",
+            Source::Technic => "Technic",
         }
     }
 
@@ -34,6 +46,8 @@ impl Source {
             Source::Modrinth => "modrinth",
             Source::CurseForge => "curseforge",
             Source::Ftb => "ftb",
+            Source::AtLauncher => "atlauncher",
+            Source::Technic => "technic",
         }
     }
 
@@ -41,9 +55,10 @@ impl Source {
         Self::ALL.into_iter().find(|s| s.id() == id)
     }
 
-    /// FTB only hosts modpacks; the others host mods too.
+    /// Modrinth and CurseForge host mods and modpacks; the others only
+    /// modpacks.
     pub fn has(self, kind: ProjectKind) -> bool {
-        !(self == Source::Ftb && kind == ProjectKind::Mod)
+        kind == ProjectKind::Modpack || matches!(self, Source::Modrinth | Source::CurseForge)
     }
 
     /// The sources that host `kind`.
@@ -129,6 +144,8 @@ pub async fn search(
         Source::Modrinth => modrinth::search(launcher, query).await,
         Source::CurseForge => curseforge::search(launcher, query).await,
         Source::Ftb => ftb::search(launcher, query).await,
+        Source::AtLauncher => atlauncher::search(launcher, query).await,
+        Source::Technic => technic::search(launcher, query).await,
     }
 }
 
@@ -142,5 +159,7 @@ pub async fn modpack_versions(
         Source::Modrinth => modrinth::modpack_versions(launcher, project_id).await,
         Source::CurseForge => curseforge::modpack_versions(launcher, project_id).await,
         Source::Ftb => ftb::modpack_versions(launcher, project_id).await,
+        Source::AtLauncher => atlauncher::modpack_versions(launcher, project_id).await,
+        Source::Technic => technic::modpack_versions(launcher, project_id).await,
     }
 }

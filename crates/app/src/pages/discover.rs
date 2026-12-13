@@ -238,13 +238,15 @@ impl DiscoverPage {
                             .gap_2()
                             .items_baseline()
                             .child(div().font_semibold().truncate().child(hit.title.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .flex_none()
-                                    .child(format!("by {}", hit.author)),
-                            ),
+                            .when(!hit.author.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .flex_none()
+                                        .child(format!("by {}", hit.author)),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -259,13 +261,16 @@ impl DiscoverPage {
                             .pt_1()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(Icon::new(Lucide::Download).xsmall())
-                                    .child(format::downloads(hit.downloads)),
-                            )
+                            // ATLauncher has no download counts.
+                            .when(hit.downloads > 0, |this| {
+                                this.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(Icon::new(Lucide::Download).xsmall())
+                                        .child(format::downloads(hit.downloads)),
+                                )
+                            })
                             .when(!hit.categories.is_empty(), |this| {
                                 this.child(hit.categories.join(", "))
                             }),
@@ -349,18 +354,20 @@ impl Render for DiscoverPage {
             .gap_4()
             .child(widgets::page_header(title, Some(subtitle.into()), back, cx))
             .child(
+                h_flex().child(
+                    TabBar::new("source")
+                        .segmented()
+                        .selected_index(source_index)
+                        .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                            this.source = Source::hosting(this.kind())[*index];
+                            this.search(false, cx);
+                        }))
+                        .children(sources.iter().map(|s| Tab::new().label(s.name()))),
+                ),
+            )
+            .child(
                 h_flex()
                     .gap_3()
-                    .child(
-                        TabBar::new("source")
-                            .segmented()
-                            .selected_index(source_index)
-                            .on_click(cx.listener(move |this, index: &usize, _, cx| {
-                                this.source = Source::hosting(this.kind())[*index];
-                                this.search(false, cx);
-                            }))
-                            .children(sources.iter().map(|s| Tab::new().label(s.name()))),
-                    )
                     .child(
                         div().flex_1().child(
                             Input::new(&self.query)
@@ -483,13 +490,16 @@ impl ModpackForm {
                         let labels: Vec<SharedString> = versions
                             .iter()
                             .map(|v| {
-                                format!(
-                                    "{} · {} {}",
-                                    v.version_number,
-                                    v.loaders.join(", "),
-                                    v.game_versions.join(", ")
-                                )
-                                .into()
+                                let target = [v.loaders.join(", "), v.game_versions.join(", ")]
+                                    .into_iter()
+                                    .filter(|s| !s.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                if target.is_empty() {
+                                    v.version_number.clone().into()
+                                } else {
+                                    format!("{} · {target}", v.version_number).into()
+                                }
                             })
                             .collect();
                         let selected = (!versions.is_empty()).then(IndexPath::default);

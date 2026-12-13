@@ -129,3 +129,44 @@ pub async fn modpack_versions(launcher: &Launcher, project_id: &str) -> Result<V
         })
         .collect())
 }
+
+/// A file on Modrinth found by its hash.
+#[derive(Clone, Debug)]
+pub struct HashedFile {
+    pub url: String,
+    pub project_id: String,
+    pub version_id: String,
+    pub version_number: String,
+}
+
+/// Looks files up on Modrinth by sha1. A file another site will not let
+/// Baleya download is often on Modrinth too; a matching hash means the same
+/// bytes, so it can come from there instead.
+pub async fn files_by_sha1(
+    launcher: &Launcher,
+    hashes: Vec<String>,
+) -> Result<std::collections::HashMap<String, HashedFile>> {
+    if hashes.is_empty() {
+        return Ok(Default::default());
+    }
+    let versions = launcher
+        .modrinth()
+        .version_get_from_multiple_hashes(hashes)
+        .await?;
+    Ok(versions
+        .into_iter()
+        .filter_map(|(hash, version)| {
+            let file = version
+                .files
+                .iter()
+                .find(|f| f.hashes.sha1.eq_ignore_ascii_case(&hash))?;
+            let found = HashedFile {
+                url: file.url.to_string(),
+                project_id: version.project_id.clone(),
+                version_id: version.id.clone(),
+                version_number: version.version_number.clone(),
+            };
+            Some((hash, found))
+        })
+        .collect())
+}

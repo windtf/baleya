@@ -1,5 +1,6 @@
 //! Baleya: a desktop launcher for modded Minecraft servers.
 
+mod appearance;
 mod assets;
 mod format;
 mod icons;

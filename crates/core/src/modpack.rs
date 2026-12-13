@@ -17,7 +17,7 @@ use crate::loader::Loader;
 use crate::progress::{self, Reporter};
 use crate::source::Source;
 use crate::util::safe_join;
-use crate::{Launcher, curseforge, ftb, mods};
+use crate::{Launcher, atlauncher, curseforge, ftb, modrinth, mods, technic};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -61,8 +61,27 @@ pub struct PlanFile {
 #[derive(Clone, Debug)]
 pub struct Overrides {
     pub archive: PathBuf,
-    /// Each ends with `/`.
+    /// Each is empty (the whole archive) or ends with `/`.
     pub folders: Vec<String>,
+    /// Where in the server to copy them: empty for the server folder itself,
+    /// or a folder ending with `/`, like `mods/`.
+    pub target: String,
+    /// Set for a ready-made server pack. Skips the files that start a server
+    /// (jars and scripts at the top, and `libraries/`): Baleya installs and
+    /// starts the server itself.
+    pub skip_launch_files: bool,
+}
+
+impl Overrides {
+    /// Copies the given folders to the server folder.
+    pub fn new(archive: impl Into<PathBuf>, folders: Vec<String>) -> Self {
+        Overrides {
+            archive: archive.into(),
+            folders,
+            target: String::new(),
+            skip_launch_files: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -122,7 +141,8 @@ pub async fn install(
     reporter: &Reporter,
 ) -> Result<ServerConfig> {
     progress::step(reporter, "Looking up the modpack");
-    let plan = plan(launcher, &request.source, reporter).await?;
+    let mut plan = plan(launcher, &request.source, reporter).await?;
+    fetch_manual_from_modrinth(launcher, &mut plan).await;
     let new = NewServer {
         name: request.name.clone().unwrap_or_else(|| plan.name.clone()),
         game_version: plan.game_version.clone(),
@@ -193,8 +213,53 @@ async fn plan(
                 curseforge::plan(launcher, project_id, version_id, reporter).await
             }
             Source::Ftb => ftb::plan(launcher, project_id, version_id, reporter).await,
+            Source::AtLauncher => {
+                atlauncher::plan(launcher, project_id, version_id, reporter).await
+            }
+            Source::Technic => technic::plan(launcher, project_id, version_id, reporter).await,
         },
     }
+}
+
+/// Some authors do not let other apps download their files from CurseForge,
+/// so the user has to fetch those by hand. Many of the same files are on
+/// Modrinth, which does allow it: a file with the same sha1 is the same file.
+/// Moves every such file from the hand-download list to the download list.
+async fn fetch_manual_from_modrinth(launcher: &Launcher, plan: &mut PackPlan) {
+    let hashes: Vec<String> = plan.manual.iter().filter_map(|m| m.sha1.clone()).collect();
+    if hashes.is_empty() {
+        return;
+    }
+    let found = match modrinth::files_by_sha1(launcher, hashes).await {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::warn!("could not look for hand downloads on Modrinth: {error:#}");
+            return;
+        }
+    };
+    plan.manual.retain(|m| {
+        let Some(file) = m.sha1.as_ref().and_then(|h| found.get(h)) else {
+            return true;
+        };
+        tracing::info!("downloading {} from Modrinth instead", m.file_name);
+        plan.files.push(PlanFile {
+            path: m.path.clone(),
+            urls: vec![file.url.clone()],
+            hash: m.sha1.clone().map(Hash::Sha1),
+            sha1: m.sha1.clone(),
+            server: ServerSide::Unknown,
+            meta: Some(ModMeta {
+                source: Source::Modrinth,
+                project_id: Some(file.project_id.clone()),
+                version_id: Some(file.version_id.clone()),
+                title: m.title.clone(),
+                version_number: Some(file.version_number.clone()),
+                icon_url: None,
+                from_modpack: false,
+            }),
+        });
+        false
+    });
 }
 
 /// Downloads the files a server needs. Returns the files it kept.
@@ -245,6 +310,19 @@ const CLIENT_FOLDERS: [&str; 4] = [
 
 fn is_client_path(path: &str) -> bool {
     CLIENT_FOLDERS.iter().any(|folder| path.starts_with(folder))
+}
+
+/// Files in a ready-made server pack that install or start the server.
+fn is_launch_file(path: &str) -> bool {
+    if path.starts_with("libraries/") {
+        return true;
+    }
+    let top_level = !path.trim_end_matches('/').contains('/');
+    let lower = path.to_ascii_lowercase();
+    top_level
+        && [".jar", ".sh", ".bat", ".cmd", ".command", ".ps1"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
 }
 
 /// Drops files of unknown server support that Modrinth says are client-only.
@@ -336,10 +414,14 @@ fn extract(overrides: &Overrides, dir: &Path) -> Result<()> {
             let Some(relative) = name.strip_prefix(prefix.as_str()) else {
                 continue;
             };
-            if relative.is_empty() {
+            let relative = format!("{}{relative}", overrides.target);
+            if relative.is_empty()
+                || is_client_path(&relative)
+                || (overrides.skip_launch_files && is_launch_file(&relative))
+            {
                 continue;
             }
-            let dest = safe_join(dir, relative)
+            let dest = safe_join(dir, &relative)
                 .with_context(|| format!("the modpack has an unsafe path: {name}"))?;
             if entry.is_dir() {
                 std::fs::create_dir_all(&dest)?;
@@ -504,10 +586,10 @@ fn mrpack_plan(
             .into_iter()
             .map(PackFile::into_plan_file)
             .collect(),
-        overrides: vec![Overrides {
-            archive: archive.to_path_buf(),
-            folders: vec!["overrides/".into(), "server-overrides/".into()],
-        }],
+        overrides: vec![Overrides::new(
+            archive,
+            vec!["overrides/".into(), "server-overrides/".into()],
+        )],
         manual: Vec::new(),
         link,
         icon_url,

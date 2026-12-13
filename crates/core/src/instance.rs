@@ -80,6 +80,9 @@ pub struct ManualDownload {
     pub page_url: String,
     /// Where it goes, relative to the server folder (`mods/x.jar`).
     pub path: String,
+    /// Used to find the same file elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha1: Option<String>,
 }
 
 impl ManualDownload {

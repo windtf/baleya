@@ -1,6 +1,7 @@
 //! The window's root view: navigation sidebar on the left, the current page on
 //! the right.
 
+use crate::appearance::{self, Appearance};
 use crate::pages::{discover::DiscoverPage, server::ServerPage, servers};
 use crate::state::{AppState, Page, RunStatus};
 use crate::widgets;
@@ -18,6 +19,7 @@ use gpui_kit::*;
 
 pub struct Workspace {
     state: Entity<AppState>,
+    appearance: Appearance,
     server_page: Option<Entity<ServerPage>>,
     discover: Option<Entity<DiscoverPage>>,
     _subscriptions: Vec<Subscription>,
@@ -44,11 +46,20 @@ impl Workspace {
                 true
             }
         });
+        let appearance = appearance::load(state.read(cx).launcher().dirs().root());
+        appearance.apply(window, cx);
+        // Follow the system when it switches between light and dark.
+        let follow = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.appearance == Appearance::System {
+                this.appearance.apply(window, cx);
+            }
+        });
         let mut this = Self {
             state,
+            appearance,
             server_page: None,
             discover: None,
-            _subscriptions: vec![observe],
+            _subscriptions: vec![observe, follow],
         };
         this.sync_page(window, cx);
         this
@@ -85,6 +96,7 @@ impl Workspace {
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme_button = self.theme_button(cx);
         let state = self.state.read(cx);
         let page = state.page.clone();
         let nav = |label: &'static str, icon: Lucide, target: Page, state: &Entity<AppState>| {
@@ -127,6 +139,7 @@ impl Workspace {
             .header(
                 SidebarHeader::new().child(
                     h_flex()
+                        .w_full()
                         .gap_2()
                         .items_center()
                         .child(
@@ -140,7 +153,8 @@ impl Workspace {
                                 .justify_center()
                                 .child(Icon::new(Lucide::Blocks).small()),
                         )
-                        .child(div().font_semibold().child("Baleya")),
+                        .child(div().flex_1().font_semibold().child("Baleya"))
+                        .child(theme_button),
                 ),
             )
             .child(
@@ -158,6 +172,29 @@ impl Workspace {
                 this.child(SidebarGroup::new("Your servers").child(servers))
             })
             .footer(SidebarFooter::new().child(self.jobs_panel(jobs, cx)))
+    }
+
+    /// Cycles the theme: same as system, light, dark.
+    fn theme_button(&self, cx: &mut Context<Self>) -> Button {
+        let icon = match self.appearance {
+            Appearance::System => Lucide::SunMoon,
+            Appearance::Light => Lucide::Sun,
+            Appearance::Dark => Lucide::Moon,
+        };
+        Button::new("theme")
+            .ghost()
+            .small()
+            .icon(Icon::new(icon))
+            .tooltip(self.appearance.label())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.appearance = this.appearance.next();
+                this.appearance.apply(window, cx);
+                appearance::save(
+                    this.state.read(cx).launcher().dirs().root(),
+                    this.appearance,
+                );
+                cx.notify();
+            }))
     }
 
     fn jobs_panel(&self, jobs: Vec<crate::state::Job>, cx: &mut Context<Self>) -> impl IntoElement {

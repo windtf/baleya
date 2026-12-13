@@ -15,10 +15,15 @@ it is copied from the Modrinth App, which is GPL-licensed.
 
 - **Create a server** for Vanilla, Fabric, Quilt, Forge or NeoForge, on any
   Minecraft release, including the 2026 versions (26.x).
-- **Create a server from a modpack** from **Modrinth, CurseForge or FTB**, or
-  import a Modrinth `.mrpack` or CurseForge `.zip`. Client-only mods are
-  skipped. Files whose authors forbid app downloads are listed on the Mods tab
-  with links, to download by hand (as Prism Launcher does).
+- **Create a server from a modpack** from **Modrinth, CurseForge, FTB,
+  ATLauncher or Technic**, or import a Modrinth `.mrpack` or CurseForge `.zip`.
+  Client-only mods are skipped.
+- **Fewer hand downloads.** Some authors forbid apps from downloading their
+  files from CurseForge. Baleya looks each such file up on Modrinth by its sha1
+  and, if the same file is there, downloads it from Modrinth instead. Only the
+  rest are listed on the Mods tab, with links, to download by hand (as Prism
+  Launcher does). Baleya does not get around the authors' choice on CurseForge
+  itself.
 - **Java is handled for you.** Each Minecraft version needs a particular Java
   version; Baleya downloads the right Eclipse Temurin runtime and reuses it.
 - **Add mods** from Modrinth or CurseForge. Search only shows mods for your
@@ -29,6 +34,8 @@ it is copied from the Modrinth App, which is GPL-licensed.
   (the world is saved). Closing Baleya stops running servers first.
 - **Settings**: name, memory, extra Java arguments, and the common
   `server.properties` fields.
+- **Light and dark themes.** Baleya follows the system; the button next to
+  its name in the sidebar switches between system, light and dark.
 
 | Console | Mods |
 | --- | --- |
@@ -37,6 +44,10 @@ it is copied from the Modrinth App, which is GPL-licensed.
 | Discover modpacks | New server |
 | --- | --- |
 | ![Discover](docs/screenshots/discover.png) | ![New server](docs/screenshots/new-server.png) |
+
+| Dark theme (ATLauncher packs) |
+| --- |
+| ![Dark theme](docs/screenshots/dark.png) |
 
 ## Status
 
@@ -60,6 +71,8 @@ Also booted: Forge 1.12.2, and these modpacks, each installed and run until
 | Create+ | Modrinth | NeoForge 1.21.1, 105 mods |
 | Nomifactory CEu 1.7.7 | CurseForge (API, and the `.zip` imported from disk) | Forge 1.12.2, 139 mods |
 | FTB StoneBlock 4 1.25.0 | FTB | NeoForge 1.21.1, 388 mods |
+| SkyFactory One 1.0.5 | ATLauncher | Forge 1.16.5, 109 mods |
+| Tekkit 2 1.2.6 | Technic (server download) | Forge 1.12.2, 121 mods |
 
 Also tested: adding mods with dependencies from Modrinth and CurseForge and
 booting with them, including the same dependency from both; every screen of the
@@ -115,7 +128,8 @@ CI builds the app for macOS, Windows and Linux on every push; download the
 
 Set `BALEYA_HOME` to use another folder. Inside it, `servers/<name>/` holds each
 server (it runs there, so worlds, mods and configs are ordinary files you can
-edit), `java/<major>/` holds Java runtimes, and `cache/` holds downloads.
+edit), `java/<major>/` holds Java runtimes, `cache/` holds downloads, and
+`app.json` holds the theme choice.
 
 ### The CLI
 
@@ -127,6 +141,8 @@ baleya-cli create "My server" --mc 1.21.1 --loader fabric --accept-eula
 baleya-cli add-mod my-server lithium
 baleya-cli search "create" --modpacks --mc 1.21.1
 baleya-cli modpack --project 5FFgwNNP --version YQpPe5Iu --accept-eula
+baleya-cli pack-versions tekkit-2 --source technic
+baleya-cli modpack --source atlauncher --project 581 --version 1.0.5 --accept-eula
 baleya-cli run my-server
 ```
 
@@ -151,11 +167,20 @@ crates/app    baleya: the GPUI desktop app
   installers. For Forge and NeoForge, Baleya reads the `run.sh` / `run.bat` the
   installer writes rather than guessing file paths, so new installer layouts
   keep working.
-- `source`: the three sources (`Source::Modrinth`, `CurseForge`, `Ftb`)
-  behind one set of types, the way `loader` treats loaders. `modrinth` uses the
-  [`ferinth`](https://crates.io/crates/ferinth) client; `curseforge` and `ftb`
-  are small clients for the few endpoints Baleya needs (`furse`, the
-  CurseForge crate, lacks search and pins an older `reqwest`).
+- `source`: the five sources (`Source::Modrinth`, `CurseForge`, `Ftb`,
+  `AtLauncher`, `Technic`) behind one set of types, the way `loader` treats
+  loaders. `modrinth` uses the [`ferinth`](https://crates.io/crates/ferinth)
+  client; the others are small clients for the few endpoints Baleya needs
+  (`furse`, the CurseForge crate, lacks search and pins an older `reqwest`).
+  - `atlauncher` reads each pack version's `Configs.json` (mods with folder
+    types, links, md5 and server flags) and its `Configs.zip`. Only mods the
+    server needs and the pack selects by default are installed, plus the mods
+    linked to them and their dependencies.
+  - `technic` builds servers from a pack's own server download: it copies the
+    mods and configs, skips the jars, scripts and `libraries/` that start a
+    server, and reads the loader version from those libraries (or from
+    `forgeversion.properties` in Forge's jar). Technic's search API has no
+    "popular" list, so an empty search shows a fixed list of well-known packs.
 - `modpack`: every source turns its pack format into one `PackPlan` (game,
   loader, files, folders to copy, manual downloads), and one installer builds
   the server from it. `.mrpack` support follows the
@@ -180,16 +205,17 @@ Suggested order, most useful first:
 
 1. **Try it on macOS and Windows.** Check Java download and unpacking, the file
    picker, "Open folder", and that the console shows text correctly.
-2. **More modpack sources**: Prism Launcher also has ATLauncher and Technic.
-   Both host mostly older packs (Minecraft 1.6 to 1.12) with their own
-   formats; each would be a new module that produces a `PackPlan`.
+2. **Technic packs without a server download.** Baleya refuses them for now.
+   Supporting them means reading the client zip or the pack's Solder API and
+   guessing which mods are client-only.
 3. **Use better controls in Settings.** Booleans and enums in
    `server.properties` are plain text fields; switches and selects would be
    friendlier.
 4. **Update mods and modpacks.** The data is stored (`project_id`, `version_id`),
    but there is no "update available" check yet.
 5. **Show CPU, memory and player count** for running servers.
-6. **Dark theme toggle** (GPUI Kit has light and dark themes built in).
+6. **Watch the Downloads folder** for hand downloads and move them into place
+   by hash, as Prism Launcher does, so the user only clicks the links.
 7. **Packaging**: a signed macOS `.app` and a Windows installer
    (see GPUI Kit's packaging guide).
 8. Known rough edges:
@@ -198,6 +224,11 @@ Suggested order, most useful first:
    - The console may stop one line short of the bottom when a server exits.
    - Forge older than 1.12.2 is untested. For 1.16 and older, Baleya downloads
      the vanilla server itself, because old installers use retired Mojang URLs.
+   - Many ATLauncher and Technic packs are for Minecraft 1.4 to 1.7. Forge has
+     no installer before 1.5.2, so Baleya cannot build those servers.
+   - ATLauncher and Technic have no download counts or dates, so "Downloads"
+     and "Updated" sorting do nothing for them; ATLauncher's icons are
+     banners, cropped to a square.
    - A mod Modrinth calls client-only is skipped from CurseForge and Modrinth
      packs that do not label it. Modrinth is right almost always, but a pack's
      world generation can depend on such a mod.
@@ -206,5 +237,5 @@ Suggested order, most useful first:
 
 Baleya is Apache-2.0. GPUI and GPUI Kit are Apache-2.0; the bundled Lucide
 icons are ISC. Minecraft is a trademark of Mojang; Baleya is not affiliated
-with Mojang, Microsoft, Modrinth, CurseForge or FTB. Users must accept the
+with Mojang, Microsoft, Modrinth, CurseForge, FTB, ATLauncher or Technic. Users must accept the
 [Minecraft EULA](https://aka.ms/MinecraftEULA) before a server will start.
