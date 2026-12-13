@@ -719,6 +719,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "libc",
  "md-5",
  "reqwest",
  "serde",
@@ -731,6 +732,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

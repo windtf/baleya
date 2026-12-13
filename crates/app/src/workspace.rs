@@ -17,6 +17,8 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+actions!(baleya, [Quit]);
+
 pub struct Workspace {
     state: Entity<AppState>,
     appearance: Appearance,
@@ -37,15 +39,29 @@ impl Workspace {
                 window.push_notification((kind, message), cx);
             }
             this.sync_page(window, cx);
+            // Quitting, and the last server has exited: close, which quits.
+            let state = state.read(cx);
+            if state.quitting && state.live_servers().is_empty() {
+                window.remove_window();
+            }
             cx.notify();
         });
+        // Closing the window stops the servers first; the window stays open,
+        // showing their progress, until all have exited.
         window.on_window_should_close(cx, {
+            let state = state.clone();
+            move |_, cx| state.update(cx, |s, cx| s.begin_quit(cx))
+        });
+        // Quitting some other way (the macOS Dock, logging out) cannot wait
+        // for the window, so it blocks until the servers have stopped.
+        cx.on_app_quit({
             let state = state.clone();
             move |_, cx| {
                 state.update(cx, |s, _| s.stop_all_and_wait());
-                true
+                async {}
             }
-        });
+        })
+        .detach();
         let appearance = state.read(cx).prefs.appearance;
         appearance.apply(window, cx);
         // Follow the system when it switches between light and dark.
@@ -93,6 +109,80 @@ impl Workspace {
             }
             Page::Servers => {}
         }
+    }
+
+    /// The Quit action (Cmd+Q): the same as closing the window.
+    fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.update(cx, |s, cx| s.begin_quit(cx)) {
+            window.remove_window();
+        }
+    }
+
+    /// Covers the window while servers stop before Baleya quits.
+    fn quit_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let live = self.state.read(cx).live_servers();
+        let state = self.state.clone();
+        let cancel_state = self.state.clone();
+        div()
+            .id("quit-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(theme.background.opacity(0.85))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(px(420.))
+                    .gap_3()
+                    .p_6()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .shadow_lg()
+                    .child(div().text_lg().font_semibold().child("Stopping servers…"))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                        "Each server saves its world and stops. Baleya quits when \
+                                 they are done.",
+                    ))
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .children(live.into_iter().map(|(name, status)| {
+                                h_flex()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_sm()
+                                    .child(div().truncate().child(name))
+                                    .child(widgets::status_badge(status, cx))
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .pt_2()
+                            .child(
+                                Button::new("cancel-quit")
+                                    .label("Keep Baleya open")
+                                    .on_click(move |_, _, cx| {
+                                        cancel_state.update(cx, |s, cx| s.cancel_quit(cx))
+                                    }),
+                            )
+                            .child(
+                                Button::new("force-quit")
+                                    .danger()
+                                    .label("Quit now")
+                                    .tooltip("End the servers at once. Unsaved changes are lost.")
+                                    .on_click(move |_, _, cx| {
+                                        state.update(cx, |s, cx| s.kill_all(cx))
+                                    }),
+                            ),
+                    ),
+            )
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -278,11 +368,15 @@ impl Render for Workspace {
                 None => div().into_any_element(),
             },
         };
+        let quitting = self.state.read(cx).quitting;
         h_flex()
+            .relative()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_action(cx.listener(Self::quit))
             .child(self.sidebar(cx))
             .child(v_flex().flex_1().min_w_0().h_full().child(content))
+            .when(quitting, |this| this.child(self.quit_overlay(cx)))
     }
 }

@@ -37,7 +37,10 @@ it is copied from the Modrinth App, which is GPL-licensed.
   The same mod from two sources is never installed twice (Baleya compares the
   mod ids inside the jars). Toggle or remove mods from the Mods tab.
 - **Run the server** with a live console, send commands, and stop it cleanly
-  (the world is saved). Closing Baleya stops running servers first.
+  (the world is saved). Closing Baleya stops running servers first: the
+  window shows "Stopping servers…" and closes once each has saved, with a
+  "Quit now" button for a server that hangs. If Baleya is force-quit or
+  crashes, its servers stop too instead of running on in the background.
 - **See how to join.** Each server shows the address players on your
   network use (with a copy button) and, when you ask, your internet address
   for friends elsewhere. That one needs the port forwarded on your router.
@@ -220,6 +223,10 @@ crates/app    baleya: the GPUI desktop app
 - `stats`: CPU and memory of the server process, via
   [`sysinfo`](https://crates.io/crates/sysinfo), and players joining and
   leaving, read from the console.
+- `guard`: stops servers if Baleya dies. On macOS and Linux a watchdog (Baleya's
+  own executable, run with `--baleya-watchdog`) sends the server SIGTERM, so
+  Java's shutdown hooks save the world. On Windows the server joins a job
+  object that Windows ends with Baleya.
 - `runner`: starts the server, streams its console, sends commands, and stops
   it (sends `stop`, then kills it if it has not exited after 60 seconds).
 - `instance`, `properties`, `eula`: server folders and their files.
@@ -247,12 +254,11 @@ Suggested order, most useful first:
 5. **Packaging**: a signed macOS `.app` and a Windows installer
    (see GPUI Kit's packaging guide).
 6. Known rough edges:
-   - Closing the window while servers run freezes it for up to 30 seconds while
-     they save. A "Stopping servers…" message would help.
    - The console may stop one line short of the bottom when a server exits.
-   - If Baleya is force-quit (killed, not closed), a running server keeps
-     running in the background, and the next start fails because the port is
-     taken. Closing the window normally stops servers first.
+   - On Windows, if Baleya is force-quit, its servers end at once and lose
+     changes since the last autosave (Minecraft autosaves every five minutes).
+     Windows has no way to ask them to save first. On macOS and Linux they
+     save.
    - For Forge 1.16 and older, Baleya downloads the vanilla server itself,
      because old installers use retired Mojang URLs.
    - Plain Forge servers can only be made for Minecraft 1.5.2 and later, the

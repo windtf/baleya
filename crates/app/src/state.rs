@@ -101,6 +101,9 @@ pub struct AppState {
     /// A server page to open on its Mods tab: set after creating a modded
     /// server, which starts with no mods.
     pub open_mods_for: Option<String>,
+    /// The user asked to quit while servers ran. Baleya stops them and quits
+    /// once all have exited.
+    pub quitting: bool,
 }
 
 async fn futures_wait(handles: &[RunningServer]) {
@@ -123,6 +126,7 @@ impl AppState {
             notice: None,
             prefs,
             open_mods_for: None,
+            quitting: false,
         }
     }
 
@@ -508,9 +512,58 @@ impl AppState {
         runtime::spawn(async move { handle.send(&command).await });
     }
 
+    /// Servers whose process is running (starting, running or stopping).
+    pub fn live_servers(&self) -> Vec<(String, RunStatus)> {
+        self.servers
+            .iter()
+            .filter_map(|c| {
+                let status = self.status(&c.id);
+                status.is_live().then(|| (c.name.clone(), status))
+            })
+            .collect()
+    }
+
+    /// Starts quitting: stops every running server. Returns true when none
+    /// runs, so Baleya can quit now; otherwise it quits once they have exited.
+    pub fn begin_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        let live: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.status.is_live())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if live.is_empty() {
+            return true;
+        }
+        self.quitting = true;
+        for id in live {
+            self.stop_server(&id, cx);
+        }
+        cx.notify();
+        false
+    }
+
+    /// Gives up on quitting. Servers already told to stop keep stopping.
+    pub fn cancel_quit(&mut self, cx: &mut Context<Self>) {
+        self.quitting = false;
+        cx.notify();
+    }
+
+    /// Ends every server now, without saving. Baleya quits once they exited.
+    pub fn kill_all(&mut self, cx: &mut Context<Self>) {
+        for session in self.sessions.values() {
+            if let Some(handle) = &session.handle {
+                handle.kill();
+            }
+        }
+        cx.notify();
+    }
+
     /// Stops every running server and waits for them to save and exit, so
     /// closing Baleya never leaves a server running in the background or loses
-    /// world changes. Servers still running after 30 seconds are killed.
+    /// world changes. Only for quitting that cannot wait, such as "Quit" from
+    /// the macOS Dock; closing the window uses [`Self::begin_quit`] instead.
+    /// Servers still running after the stop timeout are killed.
     pub fn stop_all_and_wait(&mut self) {
         let handles: Vec<RunningServer> = self
             .sessions
@@ -525,7 +578,7 @@ impl AppState {
                 let _ = handle.stop().await;
             }
             let all = futures_wait(&handles);
-            if tokio::time::timeout(std::time::Duration::from_secs(30), all)
+            if tokio::time::timeout(runner::STOP_TIMEOUT, all)
                 .await
                 .is_err()
             {

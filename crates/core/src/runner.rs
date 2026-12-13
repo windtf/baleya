@@ -6,8 +6,9 @@
 
 use crate::instance::ServerConfig;
 use crate::progress;
+use crate::properties::ServerProperties;
 use crate::util::now_unix;
-use crate::{Launcher, java};
+use crate::{Launcher, guard, java, network};
 use anyhow::{Context, Result, bail};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -129,6 +130,7 @@ pub async fn start(
     if !config.eula_accepted(launcher) {
         bail!("accept the Minecraft EULA before starting the server");
     }
+    check_port_free(&dir)?;
     let java = java::ensure(launcher, config.java_major, &progress::silent()).await?;
     if config.java_major <= 8 {
         std::fs::write(dir.join(JAVA8_SECURITY_FILE), JAVA8_SECURITY)?;
@@ -146,6 +148,11 @@ pub async fn start(
     let mut child = command
         .spawn()
         .with_context(|| format!("could not start {}", java.display()))?;
+    // Stops the server if Baleya is force-quit. Not fatal: closing Baleya
+    // normally still stops it.
+    if let Err(error) = guard::protect(&child) {
+        tracing::warn!("{error:#}");
+    }
 
     config.last_started_at = Some(now_unix());
     config.save(launcher)?;
@@ -188,6 +195,23 @@ pub async fn start(
     });
 
     Ok((handle, rx))
+}
+
+/// Fails with a clear message when the server's port is taken, usually by
+/// another server, instead of letting Minecraft fail with "FAILED TO BIND".
+fn check_port_free(dir: &std::path::Path) -> Result<()> {
+    let port = network::port(dir);
+    let ip = ServerProperties::load(dir)
+        .ok()
+        .and_then(|p| p.get("server-ip").and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
+    if std::net::TcpListener::bind((ip, port)).is_err() {
+        bail!(
+            "port {port} is in use, probably by another server. Stop that \
+             server, or give this one another port in Settings"
+        );
+    }
+    Ok(())
 }
 
 async fn forward(
