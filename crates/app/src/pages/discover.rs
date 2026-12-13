@@ -1,11 +1,15 @@
-//! Browsing Modrinth: modpacks to create a server from, or mods to add to one.
+//! Browsing Modrinth, CurseForge and FTB: modpacks to create a server from,
+//! or mods to add to one.
 
 use crate::pages::{MEMORY_CHOICES_MB, memory_index, memory_labels};
 use crate::state::{AppState, Page};
 use crate::{format, runtime, widgets};
+use baleya_core::curseforge::NO_KEY;
 use baleya_core::eula::EULA_URL;
 use baleya_core::modpack::{ModpackInstall, ModpackSource};
-use baleya_core::modrinth::{self, PackVersion, ProjectHit, ProjectKind, SearchQuery, SortBy};
+use baleya_core::source::{
+    self, PackVersion, ProjectHit, ProjectKind, SearchQuery, SortBy, Source,
+};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -35,6 +39,7 @@ pub struct DiscoverPage {
     /// The server mods are added to; `None` browses modpacks.
     target: Option<String>,
     query: Entity<InputState>,
+    source: Source,
     sort: SortBy,
     hits: Vec<ProjectHit>,
     total: usize,
@@ -79,6 +84,7 @@ impl DiscoverPage {
             state,
             target,
             query,
+            source: Source::Modrinth,
             sort: SortBy::Relevance,
             hits: Vec::new(),
             total: 0,
@@ -96,6 +102,14 @@ impl DiscoverPage {
         self.target.as_ref()
     }
 
+    fn kind(&self) -> ProjectKind {
+        if self.target.is_some() {
+            ProjectKind::Mod
+        } else {
+            ProjectKind::Modpack
+        }
+    }
+
     /// Runs the search. With `more`, appends the next page instead.
     fn search(&mut self, more: bool, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
@@ -107,11 +121,7 @@ impl DiscoverPage {
             .cloned();
         let query = SearchQuery {
             text: self.query.read(cx).value().to_string(),
-            kind: if self.target.is_some() {
-                ProjectKind::Mod
-            } else {
-                ProjectKind::Modpack
-            },
+            kind: self.kind(),
             game_version: server.as_ref().map(|s| s.game_version.clone()),
             loader: server.as_ref().map(|s| s.loader),
             sort: self.sort,
@@ -123,7 +133,8 @@ impl DiscoverPage {
         self.loading = true;
         self.error = None;
         cx.notify();
-        let fetch = runtime::run(async move { modrinth::search(&launcher, &query).await });
+        let source = self.source;
+        let fetch = runtime::run(async move { source::search(&launcher, source, &query).await });
         cx.spawn(async move |this, cx| {
             let result = fetch.await;
             let _ = this.update(cx, |this, cx| {
@@ -139,7 +150,11 @@ impl DiscoverPage {
                         this.hits.extend(page.hits);
                         this.total = page.total;
                     }
-                    Err(error) => this.error = Some(format!("{error:#}").into()),
+                    Err(error) => {
+                        this.hits.clear();
+                        this.total = 0;
+                        this.error = Some(format!("{error:#}").into());
+                    }
                 }
                 cx.notify();
             });
@@ -151,9 +166,9 @@ impl DiscoverPage {
         match &self.target {
             Some(server_id) => {
                 let server_id = server_id.clone();
-                let (id, title) = (hit.project_id.clone(), hit.title.clone());
+                let (source, id, title) = (hit.source, hit.project_id.clone(), hit.title.clone());
                 self.state
-                    .update(cx, |s, cx| s.install_mod(&server_id, id, title, cx));
+                    .update(cx, |s, cx| s.install_mod(&server_id, source, id, title, cx));
             }
             None => {
                 let state = self.state.clone();
@@ -269,12 +284,12 @@ impl Render for DiscoverPage {
             .as_ref()
             .and_then(|id| state.server(id))
             .cloned();
-        let installed: std::collections::HashSet<String> = server
+        let installed: std::collections::HashSet<(Source, String)> = server
             .as_ref()
             .map(|s| {
                 s.mods
                     .values()
-                    .filter_map(|m| m.project_id.clone())
+                    .filter_map(|m| Some((m.source, m.project_id.clone()?)))
                     .collect()
             })
             .unwrap_or_default();
@@ -284,13 +299,13 @@ impl Render for DiscoverPage {
             Some(server) => (
                 format!("Add mods to {}", server.name),
                 format!(
-                    "Showing server mods for {} {}",
-                    server.loader, server.game_version
+                    "{} mods for {} {}",
+                    self.source, server.loader, server.game_version
                 ),
             ),
             None => (
                 "Discover modpacks".to_string(),
-                "Modpacks that run on a server, from Modrinth".to_string(),
+                format!("Modpacks that run on a server, from {}", self.source),
             ),
         };
         let back: AnyElement = match &server {
@@ -314,12 +329,19 @@ impl Render for DiscoverPage {
             .clone()
             .iter()
             .map(|hit| {
-                let busy = self.state.read(cx).is_installing(&hit.project_id);
-                self.row(hit, installed.contains(&hit.project_id), busy, cx)
+                let busy = self
+                    .state
+                    .read(cx)
+                    .is_installing(hit.source, &hit.project_id);
+                let done = installed.contains(&(hit.source, hit.project_id.clone()));
+                self.row(hit, done, busy, cx)
             })
             .collect();
         let sort_index = SORTS.iter().position(|(s, _)| *s == self.sort).unwrap_or(0);
+        let sources = Source::hosting(self.kind());
+        let source_index = sources.iter().position(|s| *s == self.source).unwrap_or(0);
         let more = self.hits.len() < self.total;
+        let missing_key = self.error.as_ref().is_some_and(|e| e.contains(NO_KEY));
 
         v_flex()
             .size_full()
@@ -329,6 +351,16 @@ impl Render for DiscoverPage {
             .child(
                 h_flex()
                     .gap_3()
+                    .child(
+                        TabBar::new("source")
+                            .segmented()
+                            .selected_index(source_index)
+                            .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                                this.source = Source::hosting(this.kind())[*index];
+                                this.search(false, cx);
+                            }))
+                            .children(sources.iter().map(|s| Tab::new().label(s.name()))),
+                    )
                     .child(
                         div().flex_1().child(
                             Input::new(&self.query)
@@ -354,14 +386,27 @@ impl Render for DiscoverPage {
                     .min_h_0()
                     .gap_3()
                     .overflow_y_scrollbar()
-                    .when_some(self.error.clone(), |this, error| {
-                        this.child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.danger)
-                                .child(format!("Search failed: {error}")),
-                        )
+                    .when(missing_key, |this| {
+                        this.child(widgets::empty_state(
+                            gpui_kit::component::IconName::Info,
+                            "CurseForge is not available in this build",
+                            "CurseForge only answers apps that send an API key, and this build \
+                             was compiled without one. Release builds include it.",
+                            None,
+                            cx,
+                        ))
                     })
+                    .when_some(
+                        self.error.clone().filter(|_| !missing_key),
+                        |this, error| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.danger)
+                                    .child(format!("Search failed: {error}")),
+                            )
+                        },
+                    )
                     .when(
                         rows.is_empty() && !self.loading && self.error.is_none(),
                         |this| {
@@ -392,7 +437,7 @@ impl Render for DiscoverPage {
     }
 }
 
-/// The dialog shown before creating a server from a Modrinth modpack.
+/// The dialog shown before creating a server from a modpack.
 pub struct ModpackForm {
     state: Entity<AppState>,
     hit: ProjectHit,
@@ -424,9 +469,11 @@ impl ModpackForm {
             )
         });
         let launcher = state.read(cx).launcher().clone();
-        let project = hit.project_id.clone();
+        let (source, project) = (hit.source, hit.project_id.clone());
         let fetch =
-            runtime::run(async move { modrinth::modpack_versions(&launcher, &project).await });
+            runtime::run(
+                async move { source::modpack_versions(&launcher, source, &project).await },
+            );
         cx.spawn_in(window, async move |this, cx| {
             let result = fetch.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -485,7 +532,8 @@ impl ModpackForm {
         let name = self.name.read(cx).value().trim().to_string();
         let memory_index = self.memory.read(cx).selected_index(cx).map_or(3, |i| i.row);
         let request = ModpackInstall {
-            source: ModpackSource::Modrinth {
+            source: ModpackSource::Remote {
+                source: self.hit.source,
                 project_id: self.hit.project_id.clone(),
                 version_id: version.id,
             },

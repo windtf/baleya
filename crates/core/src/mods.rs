@@ -3,12 +3,14 @@
 //! The folder is the source of truth: whatever jars are in it are the server's
 //! mods, including ones the user copied in by hand. A disabled mod is the same
 //! jar renamed to `<name>.jar.disabled`, so the server skips it.
-//! `ServerConfig::mods` adds what we know from Modrinth (title, icon, ids).
+//! `ServerConfig::mods` adds what we know from Modrinth or CurseForge (title,
+//! icon, ids).
 
 use crate::http::{self, Hash};
 use crate::instance::{ModMeta, ServerConfig};
 use crate::progress::{self, Reporter};
-use crate::{Launcher, modrinth};
+use crate::source::Source;
+use crate::{Launcher, curseforge, modrinth};
 use anyhow::{Context, Result, bail};
 use ferinth::structures::version::DependencyType;
 use std::collections::{HashSet, VecDeque};
@@ -99,24 +101,185 @@ fn installed_project_ids(config: &ServerConfig) -> HashSet<String> {
     config
         .mods
         .values()
+        .filter(|m| m.source == Source::Modrinth)
         .filter_map(|m| m.project_id.clone())
         .collect()
 }
 
-/// Installs a Modrinth project and its required dependencies into the server.
-/// Projects already installed are skipped. Returns the titles installed.
+/// Installs a mod and its required dependencies into the server. Mods
+/// already installed are skipped. Returns the titles installed.
 pub async fn install(
     launcher: &Launcher,
     config: &mut ServerConfig,
+    source: Source,
     project_id: &str,
     reporter: &Reporter,
 ) -> Result<Vec<String>> {
     if !config.loader.supports_mods() {
         bail!("a Vanilla server cannot run mods");
     }
+    match source {
+        Source::Modrinth => install_modrinth(launcher, config, project_id, reporter).await,
+        Source::CurseForge => curseforge::install_mod(launcher, config, project_id, reporter).await,
+        Source::Ftb => bail!("FTB only hosts modpacks"),
+    }
+}
+
+/// Records a mod just downloaded into `mods/`.
+///
+/// Two files with the same mod id crash a server, and the same mod can come
+/// from different sources (Fabric API is a project on both Modrinth and
+/// CurseForge). So the jar's mod ids are compared with the other jars'. A
+/// dependency that is already there is not needed: the new file is deleted
+/// and `false` returned. A mod the user asked for replaces the old copy.
+/// Older files of the same project are always replaced.
+pub(crate) fn record_install(
+    launcher: &Launcher,
+    config: &mut ServerConfig,
+    file_name: &str,
+    meta: ModMeta,
+    dependency: bool,
+) -> Result<bool> {
+    let mods_dir = config.mods_dir(launcher);
+    let ids = jar_mod_ids(&mods_dir.join(file_name));
+    let clashing: Vec<String> = if ids.is_empty() {
+        Vec::new()
+    } else {
+        list(launcher, config)?
+            .into_iter()
+            .filter(|m| m.file_name != file_name)
+            .filter(|m| {
+                let path = existing_path(&mods_dir, m);
+                jar_mod_ids(&path).iter().any(|id| ids.contains(id))
+            })
+            .map(|m| m.file_name)
+            .collect()
+    };
+    if dependency && !clashing.is_empty() {
+        tracing::info!(
+            "{file_name} is already installed as {}",
+            clashing.join(", ")
+        );
+        std::fs::remove_file(mods_dir.join(file_name))?;
+        return Ok(false);
+    }
+    let old: Vec<String> = config
+        .mods
+        .iter()
+        .filter(|(name, m)| {
+            m.source == meta.source
+                && m.project_id.is_some()
+                && m.project_id == meta.project_id
+                && name.as_str() != file_name
+        })
+        .map(|(name, _)| name.clone())
+        .chain(clashing)
+        .collect();
+    for name in old {
+        let _ = std::fs::remove_file(mods_dir.join(&name));
+        let _ = std::fs::remove_file(mods_dir.join(format!("{name}{DISABLED_SUFFIX}")));
+        config.mods.remove(&name);
+    }
+    config.mods.insert(file_name.to_string(), meta);
+    config.save(launcher)?;
+    Ok(true)
+}
+
+/// The mod ids a jar declares, from whichever metadata file it has:
+/// `fabric.mod.json`, `quilt.mod.json`, `META-INF/mods.toml` and
+/// `META-INF/neoforge.mods.toml` (Forge and NeoForge), or `mcmod.info`
+/// (Forge 1.12 and older). Empty when the jar cannot be read.
+pub fn jar_mod_ids(path: &Path) -> Vec<String> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+        return Vec::new();
+    };
+    let mut read = |name: &str| -> Option<String> {
+        use std::io::Read;
+        let mut text = String::new();
+        zip.by_name(name).ok()?.read_to_string(&mut text).ok()?;
+        Some(text)
+    };
+    let mut ids = Vec::new();
+    if let Some(text) = read("fabric.mod.json") {
+        let json: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+        ids.extend(json.and_then(|j| Some(j.get("id")?.as_str()?.to_string())));
+    }
+    if let Some(text) = read("quilt.mod.json") {
+        let json: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+        ids.extend(
+            json.and_then(|j| Some(j.get("quilt_loader")?.get("id")?.as_str()?.to_string())),
+        );
+    }
+    for name in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
+        if let Some(text) = read(name) {
+            ids.extend(toml_mod_ids(&text));
+        }
+    }
+    if let Some(text) = read("mcmod.info") {
+        ids.extend(mcmod_info_ids(&text));
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// `modId`s of the `[[mods]]` tables; `[[dependencies.*]]` tables name other
+/// mods and are skipped. A line-based read is enough for these files.
+fn toml_mod_ids(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut in_mods = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_mods = line.split('#').next().unwrap_or("").trim() == "[[mods]]";
+            continue;
+        }
+        if !in_mods {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("modId")
+            && let Some(value) = rest.trim_start().strip_prefix('=')
+        {
+            let value = value.split('#').next().unwrap_or("").trim();
+            let value = value.trim_matches(|c| c == '"' || c == '\'');
+            if !value.is_empty() {
+                ids.push(value.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// `mcmod.info` is either a list of mods or `{"modList": [...]}`.
+fn mcmod_info_ids(text: &str) -> Vec<String> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let list = json
+        .get("modList")
+        .and_then(|l| l.as_array())
+        .or(json.as_array())
+        .cloned()
+        .unwrap_or_default();
+    list.iter()
+        .filter_map(|m| Some(m.get("modid")?.as_str()?.to_string()))
+        .collect()
+}
+
+async fn install_modrinth(
+    launcher: &Launcher,
+    config: &mut ServerConfig,
+    project_id: &str,
+    reporter: &Reporter,
+) -> Result<Vec<String>> {
     let mods_dir = config.mods_dir(launcher);
     std::fs::create_dir_all(&mods_dir)?;
     let mut done = installed_project_ids(config);
+    // Everything installed after the first project is a dependency.
+    let before = done.len();
     let mut queue = VecDeque::from([project_id.to_string()]);
     let mut installed = Vec::new();
 
@@ -161,24 +324,13 @@ pub async fn install(
             )
             .await?;
 
-        // Replace an older file of the same project, if there is one.
-        let old: Vec<String> = config
-            .mods
-            .iter()
-            .filter(|(name, m)| {
-                m.project_id.as_deref() == Some(&project.id) && **name != file.filename
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in old {
-            let _ = std::fs::remove_file(mods_dir.join(&name));
-            let _ = std::fs::remove_file(mods_dir.join(format!("{name}{DISABLED_SUFFIX}")));
-            config.mods.remove(&name);
-        }
-
-        config.mods.insert(
-            file.filename.clone(),
+        let dependency = done.len() > before;
+        let kept = record_install(
+            launcher,
+            config,
+            &file.filename,
             ModMeta {
+                source: Source::Modrinth,
                 project_id: Some(project.id.clone()),
                 version_id: Some(version.id.clone()),
                 title: project.title.clone(),
@@ -186,10 +338,14 @@ pub async fn install(
                 icon_url: project.icon_url.as_ref().map(|u| u.to_string()),
                 from_modpack: false,
             },
-        );
-        config.save(launcher)?;
+            dependency,
+        )?;
         done.insert(project.id.clone());
         done.insert(id);
+        if !kept {
+            // Another file already provides this mod and its dependencies.
+            continue;
+        }
         installed.push(project.title.clone());
 
         for dependency in &version.dependencies {
@@ -258,6 +414,7 @@ pub async fn identify_unknown(
         config.mods.insert(
             file_name.clone(),
             ModMeta {
+                source: Source::Modrinth,
                 project_id: Some(version.project_id.clone()),
                 version_id: Some(version.id.clone()),
                 title: project.map_or_else(|| file_name.clone(), |p| p.title.clone()),
@@ -275,5 +432,39 @@ fn existing_path(dir: &Path, entry: &ModEntry) -> std::path::PathBuf {
         dir.join(&entry.file_name)
     } else {
         dir.join(format!("{}{DISABLED_SUFFIX}", entry.file_name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_forge_mod_ids_but_not_dependencies() {
+        let toml = r#"
+modLoader="javafml"
+[[mods]] #mandatory
+modId="create" # the id
+version="6.0.0"
+[[dependencies.create]]
+    modId="forge"
+    mandatory=true
+[[mods]]
+modId = 'flywheel'
+"#;
+        assert_eq!(toml_mod_ids(toml), vec!["create", "flywheel"]);
+    }
+
+    #[test]
+    fn reads_mcmod_info_in_both_shapes() {
+        assert_eq!(
+            mcmod_info_ids(r#"[{"modid":"jei","name":"JEI"}]"#),
+            vec!["jei"]
+        );
+        assert_eq!(
+            mcmod_info_ids(r#"{"modListVersion":2,"modList":[{"modid":"gregtech"}]}"#),
+            vec!["gregtech"]
+        );
+        assert!(mcmod_info_ids("not json").is_empty());
     }
 }

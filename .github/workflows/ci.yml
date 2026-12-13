@@ -40,6 +40,10 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release
+        # The CurseForge API key is built into release builds. Add it as the
+        # repository secret CURSEFORGE_API_KEY; without it, CurseForge is off.
+        env:
+          BALEYA_CURSEFORGE_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
         run: cargo build --release -p baleya -p baleya-cli
 
       - name: Upload app

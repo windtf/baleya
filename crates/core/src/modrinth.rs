@@ -5,62 +5,18 @@
 
 use crate::Launcher;
 use crate::loader::Loader;
+use crate::source::{
+    PackVersion, ProjectHit, ProjectKind, SearchPage, SearchQuery, SortBy, Source,
+};
 use anyhow::{Context, Result};
 use ferinth::structures::search::{Facet, Sort};
 use ferinth::structures::version::{Version, VersionType};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProjectKind {
-    Mod,
-    Modpack,
-}
-
-impl ProjectKind {
-    fn facet(self) -> &'static str {
-        match self {
-            ProjectKind::Mod => "mod",
-            ProjectKind::Modpack => "modpack",
-        }
+fn kind_facet(kind: ProjectKind) -> &'static str {
+    match kind {
+        ProjectKind::Mod => "mod",
+        ProjectKind::Modpack => "modpack",
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum SortBy {
-    #[default]
-    Relevance,
-    Downloads,
-    Updated,
-}
-
-#[derive(Clone, Debug)]
-pub struct SearchQuery {
-    pub text: String,
-    pub kind: ProjectKind,
-    /// Only projects with a release for this Minecraft version.
-    pub game_version: Option<String>,
-    /// Only mods this loader can run.
-    pub loader: Option<Loader>,
-    pub sort: SortBy,
-    pub offset: usize,
-    pub limit: usize,
-}
-
-#[derive(Clone, Debug)]
-pub struct ProjectHit {
-    pub project_id: String,
-    pub slug: Option<String>,
-    pub title: String,
-    pub description: String,
-    pub author: String,
-    pub downloads: usize,
-    pub icon_url: Option<String>,
-    pub categories: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct SearchPage {
-    pub hits: Vec<ProjectHit>,
-    pub total: usize,
 }
 
 fn facet(kind: &str, op: &str, value: &str) -> Facet {
@@ -76,7 +32,7 @@ fn facet(kind: &str, op: &str, value: &str) -> Facet {
 pub async fn search(launcher: &Launcher, query: &SearchQuery) -> Result<SearchPage> {
     // Facets are ANDed between the inner lists and ORed inside each list.
     let mut facets = vec![
-        vec![facet("project_type", ":", query.kind.facet())],
+        vec![facet("project_type", ":", kind_facet(query.kind))],
         vec![facet("server_side", "!=", "unsupported")],
     ];
     if let Some(version) = &query.game_version {
@@ -115,12 +71,13 @@ pub async fn search(launcher: &Launcher, query: &SearchQuery) -> Result<SearchPa
             .hits
             .into_iter()
             .map(|hit| ProjectHit {
+                source: Source::Modrinth,
                 project_id: hit.project_id,
                 slug: hit.slug,
                 title: hit.title,
                 description: hit.description,
                 author: hit.author,
-                downloads: hit.downloads,
+                downloads: hit.downloads as u64,
                 icon_url: hit.icon_url.map(|u| u.to_string()),
                 categories: hit.display_categories,
             })
@@ -156,17 +113,6 @@ pub async fn best_version(
         }
     }
     Ok(best)
-}
-
-/// A modpack version, as shown in the "pick a version" list.
-#[derive(Clone, Debug)]
-pub struct PackVersion {
-    pub id: String,
-    pub name: String,
-    pub version_number: String,
-    pub game_versions: Vec<String>,
-    pub loaders: Vec<String>,
-    pub published: String,
 }
 
 pub async fn modpack_versions(launcher: &Launcher, project_id: &str) -> Result<Vec<PackVersion>> {

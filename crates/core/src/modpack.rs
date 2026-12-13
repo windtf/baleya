@@ -1,41 +1,416 @@
-//! Installing modpacks in Modrinth's `.mrpack` format as servers.
+//! Installing modpacks as servers, from any source.
 //!
-//! An `.mrpack` is a zip holding `modrinth.index.json` (the Minecraft and
-//! loader versions, plus a list of files to download with their hashes) and
-//! override folders copied into the server as-is. Each file says whether the
-//! client and the server need it. A server install skips files marked
-//! `"server": "unsupported"`, copies `overrides/`, then `server-overrides/`
-//! on top, and ignores `client-overrides/`.
+//! Each source describes its packs differently: Modrinth's `.mrpack`,
+//! CurseForge's zip with `manifest.json`, FTB's file list. Each source module
+//! turns its format into a [`PackPlan`] (what Minecraft and loader to install,
+//! which files to download, which folders to copy). [`install`] then builds
+//! the server from the plan the same way for every source.
 //!
-//! Format reference: <https://support.modrinth.com/en/articles/8802351-modrinth-modpack-format-mrpack>
+//! Servers only need some of a pack's files. Packs label client-only mods,
+//! but often leave the label blank. For unlabeled files, we ask Modrinth,
+//! which knows whether most mods run on a server, and skip the ones it says
+//! do not. A client-only mod would otherwise crash the server at start.
 
 use crate::http::Hash;
-use crate::instance::{self, ModpackLink, NewServer, ServerConfig};
+use crate::instance::{self, ManualDownload, ModMeta, ModpackLink, NewServer, ServerConfig};
 use crate::loader::Loader;
 use crate::progress::{self, Reporter};
+use crate::source::Source;
 use crate::util::safe_join;
-use crate::{Launcher, mods};
+use crate::{Launcher, curseforge, ftb, mods};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const INDEX_FILE: &str = "modrinth.index.json";
 const DOWNLOAD_CONCURRENCY: usize = 6;
+
+// ---------------------------------------------------------------------------
+// The plan every source produces
+// ---------------------------------------------------------------------------
+
+/// Whether a server needs a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerSide {
+    Needed,
+    Unsupported,
+    /// The pack does not say. Modrinth is asked; the file is kept unless it
+    /// says the project does not run on servers.
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlanFile {
+    /// Relative to the server folder, with `/` separators.
+    pub path: String,
+    /// Mirrors, tried in order.
+    pub urls: Vec<String>,
+    pub hash: Option<Hash>,
+    /// Used to look the file up on Modrinth.
+    pub sha1: Option<String>,
+    pub server: ServerSide,
+    /// What the source told us about the mod, if anything.
+    pub meta: Option<ModMeta>,
+}
+
+/// Folders inside an archive to copy into the server, in order.
+#[derive(Clone, Debug)]
+pub struct Overrides {
+    pub archive: PathBuf,
+    /// Each ends with `/`.
+    pub folders: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PackPlan {
+    pub name: String,
+    pub game_version: String,
+    pub loader: Loader,
+    pub loader_version: Option<String>,
+    pub files: Vec<PlanFile>,
+    pub overrides: Vec<Overrides>,
+    pub manual: Vec<ManualDownload>,
+    pub link: ModpackLink,
+    pub icon_url: Option<String>,
+}
+
+/// Where a modpack comes from.
+#[derive(Clone, Debug)]
+pub enum ModpackSource {
+    /// A `.mrpack` or CurseForge `.zip` on disk.
+    File(PathBuf),
+    /// A modpack version on Modrinth, CurseForge or FTB.
+    Remote {
+        source: Source,
+        project_id: String,
+        version_id: String,
+    },
+}
+
+impl ModpackSource {
+    /// The project being installed, for matching install jobs to search hits.
+    pub fn project(&self) -> Option<(Source, &str)> {
+        match self {
+            ModpackSource::File(_) => None,
+            ModpackSource::Remote {
+                source, project_id, ..
+            } => Some((*source, project_id)),
+        }
+    }
+}
+
+pub struct ModpackInstall {
+    pub source: ModpackSource,
+    /// Defaults to the modpack's name.
+    pub name: Option<String>,
+    pub memory_mb: u32,
+    pub accept_eula: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Installing a plan
+// ---------------------------------------------------------------------------
+
+/// Creates a new server from a modpack.
+pub async fn install(
+    launcher: &Launcher,
+    request: ModpackInstall,
+    reporter: &Reporter,
+) -> Result<ServerConfig> {
+    progress::step(reporter, "Looking up the modpack");
+    let plan = plan(launcher, &request.source, reporter).await?;
+    let new = NewServer {
+        name: request.name.clone().unwrap_or_else(|| plan.name.clone()),
+        game_version: plan.game_version.clone(),
+        loader: plan.loader,
+        loader_version: plan.loader_version.clone(),
+        memory_mb: request.memory_mb,
+        accept_eula: request.accept_eula,
+    };
+    let (id, dir) = instance::allocate(launcher, &new.name)?;
+    let result = async {
+        let mut config = instance::install_base(launcher, &id, &new, reporter).await?;
+        let kept = download_files(launcher, &plan.files, &dir, reporter).await?;
+        progress::step(reporter, "Copying modpack files");
+        for overrides in &plan.overrides {
+            let (overrides, dir) = (overrides.clone(), dir.clone());
+            tokio::task::spawn_blocking(move || extract(&overrides, &dir)).await??;
+        }
+        for file in kept {
+            if let (Some(name), Some(mut meta)) = (file.path.strip_prefix("mods/"), file.meta) {
+                meta.from_modpack = true;
+                config.mods.insert(name.to_string(), meta);
+            }
+        }
+        config.modpack = Some(plan.link.clone());
+        config.icon_url = plan.icon_url.clone();
+        config.manual_downloads = plan.manual.clone();
+        config.save(launcher)?;
+        progress::step(reporter, "Identifying mods");
+        if let Err(error) = mods::identify_unknown(launcher, &mut config, true).await {
+            tracing::warn!("could not identify modpack mods: {error:#}");
+        }
+        progress::step(reporter, "Done");
+        Ok::<_, anyhow::Error>(config)
+    }
+    .await;
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    result
+}
+
+async fn plan(
+    launcher: &Launcher,
+    source: &ModpackSource,
+    reporter: &Reporter,
+) -> Result<PackPlan> {
+    match source {
+        ModpackSource::File(path) => {
+            let path = path.clone();
+            let kind = {
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || ArchiveKind::detect(&path)).await??
+            };
+            match kind {
+                ArchiveKind::Mrpack => mrpack_plan(&path, None, None),
+                ArchiveKind::CurseForge => {
+                    curseforge::plan_from_zip(launcher, &path, None, None, reporter).await
+                }
+            }
+        }
+        ModpackSource::Remote {
+            source,
+            project_id,
+            version_id,
+        } => match source {
+            Source::Modrinth => modrinth_plan(launcher, project_id, version_id, reporter).await,
+            Source::CurseForge => {
+                curseforge::plan(launcher, project_id, version_id, reporter).await
+            }
+            Source::Ftb => ftb::plan(launcher, project_id, version_id, reporter).await,
+        },
+    }
+}
+
+/// Downloads the files a server needs. Returns the files it kept.
+async fn download_files(
+    launcher: &Launcher,
+    files: &[PlanFile],
+    dir: &Path,
+    reporter: &Reporter,
+) -> Result<Vec<PlanFile>> {
+    let files: Vec<PlanFile> = files
+        .iter()
+        .filter(|f| f.server != ServerSide::Unsupported && !is_client_path(&f.path))
+        .cloned()
+        .collect();
+    let files = drop_client_only(launcher, files).await;
+    let total = files.len() as u64;
+    let done = Arc::new(AtomicU64::new(0));
+    let message = format!("Downloading {total} mods and files");
+    progress::fraction(reporter, &message, 0, total);
+
+    // Each future owns its data, so the stream of futures is Send.
+    let results: Vec<Result<()>> = futures_util::stream::iter(files.clone())
+        .map(|file| {
+            let (launcher, dir, reporter) = (launcher.clone(), dir.to_path_buf(), reporter.clone());
+            let (done, message) = (done.clone(), message.clone());
+            async move {
+                download_one(&launcher, &file, &dir).await?;
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                progress::fraction(&reporter, &message, n, total);
+                Ok(())
+            }
+        })
+        .buffer_unordered(DOWNLOAD_CONCURRENCY)
+        .collect()
+        .await;
+    results.into_iter().collect::<Result<()>>()?;
+    Ok(files)
+}
+
+/// Folders only the game client reads. Packs do not always mark their files
+/// as client-only, so these are skipped by path.
+const CLIENT_FOLDERS: [&str; 4] = [
+    "shaderpacks/",
+    "resourcepacks/",
+    "kubejs/assets/",
+    "kubejs/client_scripts/",
+];
+
+fn is_client_path(path: &str) -> bool {
+    CLIENT_FOLDERS.iter().any(|folder| path.starts_with(folder))
+}
+
+/// Drops files of unknown server support that Modrinth says are client-only.
+/// If Modrinth cannot be reached, keeps every file.
+async fn drop_client_only(launcher: &Launcher, files: Vec<PlanFile>) -> Vec<PlanFile> {
+    let hashes: Vec<String> = files
+        .iter()
+        .filter(|f| f.server == ServerSide::Unknown)
+        .filter_map(|f| f.sha1.clone())
+        .collect();
+    if hashes.is_empty() {
+        return files;
+    }
+    let client_only = match client_only_hashes(launcher, hashes).await {
+        Ok(set) => set,
+        Err(error) => {
+            tracing::warn!("could not check which modpack files are client-only: {error:#}");
+            return files;
+        }
+    };
+    files
+        .into_iter()
+        .filter(|f| {
+            let skip = f.sha1.as_ref().is_some_and(|h| client_only.contains(h));
+            if skip {
+                tracing::info!("skipping client-only {}", f.path);
+            }
+            !skip
+        })
+        .collect()
+}
+
+/// Returns the sha1 hashes, out of `hashes`, of files whose Modrinth project
+/// does not run on a server.
+async fn client_only_hashes(launcher: &Launcher, hashes: Vec<String>) -> Result<HashSet<String>> {
+    let versions = launcher
+        .modrinth()
+        .version_get_from_multiple_hashes(hashes)
+        .await?;
+    let mut ids: Vec<&str> = versions.values().map(|v| v.project_id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let projects = launcher.modrinth().project_get_multiple(&ids).await?;
+    let unsupported: HashSet<&str> = projects
+        .iter()
+        .filter(|p| p.server_side == ferinth::structures::project::SideType::Unsupported)
+        .map(|p| p.id.as_str())
+        .collect();
+    Ok(versions
+        .into_iter()
+        .filter(|(_, v)| unsupported.contains(v.project_id.as_str()))
+        .map(|(hash, _)| hash)
+        .collect())
+}
+
+/// Downloads one file, trying each of its mirrors in turn.
+async fn download_one(launcher: &Launcher, file: &PlanFile, dir: &Path) -> Result<()> {
+    let dest = safe_join(dir, &file.path)
+        .with_context(|| format!("the modpack has an unsafe path: {}", file.path))?;
+    if file.urls.is_empty() {
+        bail!("{} has no download links", file.path);
+    }
+    let mut last_error = None;
+    for url in &file.urls {
+        match launcher
+            .http()
+            .download(url, &dest, file.hash.as_ref(), &|_, _| {})
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error
+        .unwrap()
+        .context(format!("could not download {}", file.path)))
+}
+
+/// Copies each of `overrides.folders` from the archive into `dir`.
+fn extract(overrides: &Overrides, dir: &Path) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&overrides.archive)?)?;
+    for prefix in &overrides.folders {
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            let name = entry.name().replace('\\', "/");
+            let Some(relative) = name.strip_prefix(prefix.as_str()) else {
+                continue;
+            };
+            if relative.is_empty() {
+                continue;
+            }
+            let dest = safe_join(dir, relative)
+                .with_context(|| format!("the modpack has an unsafe path: {name}"))?;
+            if entry.is_dir() {
+                std::fs::create_dir_all(&dest)?;
+                continue;
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out = std::fs::File::create(&dest)?;
+            std::io::copy(&mut entry, &mut out)?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Archives on disk
+// ---------------------------------------------------------------------------
+
+enum ArchiveKind {
+    Mrpack,
+    CurseForge,
+}
+
+impl ArchiveKind {
+    fn detect(path: &Path) -> Result<Self> {
+        let zip = zip::ZipArchive::new(std::fs::File::open(path)?)
+            .context("the modpack is not a valid zip file")?;
+        let has = |name: &str| zip.file_names().any(|n| n == name);
+        if has(MRPACK_INDEX) {
+            Ok(ArchiveKind::Mrpack)
+        } else if has(curseforge::MANIFEST) {
+            Ok(ArchiveKind::CurseForge)
+        } else {
+            bail!(
+                "this is not a modpack Baleya knows: it has neither {MRPACK_INDEX} (Modrinth) \
+                 nor {} (CurseForge)",
+                curseforge::MANIFEST
+            )
+        }
+    }
+}
+
+/// Reads a text file out of a zip.
+pub(crate) fn read_zip_text(archive: &Path, name: &str) -> Result<String> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)
+        .context("the modpack is not a valid zip file")?;
+    let mut text = String::new();
+    zip.by_name(name)
+        .with_context(|| format!("the modpack has no {name}"))?
+        .read_to_string(&mut text)?;
+    Ok(text)
+}
+
+// ---------------------------------------------------------------------------
+// Modrinth's .mrpack format
+//
+// A zip holding `modrinth.index.json` (the Minecraft and loader versions, plus
+// files to download with hashes and per-side support) and override folders:
+// `overrides/` for both sides, `server-overrides/` on top for servers.
+// Reference: https://support.modrinth.com/en/articles/8802351
+// ---------------------------------------------------------------------------
+
+const MRPACK_INDEX: &str = "modrinth.index.json";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackIndex {
-    pub format_version: u32,
     pub game: String,
     pub version_id: String,
     pub name: String,
-    #[serde(default)]
-    pub summary: Option<String>,
     pub files: Vec<PackFile>,
     pub dependencies: HashMap<String, String>,
 }
@@ -48,32 +423,33 @@ pub struct PackFile {
     #[serde(default)]
     pub env: Option<HashMap<String, String>>,
     pub downloads: Vec<String>,
-    #[serde(default)]
-    pub file_size: u64,
 }
 
 impl PackFile {
-    /// Files without an `env` are needed on both sides.
-    pub fn needed_on_server(&self) -> bool {
-        self.env
-            .as_ref()
-            .and_then(|env| env.get("server"))
-            .is_none_or(|side| side != "unsupported")
+    fn server_side(&self) -> ServerSide {
+        match self.env.as_ref().and_then(|env| env.get("server")) {
+            Some(side) if side == "unsupported" => ServerSide::Unsupported,
+            Some(side) if side == "required" || side == "optional" => ServerSide::Needed,
+            _ => ServerSide::Unknown,
+        }
     }
 
-    /// True when the pack does not say whether the server needs this file.
-    fn server_support_unclear(&self) -> bool {
-        self.env
-            .as_ref()
-            .and_then(|env| env.get("server"))
-            .is_none_or(|side| side == "unknown")
-    }
-
-    fn hash(&self) -> Option<Hash> {
-        self.hashes
+    fn into_plan_file(self) -> PlanFile {
+        let server = self.server_side();
+        let sha1 = self.hashes.get("sha1").cloned();
+        let hash = self
+            .hashes
             .get("sha512")
             .map(|h| Hash::Sha512(h.clone()))
-            .or_else(|| self.hashes.get("sha1").map(|h| Hash::Sha1(h.clone())))
+            .or_else(|| sha1.clone().map(Hash::Sha1));
+        PlanFile {
+            path: self.path,
+            urls: self.downloads,
+            hash,
+            sha1,
+            server,
+            meta: None,
+        }
     }
 }
 
@@ -100,295 +476,86 @@ impl PackIndex {
     }
 }
 
-/// Where a modpack comes from.
-#[derive(Clone, Debug)]
-pub enum ModpackSource {
-    /// An `.mrpack` file on disk.
-    File(PathBuf),
-    /// A modpack version on Modrinth.
-    Modrinth {
-        project_id: String,
-        version_id: String,
-    },
-}
-
-pub struct ModpackInstall {
-    pub source: ModpackSource,
-    /// Defaults to the modpack's name.
-    pub name: Option<String>,
-    pub memory_mb: u32,
-    pub accept_eula: bool,
-}
-
-pub fn read_index(mrpack: &Path) -> Result<PackIndex> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(mrpack)?)
-        .context("the modpack is not a valid zip file")?;
-    let mut text = String::new();
-    zip.by_name(INDEX_FILE)
-        .context("the modpack has no modrinth.index.json")?
-        .read_to_string(&mut text)?;
-    let index: PackIndex =
-        serde_json::from_str(&text).context("modrinth.index.json is not valid")?;
+fn mrpack_plan(
+    archive: &Path,
+    link: Option<ModpackLink>,
+    icon_url: Option<String>,
+) -> Result<PackPlan> {
+    let index: PackIndex = serde_json::from_str(&read_zip_text(archive, MRPACK_INDEX)?)
+        .context("modrinth.index.json is not valid")?;
     if index.game != "minecraft" {
         bail!("the modpack is for {}, not Minecraft", index.game);
     }
-    Ok(index)
-}
-
-/// Creates a new server from a modpack.
-pub async fn install(
-    launcher: &Launcher,
-    request: ModpackInstall,
-    reporter: &Reporter,
-) -> Result<ServerConfig> {
-    let (mrpack, link, icon_url) = fetch(launcher, &request.source, reporter).await?;
-    let index = {
-        let mrpack = mrpack.clone();
-        tokio::task::spawn_blocking(move || read_index(&mrpack)).await??
-    };
     let (game_version, loader, loader_version) = index.target()?;
     let link = link.unwrap_or_else(|| ModpackLink {
+        source: Source::Modrinth,
         project_id: None,
         version_id: None,
         title: index.name.clone(),
         version_number: index.version_id.clone(),
     });
-
-    let name = request.name.clone().unwrap_or_else(|| index.name.clone());
-    let new = NewServer {
-        name,
+    Ok(PackPlan {
+        name: index.name,
         game_version,
         loader,
         loader_version,
-        memory_mb: request.memory_mb,
-        accept_eula: request.accept_eula,
-    };
-    let (id, dir) = instance::allocate(launcher, &new.name)?;
-    let result = async {
-        let mut config = instance::install_base(launcher, &id, &new, reporter).await?;
-        download_files(launcher, &index, &dir, reporter).await?;
-        progress::step(reporter, "Copying modpack files");
-        let (mrpack, dir2) = (mrpack.clone(), dir.clone());
-        tokio::task::spawn_blocking(move || extract_overrides(&mrpack, &dir2)).await??;
-        config.modpack = Some(link);
-        config.icon_url = icon_url;
-        config.save(launcher)?;
-        progress::step(reporter, "Identifying mods");
-        if let Err(error) = mods::identify_unknown(launcher, &mut config, true).await {
-            tracing::warn!("could not identify modpack mods: {error:#}");
-        }
-        progress::step(reporter, "Done");
-        Ok::<_, anyhow::Error>(config)
-    }
-    .await;
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    result
+        files: index
+            .files
+            .into_iter()
+            .map(PackFile::into_plan_file)
+            .collect(),
+        overrides: vec![Overrides {
+            archive: archive.to_path_buf(),
+            folders: vec!["overrides/".into(), "server-overrides/".into()],
+        }],
+        manual: Vec::new(),
+        link,
+        icon_url,
+    })
 }
 
-async fn fetch(
+async fn modrinth_plan(
     launcher: &Launcher,
-    source: &ModpackSource,
+    project_id: &str,
+    version_id: &str,
     reporter: &Reporter,
-) -> Result<(PathBuf, Option<ModpackLink>, Option<String>)> {
-    match source {
-        ModpackSource::File(path) => Ok((path.clone(), None, None)),
-        ModpackSource::Modrinth {
-            project_id,
-            version_id,
-        } => {
-            progress::step(reporter, "Looking up the modpack");
-            let project = launcher.modrinth().project_get(project_id).await?;
-            let version = launcher.modrinth().version_get(version_id).await?;
-            let file = version
-                .files
-                .iter()
-                .find(|f| f.primary)
-                .or(version.files.first())
-                .context("this modpack version has no files")?;
-            if !file.filename.ends_with(".mrpack") {
-                bail!("this modpack version is not in Modrinth's .mrpack format");
-            }
-            let dest = launcher
-                .dirs()
-                .cache()
-                .join(format!("{}.mrpack", version.id));
-            let message = format!("Downloading {}", project.title);
-            launcher
-                .http()
-                .download(
-                    file.url.as_str(),
-                    &dest,
-                    Some(&Hash::Sha1(file.hashes.sha1.clone())),
-                    &|d, t| {
-                        progress::fraction(reporter, &message, d, t.unwrap_or(file.size as u64))
-                    },
-                )
-                .await?;
-            let link = ModpackLink {
-                project_id: Some(project.id.clone()),
-                version_id: Some(version.id.clone()),
-                title: project.title.clone(),
-                version_number: version.version_number.clone(),
-            };
-            Ok((dest, Some(link), project.icon_url.map(|u| u.to_string())))
-        }
-    }
-}
-
-async fn download_files(
-    launcher: &Launcher,
-    index: &PackIndex,
-    dir: &Path,
-    reporter: &Reporter,
-) -> Result<()> {
-    // Each download future owns its data, so the stream of futures is Send.
-    let files: Vec<PackFile> = index
+) -> Result<PackPlan> {
+    let project = launcher.modrinth().project_get(project_id).await?;
+    let version = launcher.modrinth().version_get(version_id).await?;
+    let file = version
         .files
         .iter()
-        .filter(|f| f.needed_on_server())
-        .cloned()
-        .collect();
-    let files = drop_client_only(launcher, files).await;
-    let total = files.len() as u64;
-    let done = Arc::new(AtomicU64::new(0));
-    let message = format!("Downloading {total} mods and files");
-    progress::fraction(reporter, &message, 0, total);
-
-    let results: Vec<Result<()>> = futures_util::stream::iter(files)
-        .map(|file| {
-            let (launcher, dir, reporter) = (launcher.clone(), dir.to_path_buf(), reporter.clone());
-            let (done, message) = (done.clone(), message.clone());
-            async move {
-                download_one(&launcher, &file, &dir).await?;
-                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                progress::fraction(&reporter, &message, n, total);
-                Ok(())
-            }
-        })
-        .buffer_unordered(DOWNLOAD_CONCURRENCY)
-        .collect()
-        .await;
-    results.into_iter().collect()
-}
-
-/// Pack authors often leave a file's server support blank or "unknown". For
-/// those files, asks Modrinth, which records whether each project runs on a
-/// server, and drops the ones it marks unsupported. A client-only mod would
-/// otherwise crash the server at start. If Modrinth cannot be reached, keeps
-/// every file.
-async fn drop_client_only(launcher: &Launcher, files: Vec<PackFile>) -> Vec<PackFile> {
-    let hashes: Vec<String> = files
-        .iter()
-        .filter(|f| f.server_support_unclear())
-        .filter_map(|f| f.hashes.get("sha1").cloned())
-        .collect();
-    if hashes.is_empty() {
-        return files;
+        .find(|f| f.primary)
+        .or(version.files.first())
+        .context("this modpack version has no files")?;
+    if !file.filename.ends_with(".mrpack") {
+        bail!("this modpack version is not in Modrinth's .mrpack format");
     }
-    let client_only = match client_only_hashes(launcher, hashes).await {
-        Ok(set) => set,
-        Err(error) => {
-            tracing::warn!("could not check which modpack files are client-only: {error:#}");
-            return files;
-        }
-    };
-    files
-        .into_iter()
-        .filter(|f| {
-            let skip = f
-                .hashes
-                .get("sha1")
-                .is_some_and(|h| client_only.contains(h));
-            if skip {
-                tracing::info!("skipping client-only {}", f.path);
-            }
-            !skip
-        })
-        .collect()
-}
-
-/// Returns the sha1 hashes, out of `hashes`, of files whose Modrinth project
-/// does not run on a server.
-async fn client_only_hashes(
-    launcher: &Launcher,
-    hashes: Vec<String>,
-) -> Result<std::collections::HashSet<String>> {
-    let versions = launcher
-        .modrinth()
-        .version_get_from_multiple_hashes(hashes)
+    let dest = launcher
+        .dirs()
+        .cache()
+        .join(format!("{}.mrpack", version.id));
+    let message = format!("Downloading {}", project.title);
+    launcher
+        .http()
+        .download(
+            file.url.as_str(),
+            &dest,
+            Some(&Hash::Sha1(file.hashes.sha1.clone())),
+            &|d, t| progress::fraction(reporter, &message, d, t.unwrap_or(file.size as u64)),
+        )
         .await?;
-    let mut ids: Vec<&str> = versions.values().map(|v| v.project_id.as_str()).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    if ids.is_empty() {
-        return Ok(Default::default());
-    }
-    let projects = launcher.modrinth().project_get_multiple(&ids).await?;
-    let unsupported: std::collections::HashSet<&str> = projects
-        .iter()
-        .filter(|p| p.server_side == ferinth::structures::project::SideType::Unsupported)
-        .map(|p| p.id.as_str())
-        .collect();
-    Ok(versions
-        .into_iter()
-        .filter(|(_, v)| unsupported.contains(v.project_id.as_str()))
-        .map(|(hash, _)| hash)
-        .collect())
-}
-
-/// Downloads one modpack file, trying each of its mirrors in turn.
-async fn download_one(launcher: &Launcher, file: &PackFile, dir: &Path) -> Result<()> {
-    let dest = safe_join(dir, &file.path)
-        .with_context(|| format!("the modpack has an unsafe path: {}", file.path))?;
-    if file.downloads.is_empty() {
-        bail!("{} has no download links", file.path);
-    }
-    let hash = file.hash();
-    let mut last_error = None;
-    for url in &file.downloads {
-        match launcher
-            .http()
-            .download(url, &dest, hash.as_ref(), &|_, _| {})
-            .await
-        {
-            Ok(()) => return Ok(()),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(last_error
-        .unwrap()
-        .context(format!("could not download {}", file.path)))
-}
-
-/// Copies `overrides/` and then `server-overrides/` from the pack into `dir`.
-fn extract_overrides(mrpack: &Path, dir: &Path) -> Result<()> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(mrpack)?)?;
-    for prefix in ["overrides/", "server-overrides/"] {
-        for i in 0..zip.len() {
-            let mut entry = zip.by_index(i)?;
-            let name = entry.name().replace('\\', "/");
-            let Some(relative) = name.strip_prefix(prefix) else {
-                continue;
-            };
-            if relative.is_empty() {
-                continue;
-            }
-            let dest = safe_join(dir, relative)
-                .with_context(|| format!("the modpack has an unsafe path: {name}"))?;
-            if entry.is_dir() {
-                std::fs::create_dir_all(&dest)?;
-                continue;
-            }
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut out = std::fs::File::create(&dest)?;
-            std::io::copy(&mut entry, &mut out)?;
-        }
-    }
-    Ok(())
+    let link = ModpackLink {
+        source: Source::Modrinth,
+        project_id: Some(project.id.clone()),
+        version_id: Some(version.id.clone()),
+        title: project.title.clone(),
+        version_number: version.version_number.clone(),
+    };
+    let icon = project.icon_url.map(|u| u.to_string());
+    let mut plan = mrpack_plan(&dest, Some(link), icon)?;
+    plan.name = project.title;
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -403,26 +570,44 @@ mod tests {
                 HashMap::from([("client".into(), c.into()), ("server".into(), s.into())])
             }),
             downloads: vec![],
-            file_size: 0,
         }
     }
 
     #[test]
-    fn server_side_filter() {
-        assert!(file(None).needed_on_server());
-        assert!(file(Some(("required", "required"))).needed_on_server());
-        assert!(file(Some(("required", "optional"))).needed_on_server());
-        assert!(!file(Some(("required", "unsupported"))).needed_on_server());
+    fn mrpack_server_side() {
+        assert_eq!(file(None).server_side(), ServerSide::Unknown);
+        assert_eq!(
+            file(Some(("required", "required"))).server_side(),
+            ServerSide::Needed
+        );
+        assert_eq!(
+            file(Some(("required", "optional"))).server_side(),
+            ServerSide::Needed
+        );
+        assert_eq!(
+            file(Some(("required", "unknown"))).server_side(),
+            ServerSide::Unknown
+        );
+        assert_eq!(
+            file(Some(("required", "unsupported"))).server_side(),
+            ServerSide::Unsupported
+        );
+    }
+
+    #[test]
+    fn client_folders() {
+        assert!(is_client_path("shaderpacks/x/shaders/a.fsh"));
+        assert!(is_client_path("kubejs/assets/kubejs/textures/a.png"));
+        assert!(!is_client_path("kubejs/server_scripts/a.js"));
+        assert!(!is_client_path("datapacks/ftb/data/a.json"));
     }
 
     #[test]
     fn target_from_dependencies() {
         let index = PackIndex {
-            format_version: 1,
             game: "minecraft".into(),
             version_id: "1".into(),
             name: "Pack".into(),
-            summary: None,
             files: vec![],
             dependencies: HashMap::from([
                 ("minecraft".into(), "1.21.1".into()),

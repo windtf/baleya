@@ -1,6 +1,6 @@
 //! Small text formatting helpers.
 
-pub fn downloads(n: usize) -> String {
+pub fn downloads(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),
         1_000..1_000_000 => format!("{:.1}K", n as f64 / 1_000.0).replace(".0K", "K"),

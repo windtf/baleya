@@ -1,5 +1,6 @@
 //! The "New server" dialog: name, Minecraft version, loader, loader version,
-//! memory and the EULA. It can also start from a `.mrpack` file instead.
+//! memory and the EULA. It can also start from a modpack file instead (Modrinth `.mrpack` or
+//! CurseForge `.zip`).
 
 use crate::pages::{MEMORY_CHOICES_MB, memory_index, memory_labels};
 use crate::runtime;
@@ -223,7 +224,7 @@ impl CreateServerForm {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Choose a modpack (.mrpack)".into()),
+            prompt: Some("Choose a modpack (.mrpack or CurseForge .zip)".into()),
         });
         let memory_mb = self.memory_mb(cx);
         let accept_eula = self.eula;
@@ -351,7 +352,7 @@ impl Render for CreateServerForm {
                         Button::new("import-mrpack")
                             .ghost()
                             .icon(Icon::new(Lucide::FileUp))
-                            .label("Import .mrpack…")
+                            .label("Import modpack file…")
                             .disabled(!self.eula)
                             .tooltip("Create the server from a modpack file")
                             .on_click(

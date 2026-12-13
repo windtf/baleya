@@ -6,9 +6,9 @@
 
 use crate::runtime;
 use baleya_core::instance::{self, NewServer, ServerConfig};
-use baleya_core::modpack::{self, ModpackInstall, ModpackSource};
+use baleya_core::modpack::{self, ModpackInstall};
 use baleya_core::runner::{self, RunningServer, ServerEvent};
-use baleya_core::{Launcher, Progress, Reporter, mods};
+use baleya_core::{Launcher, Progress, Reporter, Source, mods};
 use gpui_kit::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -67,9 +67,9 @@ pub struct Session {
 pub struct Job {
     pub id: u64,
     pub title: SharedString,
-    /// The Modrinth project being installed, if any. Titles are not unique,
+    /// The project being installed, if any. Titles are not unique,
     /// so the Discover page matches jobs by this instead.
-    pub project: Option<String>,
+    pub project: Option<(Source, String)>,
     pub progress: Progress,
     pub error: Option<SharedString>,
 }
@@ -163,7 +163,7 @@ impl AppState {
     fn start_job<T, W, F, D>(
         &mut self,
         title: String,
-        project: Option<String>,
+        project: Option<(Source, String)>,
         work: W,
         done: D,
         cx: &mut Context<Self>,
@@ -264,10 +264,10 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let launcher = self.launcher.clone();
-        let project = match &request.source {
-            ModpackSource::Modrinth { project_id, .. } => Some(project_id.clone()),
-            ModpackSource::File(_) => None,
-        };
+        let project = request
+            .source
+            .project()
+            .map(|(source, id)| (source, id.to_string()));
         self.start_job(
             format!("Installing {title}"),
             project,
@@ -285,6 +285,7 @@ impl AppState {
     pub fn install_mod(
         &mut self,
         server_id: &str,
+        source: Source,
         project_id: String,
         title: String,
         cx: &mut Context<Self>,
@@ -295,10 +296,10 @@ impl AppState {
         let launcher = self.launcher.clone();
         self.start_job(
             format!("Installing {title}"),
-            Some(project_id.clone()),
+            Some((source, project_id.clone())),
             move |reporter| async move {
                 let installed =
-                    mods::install(&launcher, &mut config, &project_id, &reporter).await?;
+                    mods::install(&launcher, &mut config, source, &project_id, &reporter).await?;
                 Ok((config, installed))
             },
             |this, (config, installed): (ServerConfig, Vec<String>), cx| {
@@ -309,10 +310,13 @@ impl AppState {
         );
     }
 
-    pub fn is_installing(&self, project_id: &str) -> bool {
-        self.jobs
-            .iter()
-            .any(|j| j.error.is_none() && j.project.as_deref() == Some(project_id))
+    pub fn is_installing(&self, source: Source, project_id: &str) -> bool {
+        self.jobs.iter().any(|j| {
+            j.error.is_none()
+                && j.project
+                    .as_ref()
+                    .is_some_and(|(s, id)| *s == source && id == project_id)
+        })
     }
 
     // -----------------------------------------------------------------------

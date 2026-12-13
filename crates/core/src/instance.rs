@@ -3,6 +3,7 @@
 
 use crate::loader::{self, InstallRequest, LaunchTarget, Loader};
 use crate::progress::{self, Reporter};
+use crate::source::Source;
 use crate::util::{now_unix, slugify};
 use crate::{Launcher, eula, java, mojang};
 use anyhow::{Context, Result, bail};
@@ -35,14 +36,22 @@ pub struct ServerConfig {
     /// `.disabled` suffix). Files added by hand have no entry.
     #[serde(default)]
     pub mods: BTreeMap<String, ModMeta>,
+    /// Modpack files whose authors forbid other apps from downloading them.
+    /// The user downloads each from its page and drops it into the server.
+    #[serde(default)]
+    pub manual_downloads: Vec<ManualDownload>,
     pub created_at: u64,
     #[serde(default)]
     pub last_started_at: Option<u64>,
 }
 
-/// The Modrinth modpack a server was created from.
+/// The modpack a server was created from.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModpackLink {
+    /// Servers made before CurseForge and FTB support have no source and
+    /// came from Modrinth.
+    #[serde(default)]
+    pub source: Source,
     pub project_id: Option<String>,
     pub version_id: Option<String>,
     pub title: String,
@@ -51,6 +60,8 @@ pub struct ModpackLink {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModMeta {
+    #[serde(default)]
+    pub source: Source,
     pub project_id: Option<String>,
     pub version_id: Option<String>,
     pub title: String,
@@ -58,6 +69,27 @@ pub struct ModMeta {
     pub icon_url: Option<String>,
     #[serde(default)]
     pub from_modpack: bool,
+}
+
+/// A file the user has to download by hand.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManualDownload {
+    pub title: String,
+    pub file_name: String,
+    /// Where to download it.
+    pub page_url: String,
+    /// Where it goes, relative to the server folder (`mods/x.jar`).
+    pub path: String,
+}
+
+impl ManualDownload {
+    /// True once the file is in place (enabled or disabled).
+    pub fn is_done(&self, server_dir: &std::path::Path) -> bool {
+        let path = server_dir.join(&self.path);
+        let mut disabled = path.clone().into_os_string();
+        disabled.push(".disabled");
+        path.exists() || std::path::Path::new(&disabled).exists()
+    }
 }
 
 impl ServerConfig {
@@ -236,6 +268,7 @@ pub(crate) async fn install_base(
         modpack: None,
         icon_url: None,
         mods: BTreeMap::new(),
+        manual_downloads: Vec::new(),
         created_at: now_unix(),
         last_started_at: None,
     })

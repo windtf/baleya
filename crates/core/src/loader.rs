@@ -490,6 +490,18 @@ async fn install_forge_like(
         })
         .await?;
 
+    // Installers for Minecraft 1.16 and older download the vanilla server
+    // themselves from old Mojang URLs, unless `minecraft_server.<ver>.jar`
+    // is already there. Fetch it from the current manifest so the installer
+    // does not depend on those URLs.
+    if compare_versions(request.game_version, "1.17") == std::cmp::Ordering::Less {
+        let detail = crate::mojang::version_detail(launcher, request.game_version).await?;
+        let vanilla = request
+            .server_dir
+            .join(format!("minecraft_server.{}.jar", request.game_version));
+        crate::mojang::download_server_jar(launcher, &detail, &vanilla, reporter).await?;
+    }
+
     progress::step(reporter, format!("Installing {}", request.loader));
     run_installer(
         request.java,
@@ -622,7 +634,9 @@ async fn run_installer(
     }
     let status = child.wait().await?;
     let _ = std::fs::write(&log_path, &log);
-    if !status.success() {
+    // Old Forge installers report failure in their output but exit with 0.
+    let failed = !status.success() || log.contains("There was an error during installation");
+    if failed {
         let tail: Vec<&str> = log.lines().rev().take(15).collect();
         let tail: Vec<&str> = tail.into_iter().rev().collect();
         bail!(

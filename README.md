@@ -15,14 +15,16 @@ it is copied from the Modrinth App, which is GPL-licensed.
 
 - **Create a server** for Vanilla, Fabric, Quilt, Forge or NeoForge, on any
   Minecraft release, including the 2026 versions (26.x).
-- **Create a server from a modpack**: browse Modrinth modpacks that support
-  servers, or import an `.mrpack` file. Client-only mods are skipped, and
-  `server-overrides/` are applied.
+- **Create a server from a modpack** from **Modrinth, CurseForge or FTB**, or
+  import a Modrinth `.mrpack` or CurseForge `.zip`. Client-only mods are
+  skipped. Files whose authors forbid app downloads are listed on the Mods tab
+  with links, to download by hand (as Prism Launcher does).
 - **Java is handled for you.** Each Minecraft version needs a particular Java
   version; Baleya downloads the right Eclipse Temurin runtime and reuses it.
-- **Add mods** from Modrinth. Search only shows mods that run on a server with
-  your loader and Minecraft version; required dependencies install
-  automatically. Toggle or remove mods from the Mods tab.
+- **Add mods** from Modrinth or CurseForge. Search only shows mods for your
+  loader and Minecraft version; required dependencies install automatically.
+  The same mod from two sources is never installed twice (Baleya compares the
+  mod ids inside the jars). Toggle or remove mods from the Mods tab.
 - **Run the server** with a live console, send commands, and stop it cleanly
   (the world is saved). Closing Baleya stops running servers first.
 - **Settings**: name, memory, extra Java arguments, and the common
@@ -49,9 +51,29 @@ by installing and booting a real server until it printed `Done`:
 | Forge | 1.20.1, 1.21.1, 26.4 |
 | NeoForge | 1.21.1, 26.4 |
 
-Also tested: installing mods with dependencies and booting with them; installing
-the Cobblemon modpack from Modrinth (34 server mods) and booting it; every
-screen of the app, driven on a virtual display.
+Also booted: Forge 1.12.2, and these modpacks, each installed and run until
+`Done`:
+
+| Modpack | Source | Server |
+| --- | --- | --- |
+| Cobblemon Official Modpack | Modrinth | Fabric 1.21.1, 34 mods |
+| Create+ | Modrinth | NeoForge 1.21.1, 105 mods |
+| Nomifactory CEu 1.7.7 | CurseForge (API, and the `.zip` imported from disk) | Forge 1.12.2, 139 mods |
+| FTB StoneBlock 4 1.25.0 | FTB | NeoForge 1.21.1, 388 mods |
+
+Also tested: adding mods with dependencies from Modrinth and CurseForge and
+booting with them, including the same dependency from both; every screen of the
+app, driven on a virtual display.
+
+### The CurseForge API key
+
+CurseForge only answers apps that send an API key, and each app needs its own
+(apply at [console.curseforge.com](https://console.curseforge.com/)). The key
+is **built into release builds**: set `BALEYA_CURSEFORGE_KEY` when compiling.
+CI does this from the repository secret `CURSEFORGE_API_KEY`. Builds without a
+key work, with CurseForge switched off. For development, setting
+`BALEYA_CURSEFORGE_KEY` at run time overrides the built-in key. Never commit
+the key.
 
 **Not yet tested on macOS or Windows.** The code makes Windows-safe choices
 (Windows run scripts for Forge and NeoForge, no console window popping up,
@@ -129,10 +151,18 @@ crates/app    baleya: the GPUI desktop app
   installers. For Forge and NeoForge, Baleya reads the `run.sh` / `run.bat` the
   installer writes rather than guessing file paths, so new installer layouts
   keep working.
-- `modrinth`, `mods`, `modpack`: Modrinth search (through the
-  [`ferinth`](https://crates.io/crates/ferinth) client), mod installs with
-  dependencies, and `.mrpack` installs written from the
+- `source`: the three sources (`Source::Modrinth`, `CurseForge`, `Ftb`)
+  behind one set of types, the way `loader` treats loaders. `modrinth` uses the
+  [`ferinth`](https://crates.io/crates/ferinth) client; `curseforge` and `ftb`
+  are small clients for the few endpoints Baleya needs (`furse`, the
+  CurseForge crate, lacks search and pins an older `reqwest`).
+- `modpack`: every source turns its pack format into one `PackPlan` (game,
+  loader, files, folders to copy, manual downloads), and one installer builds
+  the server from it. `.mrpack` support follows the
   [public format spec](https://support.modrinth.com/en/articles/8802351-modrinth-modpack-format-mrpack).
+  Files a pack leaves unlabeled are checked against Modrinth's server-support
+  data; FTB labels every file, so its labels are trusted as they are.
+- `mods`: the mods folder, and installs with dependencies from either source.
   Every download is checked against its hash.
 - `runner`: starts the server, streams its console, sends commands, and stops
   it (sends `stop`, then kills it if it has not exited after 60 seconds).
@@ -150,17 +180,9 @@ Suggested order, most useful first:
 
 1. **Try it on macOS and Windows.** Check Java download and unpacking, the file
    picker, "Open folder", and that the console shows text correctly.
-2. **Add CurseForge** (and other sources, as Prism Launcher does). Many
-   packs, such as Nomifactory, are only on CurseForge. This needs three things:
-   - An API key. CurseForge gives keys to apps that apply at
-     console.curseforge.com; ship it with the app or let users paste their own.
-   - Importing CurseForge pack zips (`manifest.json` lists project and file IDs
-     instead of URLs, and loaders as `forge-47.2.0`).
-   - A fallback for mods whose authors forbid third-party downloads
-     (`allowModDistribution: false`): list them and open their pages so the
-     user can download them by hand, as Prism does.
-   A `Source` trait in core (search, versions, download) would keep Modrinth
-   and CurseForge equal, the same way loaders are.
+2. **More modpack sources**: Prism Launcher also has ATLauncher and Technic.
+   Both host mostly older packs (Minecraft 1.6 to 1.12) with their own
+   formats; each would be a new module that produces a `PackPlan`.
 3. **Use better controls in Settings.** Booleans and enums in
    `server.properties` are plain text fields; switches and selects would be
    friendlier.
@@ -174,12 +196,15 @@ Suggested order, most useful first:
    - Closing the window while servers run freezes it for up to 30 seconds while
      they save. A "Stopping servers…" message would help.
    - The console may stop one line short of the bottom when a server exits.
-   - Forge for Minecraft 1.12 and older is untested; old installers fetch from
-     hosts that no longer exist.
+   - Forge older than 1.12.2 is untested. For 1.16 and older, Baleya downloads
+     the vanilla server itself, because old installers use retired Mojang URLs.
+   - A mod Modrinth calls client-only is skipped from CurseForge and Modrinth
+     packs that do not label it. Modrinth is right almost always, but a pack's
+     world generation can depend on such a mod.
 
 ## Licenses
 
 Baleya is Apache-2.0. GPUI and GPUI Kit are Apache-2.0; the bundled Lucide
 icons are ISC. Minecraft is a trademark of Mojang; Baleya is not affiliated
-with Mojang, Microsoft or Modrinth. Users must accept the
+with Mojang, Microsoft, Modrinth, CurseForge or FTB. Users must accept the
 [Minecraft EULA](https://aka.ms/MinecraftEULA) before a server will start.

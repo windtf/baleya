@@ -16,6 +16,7 @@ icon_assets!(
         ExternalLink,
         FileUp,
         FolderOpen,
+        Info,
         Play,
         Plus,
         Search,

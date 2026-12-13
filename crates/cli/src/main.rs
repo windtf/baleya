@@ -4,8 +4,8 @@
 use anyhow::{Context, Result};
 use baleya_core::instance::{self, DEFAULT_MEMORY_MB};
 use baleya_core::modpack::{self, ModpackInstall, ModpackSource};
-use baleya_core::modrinth::{self, ProjectKind, SearchQuery, SortBy};
 use baleya_core::runner::{self, ServerEvent};
+use baleya_core::source::{self, ProjectKind, SearchQuery, SortBy, Source};
 use baleya_core::{Launcher, Loader, NewServer, Progress, Reporter, loader, mods, mojang};
 use clap::{Parser, Subcommand};
 use std::io::Write;
@@ -46,8 +46,11 @@ enum Command {
         #[arg(long)]
         accept_eula: bool,
     },
-    /// Create a server from a modpack: an .mrpack file or a Modrinth version.
+    /// Create a server from a modpack: an .mrpack or CurseForge .zip file, or
+    /// a modpack version from Modrinth, CurseForge or FTB.
     Modpack {
+        #[arg(long, default_value = "modrinth", value_parser = parse_source)]
+        source: Source,
         #[arg(long, conflicts_with_all = ["project", "version"])]
         file: Option<PathBuf>,
         #[arg(long, requires = "version")]
@@ -61,9 +64,11 @@ enum Command {
         #[arg(long)]
         accept_eula: bool,
     },
-    /// Search Modrinth for server mods or modpacks.
+    /// Search for server mods or modpacks.
     Search {
         query: String,
+        #[arg(long, default_value = "modrinth", value_parser = parse_source)]
+        source: Source,
         #[arg(long)]
         modpacks: bool,
         #[arg(long = "mc")]
@@ -72,9 +77,18 @@ enum Command {
         loader: Option<String>,
     },
     /// List a modpack's versions.
-    PackVersions { project: String },
-    /// Install a Modrinth mod (and its required dependencies) into a server.
-    AddMod { server: String, project: String },
+    PackVersions {
+        project: String,
+        #[arg(long, default_value = "modrinth", value_parser = parse_source)]
+        source: Source,
+    },
+    /// Install a mod (and its required dependencies) into a server.
+    AddMod {
+        server: String,
+        project: String,
+        #[arg(long, default_value = "modrinth", value_parser = parse_source)]
+        source: Source,
+    },
     /// List a server's mods.
     Mods { server: String },
     /// Run a server in the foreground. Lines typed on stdin are sent as commands.
@@ -106,6 +120,10 @@ fn reporter() -> Reporter {
             eprintln!("  {line}");
         }
     })
+}
+
+fn parse_source(s: &str) -> Result<Source, String> {
+    Source::from_id(s).ok_or_else(|| format!("unknown source {s}; use modrinth, curseforge or ftb"))
 }
 
 fn parse_loader(s: &str) -> Result<Loader> {
@@ -191,6 +209,7 @@ async fn main() -> Result<()> {
             println!("launch: java {}", runner::java_args(&config).join(" "));
         }
         Command::Modpack {
+            source,
             file,
             project,
             version,
@@ -200,7 +219,8 @@ async fn main() -> Result<()> {
         } => {
             let source = match (file, project, version) {
                 (Some(file), _, _) => ModpackSource::File(file),
-                (None, Some(project_id), Some(version_id)) => ModpackSource::Modrinth {
+                (None, Some(project_id), Some(version_id)) => ModpackSource::Remote {
+                    source,
                     project_id,
                     version_id,
                 },
@@ -226,15 +246,27 @@ async fn main() -> Result<()> {
                 config.dir(&launcher).display()
             );
             println!("{} mods", mods::list(&launcher, &config)?.len());
+            if !config.manual_downloads.is_empty() {
+                println!(
+                    "{} files must be downloaded by hand into {}:",
+                    config.manual_downloads.len(),
+                    config.dir(&launcher).display()
+                );
+                for m in &config.manual_downloads {
+                    println!("  {} -> {}  ({})", m.title, m.path, m.page_url);
+                }
+            }
         }
         Command::Search {
             query,
+            source,
             modpacks,
             game_version,
             loader,
         } => {
-            let page = modrinth::search(
+            let page = source::search(
                 &launcher,
+                source,
                 &SearchQuery {
                     text: query,
                     kind: if modpacks {
@@ -258,24 +290,30 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Command::PackVersions { project } => {
-            for v in modrinth::modpack_versions(&launcher, &project)
+        Command::PackVersions { project, source } => {
+            for v in source::modpack_versions(&launcher, source, &project)
                 .await?
                 .iter()
                 .take(15)
             {
                 println!(
-                    "{:<10} {:<20} {} {}",
+                    "{:<10} {:<20} {} {} {}",
                     v.id,
                     v.version_number,
                     v.game_versions.join(","),
-                    v.loaders.join(",")
+                    v.loaders.join(","),
+                    v.published
                 );
             }
         }
-        Command::AddMod { server, project } => {
+        Command::AddMod {
+            server,
+            project,
+            source,
+        } => {
             let mut config = instance::load(&launcher, &server)?;
-            let installed = mods::install(&launcher, &mut config, &project, &reporter()).await?;
+            let installed =
+                mods::install(&launcher, &mut config, source, &project, &reporter()).await?;
             println!("installed: {}", installed.join(", "));
         }
         Command::Mods { server } => {

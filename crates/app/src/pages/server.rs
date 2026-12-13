@@ -405,12 +405,12 @@ impl ServerPage {
                 state.update(cx, |s, cx| s.navigate(Page::DiscoverMods(id.clone()), cx))
             });
 
-        if self.mods.is_empty() {
+        if self.mods.is_empty() && config.manual_downloads.is_empty() {
             return widgets::empty_state(
                 gpui_kit::component::IconName::Inbox,
                 "No mods yet",
                 format!(
-                    "Browse Modrinth for server mods that run on {} {}.",
+                    "Browse Modrinth or CurseForge for server mods that run on {} {}.",
                     config.loader, config.game_version
                 ),
                 Some(add.into_any_element()),
@@ -429,11 +429,13 @@ impl ServerPage {
             .map(|entry| self.mod_row(&launcher, entry, cx))
             .collect();
         let enabled = self.mods.iter().filter(|m| m.enabled).count();
+        let manual = self.manual_downloads(config, &launcher, cx);
 
         v_flex()
             .flex_1()
             .min_h_0()
             .gap_3()
+            .children(manual)
             .child(
                 h_flex()
                     .justify_between()
@@ -471,6 +473,115 @@ impl ServerPage {
             .into_any_element()
     }
 
+    /// Files the modpack's authors do not let other apps download. Shows each
+    /// with a link to its page until the file is in place.
+    fn manual_downloads(
+        &self,
+        config: &baleya_core::ServerConfig,
+        launcher: &baleya_core::Launcher,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dir = config.dir(launcher);
+        let pending: Vec<_> = config
+            .manual_downloads
+            .iter()
+            .filter(|m| !m.is_done(&dir))
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let mods_dir = config.mods_dir(launcher);
+        let rows = pending.into_iter().enumerate().map(|(i, item)| {
+            let url = item.page_url.clone();
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().font_medium().truncate().child(item.title))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(format!("Save as {}", item.path)),
+                        ),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("manual-{i}")))
+                        .outline()
+                        .small()
+                        .icon(Icon::new(Lucide::ExternalLink))
+                        .label("Download")
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+        });
+        Some(
+            v_flex()
+                .gap_2()
+                .p_4()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(theme.warning)
+                .bg(theme.warning.opacity(0.08))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().font_semibold().child(format!(
+                                    "{} files need downloading by hand",
+                                    config
+                                        .manual_downloads
+                                        .iter()
+                                        .filter(|m| !m.is_done(&dir))
+                                        .count()
+                                )))
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                    "Their authors do not allow other apps to download them. \
+                                     Download each one and put it in the mods folder.",
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_2()
+                                .child(
+                                    Button::new("manual-open-mods")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(Lucide::FolderOpen))
+                                        .label("Open mods folder")
+                                        .on_click(move |_, _, cx| {
+                                            let _ = std::fs::create_dir_all(&mods_dir);
+                                            cx.open_with_system(&mods_dir)
+                                        }),
+                                )
+                                .child(
+                                    Button::new("manual-check")
+                                        .ghost()
+                                        .small()
+                                        .label("Check again")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_mods(cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     fn mod_row(
         &self,
         launcher: &baleya_core::Launcher,
@@ -481,9 +592,12 @@ impl ServerPage {
         let title = entry.title().to_string();
         let icon = widgets::project_icon(launcher, icon_url.as_deref(), &title, px(36.), cx);
         let theme = cx.theme().clone();
+        // CurseForge often uses the file name as the version label.
         let detail = match entry.meta.as_ref().and_then(|m| m.version_number.clone()) {
-            Some(version) => format!("{version} · {}", entry.file_name),
-            None => entry.file_name.clone(),
+            Some(version) if version != entry.file_name => {
+                format!("{version} · {}", entry.file_name)
+            }
+            _ => entry.file_name.clone(),
         };
         let file = entry.file_name.clone();
         let file_for_delete = entry.file_name.clone();
