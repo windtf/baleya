@@ -110,9 +110,9 @@ impl JoinError {
                  Minecraft server did not answer. It may still be starting: try again \
                  in a moment."
                 .into(),
-            JoinError::Unreachable(detail) => format!(
-                "Could not reach Cloudflare ({detail}). Check your internet connection."
-            ),
+            JoinError::Unreachable(detail) => {
+                format!("Could not reach Cloudflare ({detail}). Check your internet connection.")
+            }
             JoinError::Unexpected(detail) => {
                 format!("Could not connect to your friend's server: {detail}")
             }
@@ -232,7 +232,10 @@ async fn open_tunnel(
         Ok(found) => found.collect(),
         Err(error) => {
             return Err(
-                if tokio::net::lookup_host(("trycloudflare.com", 443)).await.is_ok() {
+                if tokio::net::lookup_host(("trycloudflare.com", 443))
+                    .await
+                    .is_ok()
+                {
                     JoinError::Offline
                 } else {
                     JoinError::Unreachable(error.to_string())
@@ -273,7 +276,9 @@ async fn open_tunnel(
         404 | 530 => Err(JoinError::Offline),
         // The tunnel is up but the server behind it refused the connection.
         502..=504 => Err(JoinError::ServerNotAnswering),
-        other => Err(JoinError::Unexpected(format!("Cloudflare answered {other}"))),
+        other => Err(JoinError::Unexpected(format!(
+            "Cloudflare answered {other}"
+        ))),
     }
 }
 
@@ -338,9 +343,7 @@ async fn answer_status(client: &mut TcpStream, received: &[u8], message: &str) -
         "description": { "text": message },
     })
     .to_string();
-    client
-        .write_all(&frame(0x00, &mc_string(&status)))
-        .await?;
+    client.write_all(&frame(0x00, &mc_string(&status))).await?;
 
     // Wait for the ping (id 0x01, a long) and send it back.
     let mut buf = received.to_vec();
@@ -458,7 +461,10 @@ mod tests {
         let target = JoinTarget::default();
         assert!(!target.set("not a code"));
         assert!(target.set("big-red-fox"));
-        assert_eq!(target.get().as_deref(), Some("big-red-fox.trycloudflare.com"));
+        assert_eq!(
+            target.get().as_deref(),
+            Some("big-red-fox.trycloudflare.com")
+        );
     }
 
     #[test]

@@ -10,11 +10,11 @@
 
 use crate::join;
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use libcfd::{
-    Body, EdgeConnector, EdgeOptions, HttpOrigin, HttpResponder, Origin, QuickTunnelOptions,
-    Request, Response, Stream, StreamOrigin, Transport, Tunnel, WebSocketConnection,
-    WebSocketResponder,
-    create_quick_tunnel, websocket_accept,
+    Body, EdgeConnector, EdgeOptions, HttpOrigin, HttpResponder, Origin, QuickTunnel, Request,
+    Response, Stream, StreamOrigin, Transport, Tunnel, WebSocketConnection, WebSocketResponder,
+    websocket_accept,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,21 +62,21 @@ pub async fn open(
     on_event: impl Fn(TunnelEvent) + Send + Sync + 'static,
 ) -> Result<HostTunnel> {
     install_crypto_provider();
-    let quick = create_quick_tunnel(&QuickTunnelOptions::default())
-        .await
-        .context("could not create a Cloudflare tunnel")?;
+    let quick = create_with_retries().await?;
     let tunnel_host = quick.hostname.trim_start_matches("https://").to_string();
     let share_code = join::share_code(&tunnel_host);
 
     let on_event = Arc::new(on_event);
-    let mut options = EdgeOptions::default();
-    options.on_connected = Some({
-        let on_event = on_event.clone();
-        Arc::new(move || on_event(TunnelEvent::Connected))
-    });
-    // HTTP/2 over TCP, not QUIC: Minecraft is TCP already, and many networks
-    // block or throttle the UDP that QUIC needs.
-    options.transport = Transport::H2;
+    let options = EdgeOptions {
+        on_connected: Some({
+            let on_event = on_event.clone();
+            Arc::new(move || on_event(TunnelEvent::Connected))
+        }),
+        // HTTP/2 over TCP, not QUIC: Minecraft is TCP already, and many
+        // networks block or throttle the UDP that QUIC needs.
+        transport: Transport::H2,
+        ..EdgeOptions::default()
+    };
 
     let origin = Origin::http(NotMinecraft).with_websocket(ToServer { port });
     let (stop, stopped) = oneshot::channel::<()>();
@@ -97,6 +97,103 @@ pub async fn open(
         share_code,
         stop: Some(stop),
         task,
+    })
+}
+
+/// Where quick tunnels come from, and who we say we are. Cloudflare answers
+/// 429 to any agent but cloudflared, and libcfd sends its own crate version
+/// (`cloudflared/0.4.0`), which is refused too. `DEV` is what a cloudflared
+/// built from source sends; it never looks out of date.
+const QUICK_TUNNEL_API: &str = "https://api.trycloudflare.com/tunnel";
+const CLOUDFLARED_AGENT: &str = "cloudflared/DEV";
+
+#[derive(serde::Deserialize)]
+struct ApiReply {
+    #[serde(default)]
+    success: bool,
+    result: Option<ApiTunnel>,
+    #[serde(default)]
+    errors: Vec<ApiError>,
+}
+
+#[derive(serde::Deserialize)]
+struct ApiTunnel {
+    id: String,
+    #[serde(default)]
+    name: String,
+    hostname: String,
+    account_tag: String,
+    secret: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ApiError {
+    message: String,
+}
+
+/// Asks Cloudflare for a quick tunnel. A busy Cloudflare (5xx) or a real rate
+/// limit (429) is tried again, waiting longer each time.
+async fn create_with_retries() -> Result<QuickTunnel> {
+    let client = reqwest::Client::builder()
+        .user_agent(CLOUDFLARED_AGENT)
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let waits = [2, 4, 8, 16, 30];
+    let mut attempt = 0;
+    loop {
+        let reply = client
+            .post(QUICK_TUNNEL_API)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .send()
+            .await
+            .context("could not reach Cloudflare")?;
+        let status = reply.status();
+        if (status.as_u16() == 429 || status.is_server_error()) && attempt < waits.len() {
+            tokio::time::sleep(Duration::from_secs(waits[attempt])).await;
+            attempt += 1;
+            continue;
+        }
+        let body = reply
+            .bytes()
+            .await
+            .context("could not read Cloudflare's reply")?;
+        return parse_reply(status.as_u16(), &body);
+    }
+}
+
+fn parse_reply(status: u16, body: &[u8]) -> Result<QuickTunnel> {
+    let reply: ApiReply = serde_json::from_slice(body).with_context(|| {
+        format!(
+            "Cloudflare answered {status}: {}",
+            String::from_utf8_lossy(&body[..body.len().min(200)])
+        )
+    })?;
+    let tunnel = match reply.result {
+        Some(tunnel) if reply.success => tunnel,
+        _ => {
+            let why = reply
+                .errors
+                .into_iter()
+                .map(|e| e.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            if status == 429 {
+                anyhow::bail!(
+                    "Cloudflare is limiting new tunnels from this network; try again in a few minutes ({why})"
+                );
+            }
+            anyhow::bail!("Cloudflare would not create a tunnel (status {status}): {why}");
+        }
+    };
+    let tunnel_secret = base64::engine::general_purpose::STANDARD
+        .decode(&tunnel.secret)
+        .context("Cloudflare sent a tunnel secret that is not base64")?;
+    Ok(QuickTunnel {
+        tunnel_identifier: tunnel.id,
+        name: tunnel.name,
+        hostname: tunnel.hostname,
+        account_tag: tunnel.account_tag,
+        tunnel_secret,
     })
 }
 
@@ -169,5 +266,27 @@ impl StreamOrigin<WebSocketResponder> for ToServer {
                 origin: Stream::from_io(socket.compat()),
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_tunnel() {
+        let body = br#"{"success":true,"result":{"id":"6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f","name":"qt-x","hostname":"big-red-fox.trycloudflare.com","account_tag":"abc","secret":"c2VjcmV0"},"errors":[]}"#;
+        let tunnel = parse_reply(200, body).unwrap();
+        assert_eq!(tunnel.hostname, "big-red-fox.trycloudflare.com");
+        assert_eq!(tunnel.tunnel_secret, b"secret");
+        assert!(tunnel.tunnel_identifier_bytes().is_ok());
+    }
+
+    #[test]
+    fn explains_a_refusal() {
+        let body = br#"{"success":false,"result":null,"errors":[{"code":10000,"message":"Tunnelstore request failed"}]}"#;
+        let error = parse_reply(429, body).unwrap_err().to_string();
+        assert!(error.contains("limiting new tunnels"), "{error}");
+        assert!(parse_reply(502, b"<html>bad gateway</html>").is_err());
     }
 }

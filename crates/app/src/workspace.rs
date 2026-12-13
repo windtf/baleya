@@ -263,6 +263,14 @@ impl Workspace {
                         Page::DiscoverModpacks,
                         &self.state,
                     ),
+                    {
+                        let state = self.state.clone();
+                        SidebarMenuItem::new("Join a friend")
+                            .icon(Icon::new(Lucide::Users))
+                            .on_click(move |_, window, cx| {
+                                crate::pages::join::open_join_dialog(&state, window, cx)
+                            })
+                    },
                 ])),
             )
             .when(live > 0, |this| {

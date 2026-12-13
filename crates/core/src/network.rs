@@ -1,17 +1,12 @@
-//! How players reach a server: its port, this computer's address on the local
-//! network, and its address on the internet.
+//! How players reach a server: its port and this computer's address on the
+//! local network. Over the internet, see [`crate::tunnel`].
 
-use crate::Launcher;
 use crate::properties::ServerProperties;
-use anyhow::{Context, Result};
 use std::net::{IpAddr, UdpSocket};
 use std::path::Path;
 
 /// Minecraft's port when `server.properties` does not set one.
 pub const DEFAULT_PORT: u16 = 25565;
-
-/// Answers with the caller's public IP address as plain text.
-const PUBLIC_IP_URL: &str = "https://api.ipify.org";
 
 /// The port the server listens on.
 pub fn port(server_dir: &Path) -> u16 {
@@ -31,14 +26,6 @@ pub fn lan_address() -> Option<IpAddr> {
     socket.connect("192.0.2.1:9").ok()?;
     let ip = socket.local_addr().ok()?.ip();
     (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
-}
-
-/// This network's address on the internet, as other people see it.
-pub async fn public_address(launcher: &Launcher) -> Result<IpAddr> {
-    let text = launcher.http().text(PUBLIC_IP_URL).await?;
-    text.trim()
-        .parse()
-        .with_context(|| format!("unexpected answer from {PUBLIC_IP_URL}: {text:?}"))
 }
 
 /// `host:port`, with brackets around IPv6 addresses.

@@ -14,6 +14,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 reqwest = { version = "0.13", features = ["json", "query"] }
+base64 = "0.22"
 ferinth = "2.13"
 directories = "6"
 md-5 = "0.10"

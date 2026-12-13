@@ -120,7 +120,10 @@ async fn bytes_cross_a_real_tunnel() {
             Ok(back) if back == expected => break,
             Ok(back) => println!(
                 "not through yet: {}",
-                String::from_utf8_lossy(&back).chars().take(200).collect::<String>()
+                String::from_utf8_lossy(&back)
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
             ),
             Err(error) => println!("not through yet: {error}"),
         }

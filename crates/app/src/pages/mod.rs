@@ -1,5 +1,6 @@
 pub mod create;
 pub mod discover;
+pub mod join;
 pub mod server;
 pub mod servers;
 

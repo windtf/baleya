@@ -1,7 +1,7 @@
 //! One server: a header with start and stop, and Console, Mods and Settings tabs.
 
 use crate::pages::{MEMORY_CHOICES_MB, memory_index, memory_labels};
-use crate::state::{AppState, Page, RunStatus};
+use crate::state::{AppState, Page, RunStatus, TunnelState};
 use crate::{format, runtime, widgets};
 use baleya_core::eula::{self, EULA_URL};
 use baleya_core::mods::{self, ModEntry};
@@ -32,15 +32,6 @@ const LINE_HEIGHT: f32 = 20.;
 
 /// Java versions offered in Settings. Baleya downloads the one picked.
 const JAVA_CHOICES: [u32; 5] = [8, 11, 17, 21, 25];
-
-/// The server's address on the internet, looked up only when asked for.
-#[derive(Clone)]
-enum PublicAddress {
-    NotAsked,
-    Loading,
-    Known(IpAddr),
-    Failed(SharedString),
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabKind {
@@ -73,7 +64,6 @@ pub struct ServerPage {
     port: u16,
     max_players: u32,
     lan: Option<IpAddr>,
-    public: PublicAddress,
     usage: Option<Usage>,
     _subscriptions: Vec<Subscription>,
     /// Measures CPU and memory, and refreshes the uptime, while the page is open.
@@ -203,7 +193,6 @@ impl ServerPage {
             port,
             max_players,
             lan: network::lan_address(),
-            public: PublicAddress::NotAsked,
             usage: None,
             _subscriptions: vec![on_command, on_state],
             _watch_downloads: Self::watch_downloads(cx),
@@ -337,24 +326,6 @@ impl ServerPage {
                     select.set_items(labels, window, cx);
                     select.set_selected_index(selected, window, cx);
                 });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn find_public_address(&mut self, cx: &mut Context<Self>) {
-        self.public = PublicAddress::Loading;
-        cx.notify();
-        let launcher = self.state.read(cx).launcher().clone();
-        let lookup = runtime::run(async move { network::public_address(&launcher).await });
-        cx.spawn(async move |this, cx| {
-            let result = lookup.await;
-            let _ = this.update(cx, |this, cx| {
-                this.public = match result {
-                    Ok(ip) => PublicAddress::Known(ip),
-                    Err(error) => PublicAddress::Failed(format!("{error:#}").into()),
-                };
                 cx.notify();
             });
         })
@@ -1172,9 +1143,10 @@ impl ServerPage {
     /// How to join, and while the server runs: players, uptime, CPU, memory.
     fn info_strip(&self, status: RunStatus, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let port = self.port;
         let state = self.state.read(cx);
         let session = state.sessions.get(&self.id);
+        // A server may move to another port when it starts.
+        let port = session.and_then(|s| s.port()).unwrap_or(self.port);
         let memory_mb = state.server(&self.id).map_or(0, |c| c.memory_mb);
         let players = session.map_or(0, |s| s.players.len());
         let names = session
@@ -1183,6 +1155,7 @@ impl ServerPage {
         let uptime = session
             .and_then(|s| s.started_at)
             .map_or("—".to_string(), |t| format::duration(t.elapsed()));
+        let tunnel = session.map_or(TunnelState::Off, |s| s.tunnel.clone());
 
         // Players on the same network.
         let local = format!("localhost:{port}");
@@ -1201,40 +1174,78 @@ impl ServerPage {
             )
         };
 
-        // Friends elsewhere: needs the router to forward the port.
-        let forward = format!("Your router must forward port {port} to this computer.");
-        let internet_value = match &self.public {
-            PublicAddress::NotAsked => Button::new("find-public")
-                .link()
-                .label("Show address")
-                .tooltip("Looks up your internet address (asks api.ipify.org)")
-                .on_click(cx.listener(|this, _, _, cx| this.find_public_address(cx)))
-                .into_any_element(),
-            PublicAddress::Loading => div()
+        // Friends elsewhere: a share code for a Cloudflare tunnel.
+        let how = format!(
+            "Friends paste it into Join a friend in Baleya, then join localhost:{}.",
+            baleya_core::join::PROXY_PORT
+        );
+        let muted = |text: &str| {
+            div()
                 .text_color(theme.muted_foreground)
-                .child("Looking up…")
-                .into_any_element(),
-            PublicAddress::Known(ip) => {
-                let text = network::join_address(*ip, port);
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(div().font_medium().truncate().child(text.clone()))
-                    .child(copy_button("copy-public", text, cx))
-                    .into_any_element()
+                .truncate()
+                .child(text.to_string())
+                .into_any_element()
+        };
+        let (internet_value, internet_note): (AnyElement, SharedString) = match tunnel.clone() {
+            TunnelState::Off if status.is_live() => (
+                muted("Not shared"),
+                "Sharing starts with the server.".into(),
+            ),
+            TunnelState::Off => (
+                muted("Start the server to share it"),
+                "No port forwarding needed: Baleya uses a Cloudflare tunnel.".into(),
+            ),
+            TunnelState::Opening => (muted("Connecting to Cloudflare…"), how.into()),
+            TunnelState::Registering(code) | TunnelState::Ready(code) => {
+                let ready = matches!(tunnel, TunnelState::Ready(_));
+                (
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(div().font_medium().truncate().child(code.clone()))
+                        .child(copy_button("copy-code", code.to_string(), cx))
+                        .when(!ready, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("connecting…"),
+                            )
+                        })
+                        .into_any_element(),
+                    how.into(),
+                )
             }
-            PublicAddress::Failed(error) => Button::new("find-public")
-                .link()
-                .label("Could not look it up. Try again")
-                .tooltip(error.clone())
-                .on_click(cx.listener(|this, _, _, cx| this.find_public_address(cx)))
-                .into_any_element(),
+            TunnelState::Failed(error) => (
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_color(theme.danger)
+                            .truncate()
+                            .child("Could not share"),
+                    )
+                    .child(
+                        Button::new("retry-tunnel")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(Lucide::RefreshCw))
+                            .label("Retry")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let id = this.id.clone();
+                                this.state.update(cx, |s, cx| s.open_tunnel(&id, cx));
+                            })),
+                    )
+                    .into_any_element(),
+                error,
+            ),
         };
         let internet_tile = tile(
             "Over the internet",
             &theme,
             internet_value,
-            Some(forward.into()),
+            Some(internet_note),
         );
 
         let live = status.is_live();

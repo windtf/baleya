@@ -7,9 +7,9 @@
 use crate::prefs::Prefs;
 use crate::runtime;
 use baleya_core::instance::{self, NewServer, ServerConfig};
+use baleya_core::join::{self, JoinTarget};
 use baleya_core::modpack::{self, ModpackInstall};
 use baleya_core::runner::{self, RunningServer, ServerEvent};
-use baleya_core::join::{self, JoinTarget};
 use baleya_core::stats::{self, PlayerEvent};
 use baleya_core::tunnel::{self, HostTunnel, TunnelEvent};
 use baleya_core::{Launcher, Progress, Reporter, Source, eula, mods, network};
@@ -89,6 +89,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// The port the server listens on, once started.
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
+
     /// The Java process, while it runs.
     pub fn pid(&self) -> Option<u32> {
         self.handle.as_ref().and_then(|h| h.pid())
