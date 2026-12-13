@@ -500,6 +500,10 @@ async fn install_forge_like(
             .server_dir
             .join(format!("minecraft_server.{}.jar", request.game_version));
         crate::mojang::download_server_jar(launcher, &detail, &vanilla, reporter).await?;
+        // Forge for 1.5.2 finds the vanilla server by its old plain name.
+        if compare_versions(request.game_version, "1.6") == std::cmp::Ordering::Less {
+            std::fs::copy(&vanilla, request.server_dir.join("minecraft_server.jar"))?;
+        }
     }
 
     progress::step(reporter, format!("Installing {}", request.loader));
@@ -522,7 +526,87 @@ async fn install_forge_like(
             let _ = std::fs::remove_file(leftover.path());
         }
     }
-    detect_forge_launch(request.server_dir)
+    let launch = detect_forge_launch(request.server_dir)?;
+    if let ["-jar", jar] = launch.args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        let jar = request.server_dir.join(jar);
+        fetch_legacy_fml_libs(launcher, request.server_dir, &jar, request.game_version).await?;
+    }
+    Ok(launch)
+}
+
+/// Where Prism Launcher mirrors the files old Forge downloads at first start.
+const LEGACY_FML_MIRROR: &str = "https://files.prismlauncher.org/fmllibs";
+
+/// Forge for Minecraft 1.5.2 and older downloads helper libraries into `lib/`
+/// the first time it starts, from a Forge address that no longer exists, and
+/// stops if they are missing. Downloads them from Prism Launcher's mirror
+/// first. The names are read from Forge's own jar, so each version gets the
+/// files it asks for. Does nothing for jars that do not ask for any.
+pub(crate) async fn fetch_legacy_fml_libs(
+    launcher: &Launcher,
+    server_dir: &Path,
+    forge_jar: &Path,
+    game_version: &str,
+) -> Result<()> {
+    let names = {
+        let (jar, game_version) = (forge_jar.to_path_buf(), game_version.to_string());
+        tokio::task::spawn_blocking(move || legacy_fml_lib_names(&jar, &game_version)).await??
+    };
+    for name in names {
+        let dest = server_dir.join("lib").join(&name);
+        if dest.exists() {
+            continue;
+        }
+        let url = format!("{LEGACY_FML_MIRROR}/{name}");
+        if let Err(error) = launcher
+            .http()
+            .download(&url, &dest, None, &|_, _| {})
+            .await
+        {
+            tracing::warn!("could not download Forge library {name}: {error:#}");
+        }
+    }
+    Ok(())
+}
+
+/// The files an old Forge jar downloads into `lib/`, read from the string
+/// constants in its `cpw/mods/fml/relauncher` classes.
+fn legacy_fml_lib_names(jar: &Path, game_version: &str) -> Result<Vec<String>> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(jar)?)?;
+    let mut names = Vec::new();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        if !entry.name().starts_with("cpw/mods/fml/relauncher/")
+            || !entry.name().ends_with(".class")
+        {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes)?;
+        for text in printable_runs(&bytes) {
+            if text == "deobfuscation_data_" {
+                names.push(format!("deobfuscation_data_{game_version}.zip"));
+            } else if (text.ends_with(".jar") || text.ends_with(".zip"))
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            {
+                names.push(text);
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Runs of printable ASCII, as the `strings` tool finds them.
+fn printable_runs(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|b| !(0x20..0x7f).contains(b))
+        .filter(|run| run.len() >= 4)
+        .map(|run| String::from_utf8_lossy(run).into_owned())
+        .collect()
 }
 
 /// Works out how to start a Forge or NeoForge server after its installer ran.
@@ -531,7 +615,8 @@ async fn install_forge_like(
 /// with a line like `java @user_jvm_args.txt @libraries/.../unix_args.txt "$@"`
 /// (or `-jar forge-...-shim.jar` on some versions). We copy the arguments from
 /// that line rather than guess paths. Older installers write a single
-/// `forge-<version>.jar` to run with `-jar`.
+/// `forge-<version>.jar` (or, before 1.7, `minecraftforge-universal-...jar`)
+/// to run with `-jar`.
 pub fn detect_forge_launch(dir: &Path) -> Result<LaunchTarget> {
     let unix = std::fs::read_to_string(dir.join("run.sh"))
         .ok()
@@ -554,7 +639,10 @@ pub fn detect_forge_launch(dir: &Path) -> Result<LaunchTarget> {
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|n| {
             n.ends_with(".jar")
-                && (n.starts_with("forge-") || n.starts_with("neoforge-"))
+                && (n.starts_with("forge-")
+                    || n.starts_with("neoforge-")
+                    // Installers for Minecraft 1.5.2 to 1.6.4.
+                    || n.starts_with("minecraftforge-universal-"))
                 && !n.contains("installer")
         })
         .collect();

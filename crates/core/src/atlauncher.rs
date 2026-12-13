@@ -511,6 +511,7 @@ pub async fn plan(
             version_number: config.version.clone(),
         },
         icon_url: Some(icon(&pack.name)),
+        bundled_jar: None,
     })
 }
 

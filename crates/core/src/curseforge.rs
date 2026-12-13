@@ -577,6 +577,7 @@ pub async fn plan_from_zip(
         manual,
         link,
         icon_url,
+        bundled_jar: None,
     })
 }
 

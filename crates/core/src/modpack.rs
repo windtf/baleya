@@ -13,7 +13,7 @@
 
 use crate::http::Hash;
 use crate::instance::{self, ManualDownload, ModMeta, ModpackLink, NewServer, ServerConfig};
-use crate::loader::Loader;
+use crate::loader::{self, LaunchTarget, Loader};
 use crate::progress::{self, Reporter};
 use crate::source::Source;
 use crate::util::safe_join;
@@ -95,6 +95,10 @@ pub struct PackPlan {
     pub manual: Vec<ManualDownload>,
     pub link: ModpackLink,
     pub icon_url: Option<String>,
+    /// For a pack that brings its own server jar (old Technic packs): the
+    /// jar to start, relative to the server folder. The loader is then not
+    /// installed.
+    pub bundled_jar: Option<String>,
 }
 
 /// Where a modpack comes from.
@@ -153,12 +157,20 @@ pub async fn install(
     };
     let (id, dir) = instance::allocate(launcher, &new.name)?;
     let result = async {
-        let mut config = instance::install_base(launcher, &id, &new, reporter).await?;
+        let bundled = plan.bundled_jar.as_deref().map(LaunchTarget::jar);
+        let mut config = instance::install_base(launcher, &id, &new, bundled, reporter).await?;
         let kept = download_files(launcher, &plan.files, &dir, reporter).await?;
         progress::step(reporter, "Copying modpack files");
         for overrides in &plan.overrides {
             let (overrides, dir) = (overrides.clone(), dir.clone());
             tokio::task::spawn_blocking(move || extract(&overrides, &dir)).await??;
+        }
+        if let Some(jar) = &plan.bundled_jar {
+            if !dir.join(jar).is_file() {
+                bail!("the modpack has no {jar} to start the server with");
+            }
+            loader::fetch_legacy_fml_libs(launcher, &dir, &dir.join(jar), &plan.game_version)
+                .await?;
         }
         for file in kept {
             if let (Some(name), Some(mut meta)) = (file.path.strip_prefix("mods/"), file.meta) {
@@ -593,6 +605,7 @@ fn mrpack_plan(
         manual: Vec::new(),
         link,
         icon_url,
+        bundled_jar: None,
     })
 }
 

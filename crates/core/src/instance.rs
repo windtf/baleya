@@ -195,7 +195,7 @@ pub async fn create(
     reporter: &Reporter,
 ) -> Result<ServerConfig> {
     let (id, dir) = allocate(launcher, &new.name)?;
-    match install_base(launcher, &id, &new, reporter).await {
+    match install_base(launcher, &id, &new, None, reporter).await {
         Ok(config) => {
             config.save(launcher)?;
             progress::step(reporter, "Done");
@@ -210,10 +210,14 @@ pub async fn create(
 
 /// Installs Java and the server software into an allocated folder and returns
 /// the (unsaved) config. Shared by plain servers and modpacks.
+///
+/// `bundled` is for a modpack that brings its own server jar: the loader is
+/// then not installed, and the server starts that way.
 pub(crate) async fn install_base(
     launcher: &Launcher,
     id: &str,
     new: &NewServer,
+    bundled: Option<LaunchTarget>,
     reporter: &Reporter,
 ) -> Result<ServerConfig> {
     let dir = launcher.dirs().servers().join(id);
@@ -226,6 +230,7 @@ pub(crate) async fn install_base(
 
     let loader_version = match (&new.loader_version, new.loader) {
         (_, Loader::Vanilla) => None,
+        (version, _) if bundled.is_some() => version.clone(),
         (Some(v), _) => Some(v.clone()),
         (None, loader) => {
             progress::step(reporter, format!("Finding a {loader} version"));
@@ -238,18 +243,23 @@ pub(crate) async fn install_base(
     };
 
     let java = java::ensure(launcher, java_major, reporter).await?;
-    let launch = loader::install(
-        launcher,
-        InstallRequest {
-            loader: new.loader,
-            game_version: &new.game_version,
-            loader_version: loader_version.as_deref(),
-            java: &java,
-            server_dir: &dir,
-        },
-        reporter,
-    )
-    .await?;
+    let launch = match bundled {
+        Some(launch) => launch,
+        None => {
+            loader::install(
+                launcher,
+                InstallRequest {
+                    loader: new.loader,
+                    game_version: &new.game_version,
+                    loader_version: loader_version.as_deref(),
+                    java: &java,
+                    server_dir: &dir,
+                },
+                reporter,
+            )
+            .await?
+        }
+    };
 
     if new.accept_eula {
         eula::accept(&dir)?;

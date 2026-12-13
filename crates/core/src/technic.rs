@@ -17,9 +17,11 @@ use crate::loader::Loader;
 use crate::modpack::{Overrides, PackPlan};
 use crate::progress::{self, Reporter};
 use crate::source::{PackVersion, ProjectHit, SearchPage, SearchQuery, SortBy, Source};
-use anyhow::{Context, Result, bail};
+use crate::util::compare_versions;
+use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::Deserialize;
+use std::cmp::Ordering;
 use std::io::{Cursor, Read};
 use std::path::Path;
 use tokio::sync::OnceCell;
@@ -191,10 +193,8 @@ pub async fn search(launcher: &Launcher, query: &SearchQuery) -> Result<SearchPa
 }
 
 fn hit(p: Pack) -> ProjectHit {
+    // Technic's Minecraft version is often stale, so it is not shown.
     let mut categories = Vec::new();
-    if let Some(mc) = &p.minecraft {
-        categories.push(mc.clone());
-    }
     if p.server_download().is_none() {
         categories.push("No server download".into());
     }
@@ -229,7 +229,8 @@ pub async fn modpack_versions(launcher: &Launcher, slug: &str) -> Result<Vec<Pac
         id: version.clone(),
         name: version.clone(),
         version_number: version,
-        game_versions: pack.minecraft.into_iter().collect(),
+        // Often stale; the server files tell the real one at install.
+        game_versions: Vec::new(),
         loaders: Vec::new(),
         published: String::new(),
     }])
@@ -245,10 +246,10 @@ pub async fn plan(
     let url = pack
         .server_download()
         .ok_or_else(|| no_server_download(&pack))?;
-    let game_version = pack
-        .minecraft
-        .clone()
-        .context("the Technic pack does not say which Minecraft version it needs")?;
+    // Technic's own Minecraft version is often stale (it says 1.4.7 for
+    // packs long since moved to 1.6.4), so the server files decide; this is
+    // only the fallback.
+    let listed_version = pack.minecraft.clone().unwrap_or_default();
     let file_name: String = url
         .rsplit('/')
         .next()
@@ -274,22 +275,23 @@ pub async fn plan(
             .await?;
     }
     progress::step(reporter, "Reading the server files");
-    let (prefix, loader, loader_version) = {
-        let (dest, game_version) = (dest.clone(), game_version.clone());
-        tokio::task::spawn_blocking(move || inspect(&dest, &game_version)).await??
+    let found = {
+        let dest = dest.clone();
+        tokio::task::spawn_blocking(move || inspect(&dest, &listed_version)).await??
     };
     let version = pack.version();
     Ok(PackPlan {
         name: pack.display_name.clone(),
-        game_version,
-        loader,
-        loader_version,
+        game_version: found.game_version,
+        loader: found.loader,
+        loader_version: found.loader_version,
         files: Vec::new(),
         overrides: vec![Overrides {
             archive: dest,
-            folders: vec![prefix],
+            folders: vec![found.prefix],
             target: String::new(),
-            skip_launch_files: true,
+            // A pack that brings its own server keeps all of it.
+            skip_launch_files: found.bundled_jar.is_none(),
         }],
         manual: Vec::new(),
         link: ModpackLink {
@@ -300,39 +302,142 @@ pub async fn plan(
             version_number: version,
         },
         icon_url: pack.icon.and_then(|i| i.url),
+        bundled_jar: found.bundled_jar,
     })
 }
 
-/// Finds the folder in a server download that holds the server, and the
-/// loader it runs.
-fn inspect(archive: &Path, game_version: &str) -> Result<(String, Loader, Option<String>)> {
+/// What a server download holds.
+#[derive(Debug, PartialEq)]
+struct Inspection {
+    /// The folder in the zip that holds the server, or empty.
+    prefix: String,
+    game_version: String,
+    loader: Loader,
+    loader_version: Option<String>,
+    /// Set when Baleya cannot install the loader itself (Forge has no
+    /// installer before Minecraft 1.5.2): the pack's own jar to start.
+    bundled_jar: Option<String>,
+}
+
+/// The oldest Minecraft version Forge has an installer for.
+const FIRST_FORGE_INSTALLER: &str = "1.5.2";
+
+/// Reads a server download: its folder, Minecraft version and loader.
+fn inspect(archive: &Path, listed_version: &str) -> Result<Inspection> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)
         .context("the Technic server download is not a valid zip")?;
     let names: Vec<String> = zip.file_names().map(|n| n.replace('\\', "/")).collect();
     let prefix = common_folder(&names);
-    let relative: Vec<&str> = names
+    let relative: Vec<String> = names
         .iter()
         .filter_map(|n| n.strip_prefix(prefix.as_str()))
+        .map(str::to_string)
         .collect();
-    if let Some((loader, version)) = loader_from_names(&relative, game_version) {
-        return Ok((prefix, loader, version));
-    }
+    let relative: Vec<&str> = relative.iter().map(String::as_str).collect();
+
     // Older packs ship Forge's jar under the pack's own name.
+    let mut forge_jar = None;
     for name in relative.iter().filter(|n| is_top_level_jar(n)) {
-        let mut jar = Vec::new();
+        let mut bytes = Vec::new();
         zip.by_name(&format!("{prefix}{name}"))?
-            .read_to_end(&mut jar)?;
-        if let Some(version) = forge_version_in_jar(jar) {
-            return Ok((prefix, Loader::Forge, Some(version)));
+            .read_to_end(&mut bytes)?;
+        if let Some(found) = forge_version_in_jar(bytes) {
+            forge_jar = Some(found);
+            break;
         }
     }
-    if relative
-        .iter()
-        .any(|n| n.starts_with("mods/") && n.ends_with(".jar"))
-    {
-        bail!("Baleya could not tell which mod loader this Technic pack runs");
+    let game_version = game_version_from_names(&relative)
+        .or_else(|| forge_jar.as_ref().and_then(|f| f.game_version.clone()))
+        .filter(|v| !v.is_empty())
+        .or_else(|| (!listed_version.is_empty()).then(|| listed_version.to_string()))
+        .context("Baleya could not tell which Minecraft version this Technic pack runs")?;
+
+    let mut texts = Vec::new();
+    for name in relative.iter().filter(|n| is_start_script(n)) {
+        let mut text = String::new();
+        if zip
+            .by_name(&format!("{prefix}{name}"))?
+            .read_to_string(&mut text)
+            .is_ok()
+        {
+            texts.push(text);
+        }
     }
-    Ok((prefix, Loader::Vanilla, None))
+    let bundled = || start_jar(&relative, &texts);
+
+    let detected = loader_from_names(&relative, &game_version)
+        .or_else(|| forge_jar.map(|f| (Loader::Forge, Some(f.version))));
+    let has_mods = relative
+        .iter()
+        .any(|n| n.starts_with("mods/") || n.starts_with("coremods/"));
+    let too_old = compare_versions(&game_version, FIRST_FORGE_INSTALLER) == Ordering::Less;
+    let (loader, loader_version, bundled_jar) = match detected {
+        Some((loader, version)) if !(too_old && loader == Loader::Forge) => (loader, version, None),
+        detected if has_mods => {
+            // Baleya cannot install this loader, so the pack's own server
+            // jar starts the server.
+            let jar = bundled().with_context(|| {
+                format!(
+                    "this Technic pack needs a Forge for Minecraft {game_version}, which Baleya \
+                     cannot install, and has no server jar of its own to start"
+                )
+            })?;
+            let (loader, version) = detected.unwrap_or((Loader::Forge, None));
+            (loader, version, Some(jar))
+        }
+        _ => (Loader::Vanilla, None, None),
+    };
+    Ok(Inspection {
+        prefix,
+        game_version,
+        loader,
+        loader_version,
+        bundled_jar,
+    })
+}
+
+/// The Minecraft version named by the vanilla server jar or its library
+/// folder.
+fn game_version_from_names(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|n| {
+            n.strip_prefix("minecraft_server.")?
+                .strip_suffix(".jar")
+                .filter(|v| !v.contains('/'))
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            names.iter().find_map(|n| {
+                let rest = n.strip_prefix("libraries/net/minecraft/server/")?;
+                let (version, _) = rest.split_once('/')?;
+                (!version.is_empty()).then(|| version.to_string())
+            })
+        })
+}
+
+fn is_start_script(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !name.contains('/')
+        && [".sh", ".bat", ".cmd", ".command"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+}
+
+/// The jar a pack's start scripts run with `-jar`, or else its only jar
+/// besides the vanilla server.
+fn start_jar(names: &[&str], scripts: &[String]) -> Option<String> {
+    let from_script = scripts.iter().find_map(|script| {
+        let words: Vec<&str> = script.split_whitespace().collect();
+        words.windows(2).find_map(|pair| {
+            let jar = pair[1].trim_matches(|c| c == '"' || c == '\'');
+            (pair[0] == "-jar" && names.contains(&jar)).then(|| jar.to_string())
+        })
+    });
+    from_script.or_else(|| {
+        let jars: Vec<&&str> = names.iter().filter(|n| is_top_level_jar(n)).collect();
+        (jars.len() == 1).then(|| jars[0].to_string())
+    })
 }
 
 /// The one folder every entry is in, like `Server/`, or empty.
@@ -406,27 +511,38 @@ fn loader_from_names(names: &[&str], game_version: &str) -> Option<(Loader, Opti
     None
 }
 
-/// Forge's version, read from `forgeversion.properties` inside its jar.
-fn forge_version_in_jar(jar: Vec<u8>) -> Option<String> {
+struct ForgeJar {
+    version: String,
+    game_version: Option<String>,
+}
+
+/// Forge's version, from `forgeversion.properties` inside its jar, and the
+/// Minecraft version, from `fmlversion.properties` next to it.
+fn forge_version_in_jar(jar: Vec<u8>) -> Option<ForgeJar> {
     let mut zip = zip::ZipArchive::new(Cursor::new(jar)).ok()?;
-    let mut text = String::new();
-    zip.by_name("forgeversion.properties")
-        .ok()?
-        .read_to_string(&mut text)
-        .ok()?;
-    let get = |key: &str| {
+    let mut read = |name: &str| {
+        let mut text = String::new();
+        zip.by_name(name).ok()?.read_to_string(&mut text).ok()?;
+        Some(text)
+    };
+    let forge = read("forgeversion.properties")?;
+    let fml = read("fmlversion.properties").unwrap_or_default();
+    let get = |text: &str, key: &str| {
         text.lines().find_map(|l| {
             let (k, v) = l.split_once('=')?;
             (k.trim() == key).then(|| v.trim().to_string())
         })
     };
-    Some(format!(
-        "{}.{}.{}.{}",
-        get("forge.major.number")?,
-        get("forge.minor.number")?,
-        get("forge.revision.number")?,
-        get("forge.build.number")?
-    ))
+    Some(ForgeJar {
+        version: format!(
+            "{}.{}.{}.{}",
+            get(&forge, "forge.major.number")?,
+            get(&forge, "forge.minor.number")?,
+            get(&forge, "forge.revision.number")?,
+            get(&forge, "forge.build.number")?
+        ),
+        game_version: get(&fml, "fmlbuild.mcversion"),
+    })
 }
 
 #[cfg(test)]
@@ -468,6 +584,24 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_game_version_and_start_jar() {
+        assert_eq!(
+            game_version_from_names(&["minecraft_server.1.6.4.jar", "Tekkit.jar"]),
+            Some("1.6.4".into())
+        );
+        assert_eq!(
+            game_version_from_names(&["libraries/net/minecraft/server/1.7.10/x.jar"]),
+            Some("1.7.10".into())
+        );
+        assert_eq!(game_version_from_names(&["minecraft_server.jar"]), None);
+        let names = ["minecraft_server.jar", "Voltz.jar", "launch.sh"];
+        let script = "#!/bin/sh\njava -Xmx3G -jar \"Voltz.jar\" nogui\n".to_string();
+        assert_eq!(start_jar(&names, &[script]), Some("Voltz.jar".into()));
+        assert_eq!(start_jar(&names, &[]), Some("Voltz.jar".into()));
+        assert_eq!(start_jar(&["a.jar", "b.jar"], &[]), None);
+    }
+
+    #[test]
     fn finds_the_common_folder() {
         let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(common_folder(&names(&["mods/a.jar", "config/b"])), "");
@@ -492,6 +626,8 @@ mod tests {
         )
         .unwrap();
         let bytes = jar.finish().unwrap().into_inner();
-        assert_eq!(forge_version_in_jar(bytes), Some("9.11.1.965".into()));
+        let found = forge_version_in_jar(bytes).unwrap();
+        assert_eq!(found.version, "9.11.1.965");
+        assert_eq!(found.game_version, None);
     }
 }

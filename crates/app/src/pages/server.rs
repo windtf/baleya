@@ -2,8 +2,9 @@
 
 use crate::pages::{MEMORY_CHOICES_MB, memory_index, memory_labels};
 use crate::state::{AppState, Page, RunStatus};
-use crate::{format, widgets};
+use crate::{format, runtime, widgets};
 use baleya_core::eula::{self, EULA_URL};
+use baleya_core::handoff;
 use baleya_core::mods::{self, ModEntry};
 use baleya_core::properties::{COMMON_KEYS, ServerProperties};
 use gpui_kit::assets::IconName as Lucide;
@@ -22,6 +23,7 @@ use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::rc::Rc;
+use std::time::Duration;
 
 const LINE_HEIGHT: f32 = 20.;
 
@@ -49,6 +51,8 @@ pub struct ServerPage {
     jvm_args: Entity<InputState>,
     properties: Vec<(&'static str, &'static str, Entity<InputState>)>,
     _subscriptions: Vec<Subscription>,
+    /// Moves hand downloads from the Downloads folder while the page is open.
+    _watch_downloads: Task<()>,
 }
 
 impl ServerPage {
@@ -131,10 +135,63 @@ impl ServerPage {
             jvm_args,
             properties,
             _subscriptions: vec![on_command, on_state],
+            _watch_downloads: Self::watch_downloads(cx),
         };
         this.refresh_mods(cx);
         this.on_state_changed(cx);
         this
+    }
+
+    /// Every two seconds, while this server has hand downloads left, moves
+    /// any that appear in the Downloads folder into the server.
+    fn watch_downloads(cx: &mut Context<Self>) -> Task<()> {
+        let Some(downloads) = handoff::downloads_dir() else {
+            return Task::ready(());
+        };
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let Ok(pending) = this.update(cx, |this, cx| {
+                    let state = this.state.read(cx);
+                    let config = state.server(&this.id)?;
+                    let dir = config.dir(state.launcher());
+                    let items = config.manual_downloads.clone();
+                    items
+                        .iter()
+                        .any(|m| !m.is_done(&dir))
+                        .then_some((dir, items))
+                }) else {
+                    // The page is gone.
+                    return;
+                };
+                let Some((dir, items)) = pending else {
+                    continue;
+                };
+                let downloads = downloads.clone();
+                let moved = runtime::run(async move {
+                    tokio::task::spawn_blocking(move || handoff::collect(&dir, &items, &downloads))
+                        .await?
+                })
+                .await;
+                let _ = this.update(cx, |this, cx| match moved {
+                    Ok(moved) if !moved.is_empty() => {
+                        this.refresh_mods(cx);
+                        let message = match moved.as_slice() {
+                            [one] => format!("Moved {one} from Downloads into the server"),
+                            many => {
+                                format!("Moved {} files from Downloads into the server", many.len())
+                            }
+                        };
+                        this.state.update(cx, |s, cx| {
+                            s.notify_info(message);
+                            cx.notify();
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!("could not pick up hand downloads: {error:#}"),
+                });
+            }
+        })
     }
 
     pub fn server_id(&self) -> &str {
@@ -491,6 +548,7 @@ impl ServerPage {
         if pending.is_empty() {
             return None;
         }
+        let pending_count = pending.len();
         let theme = cx.theme().clone();
         let mods_dir = config.mods_dir(launcher);
         let rows = pending.into_iter().enumerate().map(|(i, item)| {
@@ -537,17 +595,19 @@ impl ServerPage {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().font_semibold().child(format!(
-                                    "{} files need downloading by hand",
-                                    config
-                                        .manual_downloads
-                                        .iter()
-                                        .filter(|m| !m.is_done(&dir))
-                                        .count()
-                                )))
+                                .child(div().font_semibold().child(match pending_count {
+                                    1 => "1 file needs downloading by hand".to_string(),
+                                    n => format!("{n} files need downloading by hand"),
+                                }))
                                 .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                    "Their authors do not allow other apps to download them. \
-                                     Download each one and put it in the mods folder.",
+                                    if handoff::downloads_dir().is_some() {
+                                        "Their authors do not allow other apps to download \
+                                         them. Download each one: Baleya moves it from your \
+                                         Downloads folder into the server by itself."
+                                    } else {
+                                        "Their authors do not allow other apps to download \
+                                         them. Download each one and put it in the mods folder."
+                                    },
                                 )),
                         )
                         .child(

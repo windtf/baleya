@@ -386,6 +386,7 @@ pub async fn plan(
             version_number: version.name,
         },
         icon_url: pack.icon(),
+        bundled_jar: None,
     })
 }
 

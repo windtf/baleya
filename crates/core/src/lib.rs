@@ -10,6 +10,7 @@ pub mod atlauncher;
 pub mod curseforge;
 pub mod eula;
 pub mod ftb;
+pub mod handoff;
 pub mod http;
 pub mod icons;
 pub mod instance;

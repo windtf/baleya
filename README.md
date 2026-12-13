@@ -23,7 +23,9 @@ it is copied from the Modrinth App, which is GPL-licensed.
   and, if the same file is there, downloads it from Modrinth instead. Only the
   rest are listed on the Mods tab, with links, to download by hand (as Prism
   Launcher does). Baleya does not get around the authors' choice on CurseForge
-  itself.
+  itself. While the server's page is open, Baleya watches the Downloads folder
+  and moves each file into the server as soon as it appears, even if the
+  browser renamed it (it matches by sha1).
 - **Java is handled for you.** Each Minecraft version needs a particular Java
   version; Baleya downloads the right Eclipse Temurin runtime and reuses it.
 - **Add mods** from Modrinth or CurseForge. Search only shows mods for your
@@ -59,11 +61,10 @@ by installing and booting a real server until it printed `Done`:
 | Vanilla | 1.21.1, 26.4 |
 | Fabric | 1.21.1, 26.4 |
 | Quilt | 1.21.1 |
-| Forge | 1.20.1, 1.21.1, 26.4 |
+| Forge | 1.5.2, 1.6.4, 1.7.10, 1.12.2, 1.20.1, 1.21.1, 26.4 |
 | NeoForge | 1.21.1, 26.4 |
 
-Also booted: Forge 1.12.2, and these modpacks, each installed and run until
-`Done`:
+Also booted these modpacks, each installed and run until `Done`:
 
 | Modpack | Source | Server |
 | --- | --- | --- |
@@ -73,6 +74,9 @@ Also booted: Forge 1.12.2, and these modpacks, each installed and run until
 | FTB StoneBlock 4 1.25.0 | FTB | NeoForge 1.21.1, 388 mods |
 | SkyFactory One 1.0.5 | ATLauncher | Forge 1.16.5, 109 mods |
 | Tekkit 2 1.2.6 | Technic (server download) | Forge 1.12.2, 121 mods |
+| Tekkit | Technic | Forge 1.6.4 |
+| Hexxit, Voltz | Technic | Forge 1.5.2 |
+| Tekkit Classic | Technic (the pack's own server jar) | Minecraft 1.4.7 or older |
 
 Also tested: adding mods with dependencies from Modrinth and CurseForge and
 booting with them, including the same dependency from both; every screen of the
@@ -166,7 +170,10 @@ crates/app    baleya: the GPUI desktop app
   ready-made launcher jar; Quilt, Forge and NeoForge run their official
   installers. For Forge and NeoForge, Baleya reads the `run.sh` / `run.bat` the
   installer writes rather than guessing file paths, so new installer layouts
-  keep working.
+  keep working. Forge for 1.5.2 and older downloads helper libraries at first
+  start from an address Forge has since removed; Baleya fetches them first
+  from Prism Launcher's mirror (`files.prismlauncher.org/fmllibs`), reading
+  the names from Forge's own jar.
 - `source`: the five sources (`Source::Modrinth`, `CurseForge`, `Ftb`,
   `AtLauncher`, `Technic`) behind one set of types, the way `loader` treats
   loaders. `modrinth` uses the [`ferinth`](https://crates.io/crates/ferinth)
@@ -178,9 +185,13 @@ crates/app    baleya: the GPUI desktop app
     linked to them and their dependencies.
   - `technic` builds servers from a pack's own server download: it copies the
     mods and configs, skips the jars, scripts and `libraries/` that start a
-    server, and reads the loader version from those libraries (or from
-    `forgeversion.properties` in Forge's jar). Technic's search API has no
-    "popular" list, so an empty search shows a fixed list of well-known packs.
+    server, and reads the Minecraft and loader versions from those files
+    (Technic's own Minecraft version is often stale). Forge has no installer
+    before Minecraft 1.5.2, so for older packs Baleya keeps the whole download
+    and starts the server jar the pack's start script names. Technic's search
+    API has no "popular" list, so an empty search shows a fixed list of
+    well-known packs.
+- `handoff`: watches the Downloads folder for hand downloads.
 - `modpack`: every source turns its pack format into one `PackPlan` (game,
   loader, files, folders to copy, manual downloads), and one installer builds
   the server from it. `.mrpack` support follows the
@@ -214,18 +225,19 @@ Suggested order, most useful first:
 4. **Update mods and modpacks.** The data is stored (`project_id`, `version_id`),
    but there is no "update available" check yet.
 5. **Show CPU, memory and player count** for running servers.
-6. **Watch the Downloads folder** for hand downloads and move them into place
-   by hash, as Prism Launcher does, so the user only clicks the links.
+6. **Old ATLauncher packs.** ATLauncher packs for Minecraft before 1.5.2 list
+   Forge as a jar to merge into the game, which Baleya does not do yet. Technic
+   packs avoid this by shipping a ready server jar.
 7. **Packaging**: a signed macOS `.app` and a Windows installer
    (see GPUI Kit's packaging guide).
 8. Known rough edges:
    - Closing the window while servers run freezes it for up to 30 seconds while
      they save. A "Stopping servers…" message would help.
    - The console may stop one line short of the bottom when a server exits.
-   - Forge older than 1.12.2 is untested. For 1.16 and older, Baleya downloads
-     the vanilla server itself, because old installers use retired Mojang URLs.
-   - Many ATLauncher and Technic packs are for Minecraft 1.4 to 1.7. Forge has
-     no installer before 1.5.2, so Baleya cannot build those servers.
+   - For Forge 1.16 and older, Baleya downloads the vanilla server itself,
+     because old installers use retired Mojang URLs.
+   - Plain Forge servers can only be made for Minecraft 1.5.2 and later, the
+     first version with a Forge installer. Modrinth draws the same line.
    - ATLauncher and Technic have no download counts or dates, so "Downloads"
      and "Updated" sorting do nothing for them; ATLauncher's icons are
      banners, cropped to a square.
