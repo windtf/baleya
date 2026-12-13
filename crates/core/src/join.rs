@@ -1,0 +1,478 @@
+//! The join proxy: how a friend's Minecraft reaches a server shared through
+//! a Cloudflare tunnel.
+//!
+//! The friend pastes the host's share code into Baleya (see
+//! [`JoinTarget`]) and joins `localhost:35565` in Minecraft. Baleya maps the
+//! code to `code.trycloudflare.com`, opens TLS to it, and asks for a
+//! WebSocket upgrade. Once Cloudflare answers `101`, both sides send raw
+//! Minecraft bytes: Cloudflare forwards them without checking for WebSocket
+//! framing, and the other end is Baleya too ([`crate::tunnel`]).
+//!
+//! `localhost` is answered by the computer itself, never by the router, so
+//! this works on networks whose routers block public names that point to
+//! 127.0.0.1 (DNS rebinding protection).
+//!
+//! The proxy still reads the game's first packet ([`crate::handshake`]), to
+//! know how to answer it: when something goes wrong, the friend sees why in
+//! Minecraft itself, as the kick message when joining or as the server's
+//! description in the server list.
+
+use crate::handshake::{self, Kind, Parsed};
+use anyhow::Result;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// The port friends join on: `localhost:35565`. Not Minecraft's usual 25565,
+/// so it is never mistaken for, or blocked by, a real server.
+pub const PROXY_PORT: u16 = 35565;
+/// Where quick tunnels live.
+pub const TUNNEL_SUFFIX: &str = ".trycloudflare.com";
+
+/// Which shared server the proxy leads to. Cheap to clone; every clone
+/// sees changes.
+#[derive(Clone, Default)]
+pub struct JoinTarget(Arc<RwLock<Option<String>>>);
+
+impl JoinTarget {
+    /// Points the proxy at a share code (or a pasted tunnel link). Returns
+    /// false, and changes nothing, when it is not one.
+    pub fn set(&self, code: &str) -> bool {
+        match tunnel_host(code) {
+            Some(host) => {
+                *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(host);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn clear(&self) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The tunnel host, such as `big-red-fox.trycloudflare.com`.
+    pub fn get(&self) -> Option<String> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The share code for a tunnel host: `big-red-fox` for
+/// `big-red-fox.trycloudflare.com`.
+pub fn share_code(tunnel_host: &str) -> String {
+    let host = tunnel_host.trim_start_matches("https://");
+    host.strip_suffix(TUNNEL_SUFFIX).unwrap_or(host).to_string()
+}
+
+/// The tunnel host for a share code. Also accepts the whole host, or a
+/// pasted `https://code.trycloudflare.com` link.
+pub fn tunnel_host(code: &str) -> Option<String> {
+    let code = code
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let name = code.strip_suffix(TUNNEL_SUFFIX).unwrap_or(&code);
+    let valid = !name.is_empty()
+        && name.len() <= 63
+        && !name.starts_with('-')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    valid.then(|| format!("{name}{TUNNEL_SUFFIX}"))
+}
+
+/// Why a friend could not join, worded for the friend.
+#[derive(Debug)]
+enum JoinError {
+    NoTarget,
+    Offline,
+    ServerNotAnswering,
+    Unreachable(String),
+    Unexpected(String),
+}
+
+impl JoinError {
+    fn message(&self) -> String {
+        match self {
+            JoinError::NoTarget => "Baleya does not know whose server to join yet. \
+                 Paste your friend's share code into Join a friend in Baleya, then try \
+                 again."
+                .into(),
+            JoinError::Offline => "Your friend's server is not online, or the share code \
+                 is wrong. Check that the server is running in Baleya. The code changes \
+                 each time the server starts, so ask for the current one."
+                .into(),
+            JoinError::ServerNotAnswering => "Your friend's Baleya is online, but its \
+                 Minecraft server did not answer. It may still be starting: try again \
+                 in a moment."
+                .into(),
+            JoinError::Unreachable(detail) => format!(
+                "Could not reach Cloudflare ({detail}). Check your internet connection."
+            ),
+            JoinError::Unexpected(detail) => {
+                format!("Could not connect to your friend's server: {detail}")
+            }
+        }
+    }
+}
+
+/// Serves friends joining the shared server `target` points to, until the
+/// listener fails.
+pub async fn serve(listener: TcpListener, target: JoinTarget) -> Result<()> {
+    crate::tunnel::install_crypto_provider();
+    let tls = Arc::new(tls_config());
+    loop {
+        let (socket, _) = listener.accept().await?;
+        let target = target.clone();
+        let tls = tls.clone();
+        tokio::spawn(async move {
+            if let Err(error) = handle(socket, target, tls).await {
+                tracing::debug!("join proxy connection ended: {error:#}");
+            }
+        });
+    }
+}
+
+async fn handle(
+    mut client: TcpStream,
+    target: JoinTarget,
+    tls: Arc<rustls::ClientConfig>,
+) -> Result<()> {
+    client.set_nodelay(true)?;
+    let mut buf = Vec::with_capacity(512);
+    let parsed = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_handshake(&mut client, &mut buf))
+        .await
+        .unwrap_or(Ok(Parsed::Invalid))?;
+    let kind = match parsed {
+        Parsed::Host(_, kind) | Parsed::NoHost(kind) => kind,
+        Parsed::Incomplete | Parsed::Invalid => return Ok(()),
+    };
+    let Some(target) = target.get() else {
+        return refuse(&mut client, kind, &buf, &JoinError::NoTarget).await;
+    };
+
+    let (mut upstream, leftover) = match open_tunnel(&target, tls).await {
+        Ok(opened) => opened,
+        Err(error) => return refuse(&mut client, kind, &buf, &error).await,
+    };
+    // The handshake goes first, exactly as the game sent it.
+    upstream.write_all(&buf).await?;
+    if !leftover.is_empty() {
+        client.write_all(&leftover).await?;
+    }
+    tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+    Ok(())
+}
+
+async fn read_handshake(client: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Parsed> {
+    let mut chunk = [0u8; 512];
+    loop {
+        match handshake::parse(buf) {
+            Parsed::Incomplete if buf.len() < handshake::MAX_HANDSHAKE => {}
+            Parsed::Incomplete => return Ok(Parsed::Invalid),
+            done => return Ok(done),
+        }
+        let n = client.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(Parsed::Incomplete);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The tunnel side
+// ---------------------------------------------------------------------------
+
+type Upstream = tokio_rustls::client::TlsStream<TcpStream>;
+
+fn tls_config() -> rustls::ClientConfig {
+    use rustls_platform_verifier::BuilderVerifierExt as _;
+    // Name the crypto backend: two are linked in (reqwest's and libcfd's).
+    let builder = || {
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc supports the default TLS versions")
+    };
+    // Trust what the operating system trusts, like a browser: this includes
+    // certificates that company networks and antivirus programs add to
+    // inspect HTTPS. Fall back to the built-in list.
+    let mut config = match builder().with_platform_verifier() {
+        Ok(builder) => builder.with_no_client_auth(),
+        Err(error) => {
+            tracing::warn!("using built-in certificates: {error}");
+            builder()
+                .with_root_certificates(rustls::RootCertStore {
+                    roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+                })
+                .with_no_client_auth()
+        }
+    };
+    // An upgrade needs HTTP/1.1.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
+/// Connects to the tunnel and asks for the upgrade. Returns the stream and
+/// any bytes that arrived after the response headers.
+async fn open_tunnel(
+    host: &str,
+    tls: Arc<rustls::ClientConfig>,
+) -> Result<(Upstream, Vec<u8>), JoinError> {
+    // Cloudflare removes a quick tunnel's name when the tunnel ends. If the
+    // name is unknown but Cloudflare's own is not, the internet works and the
+    // code is old or mistyped.
+    let addresses: Vec<std::net::SocketAddr> = match tokio::net::lookup_host((host, 443)).await {
+        Ok(found) => found.collect(),
+        Err(error) => {
+            return Err(
+                if tokio::net::lookup_host(("trycloudflare.com", 443)).await.is_ok() {
+                    JoinError::Offline
+                } else {
+                    JoinError::Unreachable(error.to_string())
+                },
+            );
+        }
+    };
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addresses[..]))
+        .await
+        .map_err(|_| JoinError::Unreachable("timed out".into()))?
+        .map_err(|e| JoinError::Unreachable(e.to_string()))?;
+    tcp.set_nodelay(true).ok();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| JoinError::Unexpected(e.to_string()))?;
+    let mut stream = tokio_rustls::TlsConnector::from(tls)
+        .connect(name, tcp)
+        .await
+        .map_err(|e| JoinError::Unreachable(format!("secure connection failed: {e}")))?;
+
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: QmFsZXlhIGpvaW4gcHJveHk=\r\n\
+         User-Agent: Baleya\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| JoinError::Unreachable(e.to_string()))?;
+
+    let (status, leftover) = tokio::time::timeout(CONNECT_TIMEOUT, read_response(&mut stream))
+        .await
+        .map_err(|_| JoinError::Unreachable("Cloudflare did not answer".into()))?
+        .map_err(|e| JoinError::Unreachable(e.to_string()))?;
+    match status {
+        101 => Ok((stream, leftover)),
+        // Cloudflare answers 404 or 530 (error 1033) for a tunnel that is
+        // not connected, which includes an old address.
+        404 | 530 => Err(JoinError::Offline),
+        // The tunnel is up but the server behind it refused the connection.
+        502..=504 => Err(JoinError::ServerNotAnswering),
+        other => Err(JoinError::Unexpected(format!("Cloudflare answered {other}"))),
+    }
+}
+
+/// Reads HTTP response headers. Returns the status code and the bytes after
+/// the headers.
+async fn read_response(stream: &mut (impl AsyncRead + Unpin)) -> std::io::Result<(u16, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]);
+            let status = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or(0);
+            return Ok((status, buf[end + 4..].to_vec()));
+        }
+        if buf.len() > 16 * 1024 {
+            return Err(std::io::Error::other("response headers too long"));
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::Error::other("connection closed"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Telling the friend what went wrong
+// ---------------------------------------------------------------------------
+
+/// Answers the client with `error` in the form its version shows.
+async fn refuse(
+    client: &mut TcpStream,
+    kind: Kind,
+    received: &[u8],
+    error: &JoinError,
+) -> Result<()> {
+    let message = error.message();
+    match kind {
+        Kind::Login => client.write_all(&login_disconnect(&message)).await?,
+        Kind::LegacyLogin => client.write_all(&legacy_kick(&message)).await?,
+        Kind::LegacyPing => {
+            // Shown as the server's description, with version "Baleya".
+            let text = format!("§1\0127\0Baleya\0{message}\00\00");
+            client.write_all(&legacy_kick(&text)).await?;
+        }
+        Kind::Status => return answer_status(client, received, &message).await,
+    }
+    client.flush().await?;
+    Ok(())
+}
+
+/// Shows `message` as the server's description in the server list, then
+/// answers the client's ping so the entry does not show an error.
+async fn answer_status(client: &mut TcpStream, received: &[u8], message: &str) -> Result<()> {
+    let status = serde_json::json!({
+        "version": { "name": "Baleya", "protocol": -1 },
+        "players": { "max": 0, "online": 0 },
+        "description": { "text": message },
+    })
+    .to_string();
+    client
+        .write_all(&frame(0x00, &mc_string(&status)))
+        .await?;
+
+    // Wait for the ping (id 0x01, a long) and send it back.
+    let mut buf = received.to_vec();
+    let mut chunk = [0u8; 256];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(payload) = find_ping(&buf) {
+            client.write_all(&frame(0x01, &payload)).await?;
+            break;
+        }
+        let read = tokio::time::timeout_at(deadline, client.read(&mut chunk)).await;
+        match read {
+            Ok(Ok(n)) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+            _ => break,
+        }
+    }
+    client.flush().await?;
+    Ok(())
+}
+
+/// Finds a ping request among the packets in `buf` and returns its payload.
+fn find_ping(buf: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0;
+    while pos < buf.len() {
+        let (len, used) = read_varint(&buf[pos..])?;
+        let start = pos + used;
+        let end = start + len as usize;
+        if end > buf.len() {
+            return None;
+        }
+        if len == 9 && buf[start] == 0x01 {
+            return Some(buf[start + 1..end].to_vec());
+        }
+        pos = end;
+    }
+    None
+}
+
+fn read_varint(buf: &[u8]) -> Option<(u32, usize)> {
+    let mut value = 0u32;
+    for (i, byte) in buf.iter().take(5).enumerate() {
+        value |= ((byte & 0x7F) as u32) << (7 * i);
+        if byte & 0x80 == 0 {
+            return Some((value, i + 1));
+        }
+    }
+    None
+}
+
+fn write_varint(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        if value & !0x7F == 0 {
+            out.push(value as u8);
+            return;
+        }
+        out.push((value as u8 & 0x7F) | 0x80);
+        value >>= 7;
+    }
+}
+
+fn mc_string(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_varint(&mut out, text.len() as u32);
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// A 1.7+ packet: length, id, data.
+fn frame(id: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_varint(&mut out, data.len() as u32 + 1);
+    out.push(id);
+    out.extend_from_slice(data);
+    out
+}
+
+/// The login-state Disconnect packet (id 0x00), a JSON text component. Every
+/// version from 1.7 on reads it this way.
+fn login_disconnect(message: &str) -> Vec<u8> {
+    let json = serde_json::json!({ "text": message }).to_string();
+    frame(0x00, &mc_string(&json))
+}
+
+/// The pre-1.7 kick packet: `0xFF` and a UTF-16BE string.
+fn legacy_kick(text: &str) -> Vec<u8> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut out = vec![0xFF];
+    out.extend((units.len() as u16).to_be_bytes());
+    for unit in units {
+        out.extend(unit.to_be_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_share_codes() {
+        assert_eq!(
+            share_code("https://big-red-fox-jumps.trycloudflare.com"),
+            "big-red-fox-jumps"
+        );
+        assert_eq!(
+            tunnel_host(" Big-Red-Fox-Jumps ").as_deref(),
+            Some("big-red-fox-jumps.trycloudflare.com")
+        );
+        assert_eq!(
+            tunnel_host("https://big-red-fox.trycloudflare.com/").as_deref(),
+            Some("big-red-fox.trycloudflare.com")
+        );
+        assert_eq!(tunnel_host("mc.hypixel.net"), None);
+        assert_eq!(tunnel_host(""), None);
+        let target = JoinTarget::default();
+        assert!(!target.set("not a code"));
+        assert!(target.set("big-red-fox"));
+        assert_eq!(target.get().as_deref(), Some("big-red-fox.trycloudflare.com"));
+    }
+
+    #[test]
+    fn finds_the_ping() {
+        let mut buf = frame(0x00, &[]); // status request
+        buf.extend(frame(0x01, &42u64.to_be_bytes()));
+        assert_eq!(find_ping(&buf), Some(42u64.to_be_bytes().to_vec()));
+    }
+
+    #[test]
+    fn kick_packets() {
+        assert_eq!(legacy_kick("Hi"), vec![0xFF, 0, 2, 0, b'H', 0, b'i']);
+        let packet = login_disconnect("x");
+        assert_eq!(packet[1], 0x00);
+        assert!(String::from_utf8_lossy(&packet).contains(r#"{"text":"x"}"#));
+    }
+}

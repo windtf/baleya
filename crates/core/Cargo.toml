@@ -26,6 +26,13 @@ tar = "0.4"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 strip-ansi-escapes = "0.2.1"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+libcfd = { version = "0.4", default-features = false, features = ["quick-tunnel", "h2-edge"] }
+http = "1"
+tokio-util = { version = "0.7.20", features = ["compat"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+webpki-roots = "1"
+rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
 tempfile = "3"

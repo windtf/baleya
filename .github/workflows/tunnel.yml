@@ -1,0 +1,33 @@
+name: Tunnel (live)
+
+# Sends bytes through a real Cloudflare quick tunnel: Baleya's host side and
+# join proxy, end to end. Not part of CI on every push: it depends on
+# Cloudflare's free quick tunnel service.
+on:
+  push:
+    paths:
+      - crates/core/src/tunnel.rs
+      - crates/core/src/join.rs
+      - crates/core/src/handshake.rs
+      - crates/core/tests/tunnel_live.rs
+      - .github/workflows/tunnel.yml
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  live:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Live tunnel test
+        run: cargo test -p baleya-core --test tunnel_live -- --ignored --nocapture

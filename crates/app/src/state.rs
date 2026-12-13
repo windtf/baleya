@@ -9,8 +9,10 @@ use crate::runtime;
 use baleya_core::instance::{self, NewServer, ServerConfig};
 use baleya_core::modpack::{self, ModpackInstall};
 use baleya_core::runner::{self, RunningServer, ServerEvent};
+use baleya_core::join::{self, JoinTarget};
 use baleya_core::stats::{self, PlayerEvent};
-use baleya_core::{Launcher, Progress, Reporter, Source, eula, mods};
+use baleya_core::tunnel::{self, HostTunnel, TunnelEvent};
+use baleya_core::{Launcher, Progress, Reporter, Source, eula, mods, network};
 use gpui_kit::*;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -58,6 +60,19 @@ impl RunStatus {
     }
 }
 
+/// Sharing a running server over the internet (see `baleya_core::tunnel`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TunnelState {
+    Off,
+    /// Asking Cloudflare for a tunnel.
+    Opening,
+    /// Has a share code; registering with Cloudflare.
+    Registering(SharedString),
+    /// Friends can join with this share code.
+    Ready(SharedString),
+    Failed(SharedString),
+}
+
 /// A server that is running, or ran since Baleya started.
 pub struct Session {
     pub status: RunStatus,
@@ -66,7 +81,11 @@ pub struct Session {
     pub players: BTreeSet<String>,
     /// When the server process started; `None` once it exited.
     pub started_at: Option<Instant>,
+    pub tunnel: TunnelState,
     handle: Option<RunningServer>,
+    tunnel_handle: Option<HostTunnel>,
+    /// The server's port, for reopening the tunnel.
+    port: Option<u16>,
 }
 
 impl Session {
@@ -104,6 +123,13 @@ pub struct AppState {
     /// The user asked to quit while servers ran. Baleya stops them and quits
     /// once all have exited.
     pub quitting: bool,
+    /// Where the join proxy on `localhost:35565` leads: a friend's shared
+    /// server, set from "Join a friend".
+    pub join_target: JoinTarget,
+    /// The share code as the user pasted it, for display.
+    pub join_code: Option<SharedString>,
+    /// Why the join proxy is not running, if it is not.
+    pub proxy_error: Option<SharedString>,
 }
 
 async fn futures_wait(handles: &[RunningServer]) {
@@ -127,7 +153,125 @@ impl AppState {
             prefs,
             open_mods_for: None,
             quitting: false,
+            join_target: JoinTarget::default(),
+            join_code: None,
+            proxy_error: None,
         }
+    }
+
+    /// Starts the join proxy on `localhost:35565`. It runs while Baleya does.
+    pub fn start_join_proxy(&mut self, cx: &mut Context<Self>) {
+        let target = self.join_target.clone();
+        let serving = runtime::run(async move {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", join::PROXY_PORT))
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Port {} is in use ({e}), so friends' servers cannot be joined. \
+                         Is another copy of Baleya open?",
+                        join::PROXY_PORT
+                    )
+                })?;
+            join::serve(listener, target).await
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = serving.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.proxy_error = Some(format!("{error:#}").into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Points the join proxy at a friend's share code. False if it is not one.
+    pub fn join_friend(&mut self, code: &str, cx: &mut Context<Self>) -> bool {
+        let ok = self.join_target.set(code);
+        if ok {
+            self.join_code = Some(code.trim().to_string().into());
+            cx.notify();
+        }
+        ok
+    }
+
+    /// Opens a tunnel to the running server `id`, on `port`.
+    pub fn open_tunnel(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        let Some(port) = session.port else {
+            return;
+        };
+        if !session.status.is_live() || session.tunnel_handle.is_some() {
+            return;
+        }
+        session.tunnel = TunnelState::Opening;
+        cx.notify();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TunnelEvent>();
+        let opened = runtime::run(async move {
+            tunnel::open(port, move |event| {
+                let _ = tx.send(event);
+            })
+            .await
+        });
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = opened.await;
+            let keep = this.update(cx, |this, cx| {
+                let Some(session) = this.sessions.get_mut(&id) else {
+                    return false;
+                };
+                match result {
+                    Ok(handle) if session.status.is_live() => {
+                        session.tunnel = TunnelState::Registering(handle.share_code.clone().into());
+                        session.tunnel_handle = Some(handle);
+                        cx.notify();
+                        true
+                    }
+                    Ok(handle) => {
+                        // The server stopped meanwhile.
+                        runtime::spawn(async move {
+                            handle.close().await;
+                            Ok(())
+                        });
+                        false
+                    }
+                    Err(error) => {
+                        session.tunnel = TunnelState::Failed(format!("{error:#}").into());
+                        cx.notify();
+                        false
+                    }
+                }
+            });
+            if !matches!(keep, Ok(true)) {
+                return;
+            }
+            while let Some(event) = rx.recv().await {
+                let alive = this.update(cx, |this, cx| {
+                    let Some(session) = this.sessions.get_mut(&id) else {
+                        return;
+                    };
+                    let code = match &session.tunnel {
+                        TunnelState::Registering(code) | TunnelState::Ready(code) => code.clone(),
+                        _ => return,
+                    };
+                    session.tunnel = match event {
+                        TunnelEvent::Connected => TunnelState::Ready(code),
+                        TunnelEvent::Failed(error) => {
+                            session.tunnel_handle = None;
+                            TunnelState::Failed(error.into())
+                        }
+                    };
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn save_prefs(&self) {
@@ -387,7 +531,10 @@ impl AppState {
             lines: VecDeque::new(),
             players: BTreeSet::new(),
             started_at: None,
+            tunnel: TunnelState::Off,
             handle: None,
+            tunnel_handle: None,
+            port: None,
         });
         session.status = RunStatus::Starting;
         session.players.clear();
@@ -420,10 +567,15 @@ impl AppState {
                 }
             };
             let _ = this.update(cx, |this, cx| {
+                let port = network::port(&config.dir(this.launcher()));
                 this.update_server(config, cx);
                 if let Some(session) = this.sessions.get_mut(&id) {
                     session.handle = Some(handle);
+                    session.port = Some(port);
                 }
+                // Share it over the internet right away, so the code is
+                // ready by the time the server is.
+                this.open_tunnel(&id, cx);
             });
 
             while let Some(event) = events.recv().await {
@@ -468,6 +620,13 @@ impl AppState {
                                 session.handle = None;
                                 session.players.clear();
                                 session.started_at = None;
+                                session.tunnel = TunnelState::Off;
+                                if let Some(tunnel) = session.tunnel_handle.take() {
+                                    runtime::spawn(async move {
+                                        tunnel.close().await;
+                                        Ok(())
+                                    });
+                                }
                             }
                         }
                     }

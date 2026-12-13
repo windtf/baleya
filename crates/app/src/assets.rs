@@ -16,10 +16,12 @@ icon_assets!(
         ExternalLink,
         FileUp,
         FolderOpen,
+        Globe,
         Info,
         Moon,
         Play,
         Plus,
+        RefreshCw,
         Search,
         Server,
         Skull,
@@ -28,6 +30,7 @@ icon_assets!(
         SunMoon,
         Terminal,
         Trash,
+        Users,
         X,
     ]
 );

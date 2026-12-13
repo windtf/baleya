@@ -8,7 +8,7 @@ use crate::instance::ServerConfig;
 use crate::progress;
 use crate::properties::ServerProperties;
 use crate::util::now_unix;
-use crate::{Launcher, guard, java, network};
+use crate::{Launcher, guard, java, join, network};
 use anyhow::{Context, Result, bail};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -130,7 +130,7 @@ pub async fn start(
     if !config.eula_accepted(launcher) {
         bail!("accept the Minecraft EULA before starting the server");
     }
-    check_port_free(&dir)?;
+    choose_port(&dir)?;
     let java = java::ensure(launcher, config.java_major, &progress::silent()).await?;
     if config.java_major <= 8 {
         std::fs::write(dir.join(JAVA8_SECURITY_FILE), JAVA8_SECURITY)?;
@@ -197,21 +197,30 @@ pub async fn start(
     Ok((handle, rx))
 }
 
-/// Fails with a clear message when the server's port is taken, usually by
-/// another server, instead of letting Minecraft fail with "FAILED TO BIND".
-fn check_port_free(dir: &std::path::Path) -> Result<()> {
-    let port = network::port(dir);
-    let ip = ServerProperties::load(dir)
-        .ok()
-        .and_then(|p| p.get("server-ip").and_then(|v| v.trim().parse().ok()))
+/// Gives the server a port of its own and saves it in `server.properties`.
+///
+/// Port 25565 belongs to the [join proxy](crate::join), so a server on it,
+/// or on a port something else holds, moves to a free port. The port then
+/// stays the same from one start to the next, so players on the local network
+/// keep the same address.
+pub fn choose_port(dir: &std::path::Path) -> Result<u16> {
+    let mut props = ServerProperties::load(dir).unwrap_or_default();
+    let ip = props
+        .get("server-ip")
+        .and_then(|v| v.trim().parse().ok())
         .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
-    if std::net::TcpListener::bind((ip, port)).is_err() {
-        bail!(
-            "port {port} is in use, probably by another server. Stop that \
-             server, or give this one another port in Settings"
-        );
+    let current = network::port(dir);
+    if current != join::PROXY_PORT && std::net::TcpListener::bind((ip, current)).is_ok() {
+        return Ok(current);
     }
-    Ok(())
+    // Port 0 asks the system for any free port.
+    let port = std::net::TcpListener::bind((ip, 0))
+        .and_then(|l| l.local_addr())
+        .context("could not find a free port for the server")?
+        .port();
+    props.set("server-port", &port.to_string());
+    props.save(dir)?;
+    Ok(port)
 }
 
 async fn forward(

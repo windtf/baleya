@@ -97,6 +97,17 @@ enum Command {
         /// Send `stop` as soon as the server is ready. For smoke tests.
         #[arg(long)]
         stop_when_ready: bool,
+        /// Share the server over the internet through a Cloudflare tunnel,
+        /// and print the address friends join.
+        #[arg(long)]
+        share: bool,
+    },
+    /// Join a friend's shared server: Minecraft then joins localhost:35565.
+    Join {
+        /// The share code the friend's Baleya shows.
+        code: String,
+        #[arg(long, default_value_t = baleya_core::join::PROXY_PORT)]
+        port: u16,
     },
     /// Delete a server and its worlds.
     Delete { server: String },
@@ -333,9 +344,28 @@ async fn main() -> Result<()> {
         Command::Run {
             server,
             stop_when_ready,
+            share,
         } => {
             let mut config = instance::load(&launcher, &server)?;
             let (handle, mut events) = runner::start(&launcher, &mut config).await?;
+            let port = baleya_core::network::port(&config.dir(&launcher));
+            eprintln!(">> listening on port {port}");
+            // Kept alive until the process exits.
+            let _tunnel = if share {
+                let tunnel = baleya_core::tunnel::open(port, |event| match event {
+                    baleya_core::tunnel::TunnelEvent::Connected => {
+                        eprintln!(">> tunnel connected: friends can join")
+                    }
+                    baleya_core::tunnel::TunnelEvent::Failed(e) => {
+                        eprintln!(">> tunnel failed: {e}")
+                    }
+                })
+                .await?;
+                eprintln!(">> share code: {}", tunnel.share_code);
+                Some(tunnel)
+            } else {
+                None
+            };
             let input = handle.clone();
             tokio::spawn(async move {
                 let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
@@ -364,6 +394,17 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Command::Join { code, port } => {
+            let target = baleya_core::join::JoinTarget::default();
+            if !target.set(&code) {
+                anyhow::bail!("{code} is not a share code");
+            }
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .with_context(|| format!("port {port} is in use"))?;
+            eprintln!("join localhost:{port} in Minecraft");
+            baleya_core::join::serve(listener, target).await?;
         }
         Command::Delete { server } => {
             instance::delete(&launcher, &server)?;

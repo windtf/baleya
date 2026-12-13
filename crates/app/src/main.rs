@@ -55,7 +55,11 @@ fn main() {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                let state = cx.new(|_| state::AppState::new(launcher.clone()));
+                let state = cx.new(|cx| {
+                    let mut state = state::AppState::new(launcher.clone());
+                    state.start_join_proxy(cx);
+                    state
+                });
                 cx.new(|cx| workspace::Workspace::new(state, window, cx))
             })
             .detach_and_log_err(cx);
