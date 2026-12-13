@@ -42,8 +42,14 @@ it is copied from the Modrinth App, which is GPL-licensed.
   "Quit now" button for a server that hangs. If Baleya is force-quit or
   crashes, its servers stop too instead of running on in the background.
 - **See how to join.** Each server shows the address players on your
-  network use (with a copy button) and, when you ask, your internet address
-  for friends elsewhere. That one needs the port forwarded on your router.
+  network use, with a copy button.
+- **Play with friends over the internet, with no port forwarding.** A
+  running server gets a share code, such as `big-red-fox-jumps`, from a free
+  Cloudflare tunnel. Your friend opens **Join a friend** in their copy of
+  Baleya, pastes the code, and joins `localhost:35565` in Minecraft. If
+  something is wrong (the server is off, the code is mistyped), Minecraft
+  shows a message that says so. This works for every Minecraft version Baleya
+  runs, back to 1.2.5.
 - **See how it is doing.** While a server runs: players online (hover for
   their names), how long it has run, and its CPU and memory use. The sidebar
   lists only running servers, so getting back to a console is one click.
@@ -162,6 +168,8 @@ baleya-cli modpack --project 5FFgwNNP --version YQpPe5Iu --accept-eula
 baleya-cli pack-versions tekkit-2 --source technic
 baleya-cli modpack --source atlauncher --project 581 --version 1.0.5 --accept-eula
 baleya-cli run my-server
+baleya-cli run my-server --share     # prints a share code
+baleya-cli join big-red-fox-jumps    # then join localhost:35565
 ```
 
 ## How it is built
@@ -217,9 +225,20 @@ crates/app    baleya: the GPUI desktop app
   data; FTB labels every file, so its labels are trusted as they are.
 - `mods`: the mods folder, and installs with dependencies from either source.
   Every download is checked against its hash.
-- `network`: the server's port and the addresses players join with. The
-  local address comes from the operating system (no network traffic); the
-  internet address is asked of `api.ipify.org`, only when the user clicks.
+- `network`: the server's port and the address players on the same network
+  join with, taken from the operating system (no network traffic).
+- `tunnel`: shares a running server through a Cloudflare quick tunnel, using
+  [libcfd](https://crates.io/crates/libcfd) over HTTP/2. Each player arrives
+  as a WebSocket upgrade; Baleya answers 101 and then copies raw bytes to the
+  server, without WebSocket framing, which Cloudflare does not check. The
+  tunnel itself is requested with cloudflared's user agent, because
+  Cloudflare refuses others with a 429.
+- `join`: the friend's side. A proxy on `localhost:35565` reads the
+  Minecraft handshake, opens the tunnel over TLS with the same upgrade, and
+  then copies bytes both ways. If it cannot, it answers in the client's own
+  protocol, so Minecraft shows why.
+- `handshake`: reads the first packet of every Minecraft protocol: 1.7 and
+  later, 1.3 to 1.6, 1.2.5 and the old server-list pings.
 - `stats`: CPU and memory of the server process, via
   [`sysinfo`](https://crates.io/crates/sysinfo), and players joining and
   leaving, read from the console.
@@ -254,6 +273,9 @@ Suggested order, most useful first:
 5. **Packaging**: a signed macOS `.app` and a Windows installer
    (see GPUI Kit's packaging guide).
 6. Known rough edges:
+   - A share code changes each time a server starts, so friends need the
+     new one. Quick tunnels have no fixed name; a stable address needs a
+     Cloudflare account.
    - The console may stop one line short of the bottom when a server exits.
    - On Windows, if Baleya is force-quit, its servers end at once and lose
      changes since the last autosave (Minecraft autosaves every five minutes).

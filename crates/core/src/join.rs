@@ -225,24 +225,21 @@ async fn open_tunnel(
     host: &str,
     tls: Arc<rustls::ClientConfig>,
 ) -> Result<(Upstream, Vec<u8>), JoinError> {
-    // Cloudflare removes a quick tunnel's name when the tunnel ends. If the
-    // name is unknown but Cloudflare's own is not, the internet works and the
-    // code is old or mistyped.
-    let addresses: Vec<std::net::SocketAddr> = match tokio::net::lookup_host((host, 443)).await {
-        Ok(found) => found.collect(),
-        Err(error) => {
-            return Err(
-                if tokio::net::lookup_host(("trycloudflare.com", 443))
-                    .await
-                    .is_ok()
-                {
-                    JoinError::Offline
-                } else {
-                    JoinError::Unreachable(error.to_string())
-                },
-            );
-        }
+    // Every quick tunnel is served from the same Cloudflare addresses as
+    // trycloudflare.com, which picks the tunnel by the TLS name and the Host
+    // header. So connect there instead of looking up the tunnel's own name:
+    // that name only exists once the host has connected, and a lookup made a
+    // moment too early is cached as "no such name" for a minute or more.
+    // Cloudflare's answer to the request then says whether the tunnel is up.
+    let dns_name = if host.ends_with(TUNNEL_SUFFIX) {
+        &TUNNEL_SUFFIX[1..]
+    } else {
+        host
     };
+    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((dns_name, 443))
+        .await
+        .map_err(|e| JoinError::Unreachable(e.to_string()))?
+        .collect();
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addresses[..]))
         .await
         .map_err(|_| JoinError::Unreachable("timed out".into()))?
