@@ -1,5 +1,6 @@
 //! Baleya: a desktop launcher for modded Minecraft servers.
 
+mod assets;
 mod format;
 mod icons;
 mod pages;
@@ -26,7 +27,7 @@ fn main() {
     };
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             let options = WindowOptions {

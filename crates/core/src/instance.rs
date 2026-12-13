@@ -95,12 +95,14 @@ pub struct NewServer {
     pub accept_eula: bool,
 }
 
-/// All servers, most recently used first.
+/// All servers, sorted by name so the list does not jump around as they run.
 pub fn list(launcher: &Launcher) -> Result<Vec<ServerConfig>> {
     let mut servers = Vec::new();
     for entry in std::fs::read_dir(launcher.dirs().servers())?.flatten() {
         let path = entry.path().join(CONFIG_FILE);
-        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
         match serde_json::from_slice::<ServerConfig>(&bytes) {
             Ok(mut config) => {
                 // The folder name wins if the two disagree (folder renamed by hand).
@@ -110,7 +112,7 @@ pub fn list(launcher: &Launcher) -> Result<Vec<ServerConfig>> {
             Err(error) => tracing::warn!("skipping {}: {error}", path.display()),
         }
     }
-    servers.sort_by_key(|s| std::cmp::Reverse(s.last_started_at.unwrap_or(s.created_at)));
+    servers.sort_by_key(|s| s.name.to_lowercase());
     Ok(servers)
 }
 
@@ -136,7 +138,11 @@ pub fn delete(launcher: &Launcher, id: &str) -> Result<()> {
 pub(crate) fn allocate(launcher: &Launcher, name: &str) -> Result<(String, PathBuf)> {
     let base = slugify(name);
     for n in 1.. {
-        let id = if n == 1 { base.clone() } else { format!("{base}-{n}") };
+        let id = if n == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{n}")
+        };
         let dir = launcher.dirs().servers().join(&id);
         if !dir.exists() {
             std::fs::create_dir_all(&dir)?;
@@ -148,7 +154,11 @@ pub(crate) fn allocate(launcher: &Launcher, name: &str) -> Result<(String, PathB
 
 /// Creates a new server: picks Java, installs the loader, writes the config.
 /// On failure the half-made folder is removed.
-pub async fn create(launcher: &Launcher, new: NewServer, reporter: &Reporter) -> Result<ServerConfig> {
+pub async fn create(
+    launcher: &Launcher,
+    new: NewServer,
+    reporter: &Reporter,
+) -> Result<ServerConfig> {
     let (id, dir) = allocate(launcher, &new.name)?;
     match install_base(launcher, &id, &new, reporter).await {
         Ok(config) => {
@@ -172,7 +182,10 @@ pub(crate) async fn install_base(
     reporter: &Reporter,
 ) -> Result<ServerConfig> {
     let dir = launcher.dirs().servers().join(id);
-    progress::step(reporter, format!("Looking up Minecraft {}", new.game_version));
+    progress::step(
+        reporter,
+        format!("Looking up Minecraft {}", new.game_version),
+    );
     let detail = mojang::version_detail(launcher, &new.game_version).await?;
     let java_major = detail.java_major();
 

@@ -25,7 +25,10 @@ enum Command {
     /// List Minecraft release versions.
     Versions,
     /// List a loader's versions for a Minecraft version.
-    LoaderVersions { loader: String, game_version: String },
+    LoaderVersions {
+        loader: String,
+        game_version: String,
+    },
     /// List servers.
     List,
     /// Create a server.
@@ -106,14 +109,19 @@ fn reporter() -> Reporter {
 }
 
 fn parse_loader(s: &str) -> Result<Loader> {
-    Loader::from_id(s).with_context(|| format!("unknown loader {s}; use vanilla, fabric, quilt, forge or neoforge"))
+    Loader::from_id(s).with_context(|| {
+        format!("unknown loader {s}; use vanilla, fabric, quilt, forge or neoforge")
+    })
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt().with_env_filter(
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-    ).with_writer(std::io::stderr).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     let cli = Cli::parse();
     let launcher = Launcher::new()?;
 
@@ -123,11 +131,18 @@ async fn main() -> Result<()> {
                 println!("{v}");
             }
         }
-        Command::LoaderVersions { loader: l, game_version } => {
+        Command::LoaderVersions {
+            loader: l,
+            game_version,
+        } => {
             let versions = loader::versions(&launcher, parse_loader(&l)?, &game_version).await?;
             let default = loader::default_version(&versions).map(|v| v.id.clone());
             for v in versions.iter().take(20) {
-                let mark = if Some(&v.id) == default.as_ref() { " (default)" } else { "" };
+                let mark = if Some(&v.id) == default.as_ref() {
+                    " (default)"
+                } else {
+                    ""
+                };
                 let beta = if v.stable { "" } else { " [unstable]" };
                 println!("{}{beta}{mark}", v.id);
             }
@@ -147,7 +162,14 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Command::Create { name, game_version, loader, loader_version, memory, accept_eula } => {
+        Command::Create {
+            name,
+            game_version,
+            loader,
+            loader_version,
+            memory,
+            accept_eula,
+        } => {
             let config = instance::create(
                 &launcher,
                 NewServer {
@@ -161,18 +183,37 @@ async fn main() -> Result<()> {
                 &reporter(),
             )
             .await?;
-            println!("created {} in {}", config.id, config.dir(&launcher).display());
+            println!(
+                "created {} in {}",
+                config.id,
+                config.dir(&launcher).display()
+            );
             println!("launch: java {}", runner::java_args(&config).join(" "));
         }
-        Command::Modpack { file, project, version, name, memory, accept_eula } => {
+        Command::Modpack {
+            file,
+            project,
+            version,
+            name,
+            memory,
+            accept_eula,
+        } => {
             let source = match (file, project, version) {
                 (Some(file), _, _) => ModpackSource::File(file),
-                (None, Some(project_id), Some(version_id)) => ModpackSource::Modrinth { project_id, version_id },
+                (None, Some(project_id), Some(version_id)) => ModpackSource::Modrinth {
+                    project_id,
+                    version_id,
+                },
                 _ => anyhow::bail!("give --file, or --project and --version"),
             };
             let config = modpack::install(
                 &launcher,
-                ModpackInstall { source, name, memory_mb: memory, accept_eula },
+                ModpackInstall {
+                    source,
+                    name,
+                    memory_mb: memory,
+                    accept_eula,
+                },
                 &reporter(),
             )
             .await?;
@@ -186,12 +227,21 @@ async fn main() -> Result<()> {
             );
             println!("{} mods", mods::list(&launcher, &config)?.len());
         }
-        Command::Search { query, modpacks, game_version, loader } => {
+        Command::Search {
+            query,
+            modpacks,
+            game_version,
+            loader,
+        } => {
             let page = modrinth::search(
                 &launcher,
                 &SearchQuery {
                     text: query,
-                    kind: if modpacks { ProjectKind::Modpack } else { ProjectKind::Mod },
+                    kind: if modpacks {
+                        ProjectKind::Modpack
+                    } else {
+                        ProjectKind::Mod
+                    },
                     game_version,
                     loader: loader.as_deref().map(parse_loader).transpose()?,
                     sort: SortBy::Relevance,
@@ -202,12 +252,25 @@ async fn main() -> Result<()> {
             .await?;
             println!("{} results", page.total);
             for hit in page.hits {
-                println!("{:<10} {:<30} {:>10} downloads  {}", hit.project_id, hit.title, hit.downloads, hit.description);
+                println!(
+                    "{:<10} {:<30} {:>10} downloads  {}",
+                    hit.project_id, hit.title, hit.downloads, hit.description
+                );
             }
         }
         Command::PackVersions { project } => {
-            for v in modrinth::modpack_versions(&launcher, &project).await?.iter().take(15) {
-                println!("{:<10} {:<20} {} {}", v.id, v.version_number, v.game_versions.join(","), v.loaders.join(","));
+            for v in modrinth::modpack_versions(&launcher, &project)
+                .await?
+                .iter()
+                .take(15)
+            {
+                println!(
+                    "{:<10} {:<20} {} {}",
+                    v.id,
+                    v.version_number,
+                    v.game_versions.join(","),
+                    v.loaders.join(",")
+                );
             }
         }
         Command::AddMod { server, project } => {
@@ -218,10 +281,18 @@ async fn main() -> Result<()> {
         Command::Mods { server } => {
             let config = instance::load(&launcher, &server)?;
             for m in mods::list(&launcher, &config)? {
-                println!("{} {:<40} {}", if m.enabled { "on " } else { "off" }, m.title(), m.file_name);
+                println!(
+                    "{} {:<40} {}",
+                    if m.enabled { "on " } else { "off" },
+                    m.title(),
+                    m.file_name
+                );
             }
         }
-        Command::Run { server, stop_when_ready } => {
+        Command::Run {
+            server,
+            stop_when_ready,
+        } => {
             let mut config = instance::load(&launcher, &server)?;
             let (handle, mut events) = runner::start(&launcher, &mut config).await?;
             let input = handle.clone();

@@ -27,13 +27,19 @@ pub struct ModEntry {
 
 impl ModEntry {
     pub fn title(&self) -> &str {
-        self.meta.as_ref().map_or(self.file_name.trim_end_matches(".jar"), |m| m.title.as_str())
+        self.meta
+            .as_ref()
+            .map_or(self.file_name.trim_end_matches(".jar"), |m| {
+                m.title.as_str()
+            })
     }
 }
 
 pub fn list(launcher: &Launcher, config: &ServerConfig) -> Result<Vec<ModEntry>> {
     let dir = config.mods_dir(launcher);
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(Vec::new()) };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
     let mut mods: Vec<ModEntry> = entries
         .flatten()
         .filter_map(|entry| {
@@ -47,14 +53,24 @@ pub fn list(launcher: &Launcher, config: &ServerConfig) -> Result<Vec<ModEntry>>
             }
             let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
             let meta = config.mods.get(&file_name).cloned();
-            Some(ModEntry { file_name, enabled, size, meta })
+            Some(ModEntry {
+                file_name,
+                enabled,
+                size,
+                meta,
+            })
         })
         .collect();
     mods.sort_by_key(|m| m.title().to_lowercase());
     Ok(mods)
 }
 
-pub fn set_enabled(launcher: &Launcher, config: &ServerConfig, file_name: &str, enabled: bool) -> Result<()> {
+pub fn set_enabled(
+    launcher: &Launcher,
+    config: &ServerConfig,
+    file_name: &str,
+    enabled: bool,
+) -> Result<()> {
     let dir = config.mods_dir(launcher);
     let on = dir.join(file_name);
     let off = dir.join(format!("{file_name}{DISABLED_SUFFIX}"));
@@ -67,7 +83,10 @@ pub fn set_enabled(launcher: &Launcher, config: &ServerConfig, file_name: &str, 
 
 pub fn remove(launcher: &Launcher, config: &mut ServerConfig, file_name: &str) -> Result<()> {
     let dir = config.mods_dir(launcher);
-    for path in [dir.join(file_name), dir.join(format!("{file_name}{DISABLED_SUFFIX}"))] {
+    for path in [
+        dir.join(file_name),
+        dir.join(format!("{file_name}{DISABLED_SUFFIX}")),
+    ] {
         if path.exists() {
             std::fs::remove_file(path)?;
         }
@@ -77,7 +96,11 @@ pub fn remove(launcher: &Launcher, config: &mut ServerConfig, file_name: &str) -
 }
 
 fn installed_project_ids(config: &ServerConfig) -> HashSet<String> {
-    config.mods.values().filter_map(|m| m.project_id.clone()).collect()
+    config
+        .mods
+        .values()
+        .filter_map(|m| m.project_id.clone())
+        .collect()
 }
 
 /// Installs a Modrinth project and its required dependencies into the server.
@@ -107,20 +130,23 @@ pub async fn install(
             continue;
         }
         progress::step(reporter, format!("Finding a version of {}", project.title));
-        let version = modrinth::best_version(launcher, &project.id, &config.game_version, config.loader)
-            .await?
-            .with_context(|| {
-                format!(
-                    "{} has no version for {} {}",
-                    project.title, config.loader, config.game_version
-                )
-            })?;
+        let version =
+            modrinth::best_version(launcher, &project.id, &config.game_version, config.loader)
+                .await?
+                .with_context(|| {
+                    format!(
+                        "{} has no version for {} {}",
+                        project.title, config.loader, config.game_version
+                    )
+                })?;
         let file = version
             .files
             .iter()
             .find(|f| f.primary)
             .or(version.files.first())
-            .with_context(|| format!("{} {} has no files", project.title, version.version_number))?;
+            .with_context(|| {
+                format!("{} {} has no files", project.title, version.version_number)
+            })?;
 
         let message = format!("Downloading {}", project.title);
         let dest = crate::util::safe_join(&mods_dir, &file.filename)
@@ -139,7 +165,9 @@ pub async fn install(
         let old: Vec<String> = config
             .mods
             .iter()
-            .filter(|(name, m)| m.project_id.as_deref() == Some(&project.id) && **name != file.filename)
+            .filter(|(name, m)| {
+                m.project_id.as_deref() == Some(&project.id) && **name != file.filename
+            })
             .map(|(name, _)| name.clone())
             .collect();
         for name in old {
@@ -170,9 +198,13 @@ pub async fn install(
             }
             let dep_project = match (&dependency.project_id, &dependency.version_id) {
                 (Some(project_id), _) => Some(project_id.clone()),
-                (None, Some(version_id)) => {
-                    Some(launcher.modrinth().version_get(version_id).await?.project_id)
-                }
+                (None, Some(version_id)) => Some(
+                    launcher
+                        .modrinth()
+                        .version_get(version_id)
+                        .await?
+                        .project_id,
+                ),
                 _ => None,
             };
             if let Some(dep) = dep_project
@@ -188,10 +220,16 @@ pub async fn install(
 
 /// Looks up jars in `mods/` that have no metadata yet (copied by hand or from
 /// a modpack) on Modrinth by their hash, and records what it finds.
-pub async fn identify_unknown(launcher: &Launcher, config: &mut ServerConfig, from_modpack: bool) -> Result<()> {
+pub async fn identify_unknown(
+    launcher: &Launcher,
+    config: &mut ServerConfig,
+    from_modpack: bool,
+) -> Result<()> {
     let dir = config.mods_dir(launcher);
-    let unknown: Vec<ModEntry> =
-        list(launcher, config)?.into_iter().filter(|m| m.meta.is_none()).collect();
+    let unknown: Vec<ModEntry> = list(launcher, config)?
+        .into_iter()
+        .filter(|m| m.meta.is_none())
+        .collect();
     if unknown.is_empty() {
         return Ok(());
     }
@@ -213,7 +251,9 @@ pub async fn identify_unknown(launcher: &Launcher, config: &mut ServerConfig, fr
         launcher.modrinth().project_get_multiple(&ids).await?
     };
     for (hash, file_name) in by_hash {
-        let Some(version) = versions.get(&hash) else { continue };
+        let Some(version) = versions.get(&hash) else {
+            continue;
+        };
         let project = projects.iter().find(|p| p.id == version.project_id);
         config.mods.insert(
             file_name.clone(),

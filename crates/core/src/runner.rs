@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 /// How long a server gets to save and shut down after `stop` before it is killed.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -37,6 +37,7 @@ pub struct RunningServer {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     kill: Arc<Notify>,
     stopping: Arc<AtomicBool>,
+    exited: watch::Receiver<bool>,
     pid: Option<u32>,
 }
 
@@ -81,6 +82,12 @@ impl RunningServer {
 
     pub fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Waits until the process has exited.
+    pub async fn wait(&self) {
+        let mut exited = self.exited.clone();
+        let _ = exited.wait_for(|done| *done).await;
     }
 }
 
@@ -135,10 +142,12 @@ pub async fn start(
         tokio::spawn(forward(stderr, tx.clone(), false)),
     ];
 
+    let (exited_tx, exited_rx) = watch::channel(false);
     let handle = RunningServer {
         stdin: Arc::new(Mutex::new(child.stdin.take())),
         kill: Arc::new(Notify::new()),
         stopping: Arc::new(AtomicBool::new(false)),
+        exited: exited_rx,
         pid: child.id(),
     };
 
@@ -157,6 +166,7 @@ pub async fn start(
             let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
         }
         stdin.lock().await.take();
+        let _ = exited_tx.send(true);
         let code = status.ok().and_then(|s| s.code());
         let _ = tx.send(ServerEvent::Exited(code));
     });
@@ -179,7 +189,9 @@ async fn forward(
             Ok(_) => {}
         }
         // Lossy decoding: a stray byte in a mod's log line must not end the stream.
-        let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
+        let line = String::from_utf8_lossy(&buf)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
         let ready = detect_ready && !ready_sent && is_ready_line(&line);
         if tx.send(ServerEvent::Output(line)).is_err() {
             break;
@@ -217,6 +229,8 @@ mod tests {
         assert!(is_ready_line(
             "[12:00:01] [Server thread/INFO]: Done (3.512s)! For help, type \"help\""
         ));
-        assert!(!is_ready_line("[12:00:01] [Server thread/INFO]: Preparing spawn area"));
+        assert!(!is_ready_line(
+            "[12:00:01] [Server thread/INFO]: Preparing spawn area"
+        ));
     }
 }

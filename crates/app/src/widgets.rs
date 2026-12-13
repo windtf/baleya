@@ -4,6 +4,7 @@ use crate::icons;
 use crate::state::RunStatus;
 use baleya_core::Launcher;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -45,7 +46,7 @@ pub fn project_icon(
 }
 
 /// A small colored dot with the status name next to it.
-pub fn status_badge(status: RunStatus, cx: &App) -> impl IntoElement {
+pub fn status_badge(status: RunStatus, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let color = match status {
         RunStatus::Running => theme.success,
@@ -68,7 +69,7 @@ pub fn page_header(
     subtitle: Option<SharedString>,
     actions: impl IntoElement,
     cx: &App,
-) -> impl IntoElement {
+) -> AnyElement {
     let theme = cx.theme();
     h_flex()
         .w_full()
@@ -79,12 +80,25 @@ pub fn page_header(
             v_flex()
                 .min_w_0()
                 .gap_0p5()
-                .child(div().text_xl().font_semibold().truncate().child(title.into()))
+                .child(
+                    div()
+                        .text_xl()
+                        .font_semibold()
+                        .truncate()
+                        .child(title.into()),
+                )
                 .when_some(subtitle, |this, subtitle| {
-                    this.child(div().text_sm().text_color(theme.muted_foreground).truncate().child(subtitle))
+                    this.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(subtitle),
+                    )
                 }),
         )
         .child(h_flex().gap_2().flex_none().child(actions))
+        .into_any_element()
 }
 
 /// A centered message for empty lists.
@@ -94,7 +108,7 @@ pub fn empty_state(
     body: impl Into<SharedString>,
     action: Option<AnyElement>,
     cx: &App,
-) -> impl IntoElement {
+) -> AnyElement {
     let theme = cx.theme();
     v_flex()
         .size_full()
@@ -116,5 +130,8 @@ pub fn empty_state(
                 .text_color(theme.muted_foreground)
                 .child(body.into()),
         )
-        .when_some(action, |this, action| this.child(div().pt_2().child(action)))
+        .when_some(action, |this, action| {
+            this.child(div().pt_2().child(action))
+        })
+        .into_any_element()
 }

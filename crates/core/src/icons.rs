@@ -16,7 +16,10 @@ pub fn cache_path(launcher: &Launcher, url: &str) -> PathBuf {
 pub async fn fetch(launcher: &Launcher, url: &str) -> Result<PathBuf> {
     let path = cache_path(launcher, url);
     if !path.is_file() {
-        launcher.http().download(url, &path, None, &|_, _| {}).await?;
+        launcher
+            .http()
+            .download(url, &path, None, &|_, _| {})
+            .await?;
     }
     Ok(path)
 }

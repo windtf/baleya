@@ -62,8 +62,7 @@ fn java_exe_name() -> &'static str {
 /// Returns the path of a managed `java` executable if one is installed.
 pub fn installed(launcher: &Launcher, major: u32) -> Option<PathBuf> {
     let dir = launcher.dirs().java().join(major.to_string());
-    let marker: Marker =
-        serde_json::from_slice(&std::fs::read(dir.join(MARKER)).ok()?).ok()?;
+    let marker: Marker = serde_json::from_slice(&std::fs::read(dir.join(MARKER)).ok()?).ok()?;
     let exe = dir.join(marker.executable);
     exe.is_file().then_some(exe)
 }
@@ -97,8 +96,14 @@ pub async fn ensure(launcher: &Launcher, major: u32, reporter: &Reporter) -> Res
     tokio::task::spawn_blocking(move || extract(&archive_clone, &staging_clone)).await??;
 
     let exe = find_java(&staging).context("the Java download did not contain a java executable")?;
-    let relative = exe.strip_prefix(&staging)?.to_string_lossy().replace('\\', "/");
-    let marker = Marker { executable: relative, release: asset.release_name.clone() };
+    let relative = exe
+        .strip_prefix(&staging)?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let marker = Marker {
+        executable: relative,
+        release: asset.release_name.clone(),
+    };
     std::fs::write(staging.join(MARKER), serde_json::to_vec_pretty(&marker)?)?;
 
     let _ = std::fs::remove_dir_all(&final_dir);

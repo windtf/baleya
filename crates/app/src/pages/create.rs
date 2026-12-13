@@ -15,6 +15,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, WindowExt as _};
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -37,21 +38,28 @@ pub struct CreateServerForm {
 impl CreateServerForm {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("My server"));
-        let game_version = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx).searchable(true));
+        let game_version =
+            cx.new(|cx| SelectState::new(Vec::new(), None, window, cx).searchable(true));
         let loader_version = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
         let memory = cx.new(|cx| {
             SelectState::new(
                 memory_labels(),
-                Some(IndexPath::default().row(memory_index(baleya_core::instance::DEFAULT_MEMORY_MB))),
+                Some(
+                    IndexPath::default()
+                        .row(memory_index(baleya_core::instance::DEFAULT_MEMORY_MB)),
+                ),
                 window,
                 cx,
             )
         });
-        let on_version = cx.subscribe_in(&game_version, window, |this, _, event: &SelectEvent<Vec<SharedString>>, window, cx| {
-            if let SelectEvent::Confirm(_) = event {
+        let on_version = cx.subscribe_in(
+            &game_version,
+            window,
+            |this, _, event: &SelectEvent<Vec<SharedString>>, window, cx| {
+                let SelectEvent::Confirm(_) = event;
                 this.load_loader_versions(window, cx);
-            }
-        });
+            },
+        );
 
         let mut this = Self {
             state,
@@ -83,7 +91,8 @@ impl CreateServerForm {
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(versions) => {
-                        let items: Vec<SharedString> = versions.into_iter().map(Into::into).collect();
+                        let items: Vec<SharedString> =
+                            versions.into_iter().map(Into::into).collect();
                         this.game_version.update(cx, |select, cx| {
                             select.set_items(items, window, cx);
                             select.set_selected_index(Some(IndexPath::default()), window, cx);
@@ -92,7 +101,8 @@ impl CreateServerForm {
                     }
                     Err(error) => {
                         this.loading_versions = false;
-                        this.error = Some(format!("Could not load Minecraft versions: {error:#}").into());
+                        this.error =
+                            Some(format!("Could not load Minecraft versions: {error:#}").into());
                     }
                 }
                 cx.notify();
@@ -102,14 +112,20 @@ impl CreateServerForm {
     }
 
     fn selected_game_version(&self, cx: &App) -> Option<String> {
-        self.game_version.read(cx).selected_value().map(|v| v.to_string())
+        self.game_version
+            .read(cx)
+            .selected_value()
+            .map(|v| v.to_string())
     }
 
     fn load_loader_versions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.loader_versions.clear();
-        self.loader_version.update(cx, |select, cx| select.set_items(Vec::new(), window, cx));
+        self.loader_version
+            .update(cx, |select, cx| select.set_items(Vec::new(), window, cx));
         self.error = None;
-        let Some(game_version) = self.selected_game_version(cx) else { return };
+        let Some(game_version) = self.selected_game_version(cx) else {
+            return;
+        };
         if self.loader == Loader::Vanilla {
             self.loading_versions = false;
             cx.notify();
@@ -120,7 +136,8 @@ impl CreateServerForm {
         let request = self.request;
         let launcher = self.launcher(cx);
         let target = self.loader;
-        let fetch = runtime::run(async move { loader::versions(&launcher, target, &game_version).await });
+        let fetch =
+            runtime::run(async move { loader::versions(&launcher, target, &game_version).await });
         cx.spawn_in(window, async move |this, cx| {
             let result = fetch.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -153,7 +170,8 @@ impl CreateServerForm {
                         });
                     }
                     Err(error) => {
-                        this.error = Some(format!("Could not load {target} versions: {error:#}").into());
+                        this.error =
+                            Some(format!("Could not load {target} versions: {error:#}").into());
                     }
                 }
                 cx.notify();
@@ -179,7 +197,9 @@ impl CreateServerForm {
     }
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(game_version) = self.selected_game_version(cx) else { return };
+        let Some(game_version) = self.selected_game_version(cx) else {
+            return;
+        };
         let typed = self.name.read(cx).value().trim().to_string();
         let name = if typed.is_empty() {
             format!("{} {}", self.loader, game_version)
@@ -209,13 +229,24 @@ impl CreateServerForm {
         let accept_eula = self.eula;
         let state = self.state.clone();
         cx.spawn_in(window, async move |_, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
-            let title = path.file_stem().map_or("modpack".into(), |s| s.to_string_lossy().to_string());
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let title = path
+                .file_stem()
+                .map_or("modpack".into(), |s| s.to_string_lossy().to_string());
             let _ = cx.update(|window, cx| {
                 state.update(cx, |s, cx| {
                     s.install_modpack(
-                        ModpackInstall { source: ModpackSource::File(path), name: None, memory_mb, accept_eula },
+                        ModpackInstall {
+                            source: ModpackSource::File(path),
+                            name: None,
+                            memory_mb,
+                            accept_eula,
+                        },
                         title,
                         cx,
                     )
@@ -230,9 +261,13 @@ impl CreateServerForm {
 impl Render for CreateServerForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let loader_index = Loader::ALL.iter().position(|l| *l == self.loader).unwrap_or(0);
-        let no_loader_versions =
-            self.loader != Loader::Vanilla && !self.loading_versions && self.loader_versions.is_empty();
+        let loader_index = Loader::ALL
+            .iter()
+            .position(|l| *l == self.loader)
+            .unwrap_or(0);
+        let no_loader_versions = self.loader != Loader::Vanilla
+            && !self.loading_versions
+            && self.loader_versions.is_empty();
 
         v_flex()
             .gap_4()
@@ -253,18 +288,24 @@ impl Render for CreateServerForm {
                                     this.loader = Loader::ALL[*index];
                                     this.load_loader_versions(window, cx);
                                 }))
-                                .children(Loader::ALL.iter().map(|l| Tab::new().label(l.display_name()))),
+                                .children(
+                                    Loader::ALL
+                                        .iter()
+                                        .map(|l| Tab::new().label(l.display_name())),
+                                ),
                         ),
                     )
                     .when(self.loader != Loader::Vanilla, |form| {
                         form.child(
                             Field::new()
                                 .label(format!("{} version", self.loader))
-                                .child(Select::new(&self.loader_version).placeholder(if self.loading_versions {
-                                    "Loading…"
-                                } else {
-                                    "No versions"
-                                }))
+                                .child(Select::new(&self.loader_version).placeholder(
+                                    if self.loading_versions {
+                                        "Loading…"
+                                    } else {
+                                        "No versions"
+                                    },
+                                ))
                                 .when(no_loader_versions, |field| {
                                     field.description(format!(
                                         "{} has no builds for this Minecraft version.",
@@ -273,7 +314,11 @@ impl Render for CreateServerForm {
                                 }),
                         )
                     })
-                    .child(Field::new().label("Memory").child(Select::new(&self.memory))),
+                    .child(
+                        Field::new()
+                            .label("Memory")
+                            .child(Select::new(&self.memory)),
+                    ),
             )
             .child(
                 h_flex()
@@ -309,7 +354,9 @@ impl Render for CreateServerForm {
                             .label("Import .mrpack…")
                             .disabled(!self.eula)
                             .tooltip("Create the server from a modpack file")
-                            .on_click(cx.listener(|this, _, window, cx| this.import_file(window, cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.import_file(window, cx)),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -324,7 +371,9 @@ impl Render for CreateServerForm {
                                     .primary()
                                     .label("Create")
                                     .disabled(!self.can_create(cx))
-                                    .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.create(window, cx)),
+                                    ),
                             ),
                     ),
             )

@@ -15,9 +15,10 @@ use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IndexPath, Sizable as _, StyledExt as _, VirtualListScrollHandle, WindowExt as _,
-    v_virtual_list,
+    ActiveTheme as _, Icon, IndexPath, Sizable as _, StyledExt as _, VirtualListScrollHandle,
+    WindowExt as _, v_virtual_list,
 };
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::rc::Rc;
@@ -51,41 +52,66 @@ pub struct ServerPage {
 }
 
 impl ServerPage {
-    pub fn new(state: Entity<AppState>, id: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        state: Entity<AppState>,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let config = state.read(cx).server(&id).cloned();
-        let command = cx.new(|cx| InputState::new(window, cx).placeholder("Type a command, like: say hello"));
-        let on_command = cx.subscribe_in(&command, window, |this, input, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { .. } = event {
-                let text = input.read(cx).value().trim().to_string();
-                if text.is_empty() {
-                    return;
+        let command =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Type a command, like: say hello"));
+        let on_command = cx.subscribe_in(
+            &command,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let text = input.read(cx).value().trim().to_string();
+                    if text.is_empty() {
+                        return;
+                    }
+                    let id = this.id.clone();
+                    this.state.update(cx, |s, cx| s.send_command(&id, text, cx));
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
                 }
-                let id = this.id.clone();
-                this.state.update(cx, |s, cx| s.send_command(&id, text, cx));
-                input.update(cx, |input, cx| input.set_value("", window, cx));
-            }
-        });
+            },
+        );
         let on_state = cx.observe(&state, |this: &mut Self, _, cx| this.on_state_changed(cx));
 
         let name_value = config.as_ref().map(|c| c.name.clone()).unwrap_or_default();
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name_value));
         let memory_mb = config.as_ref().map_or(4096, |c| c.memory_mb);
         let memory = cx.new(|cx| {
-            SelectState::new(memory_labels(), Some(IndexPath::default().row(memory_index(memory_mb))), window, cx)
+            SelectState::new(
+                memory_labels(),
+                Some(IndexPath::default().row(memory_index(memory_mb))),
+                window,
+                cx,
+            )
         });
-        let args_value = config.as_ref().map(|c| c.jvm_args.join(" ")).unwrap_or_default();
+        let args_value = config
+            .as_ref()
+            .map(|c| c.jvm_args.join(" "))
+            .unwrap_or_default();
         let jvm_args = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("For example: -XX:+UseG1GC").default_value(args_value)
+            InputState::new(window, cx)
+                .placeholder("For example: -XX:+UseG1GC")
+                .default_value(args_value)
         });
 
         let dir = config.as_ref().map(|c| c.dir(state.read(cx).launcher()));
-        let props = dir.as_deref().and_then(|d| ServerProperties::load(d).ok()).unwrap_or_default();
+        let props = dir
+            .as_deref()
+            .and_then(|d| ServerProperties::load(d).ok())
+            .unwrap_or_default();
         let properties = COMMON_KEYS
             .iter()
             .map(|(key, label)| {
                 let value = props.get(key).unwrap_or("").to_string();
                 let input = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("Default").default_value(value)
+                    InputState::new(window, cx)
+                        .placeholder("Default")
+                        .default_value(value)
                 });
                 (*key, *label, input)
             })
@@ -132,7 +158,9 @@ impl ServerPage {
 
     fn refresh_mods(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let Some(config) = state.server(&self.id) else { return };
+        let Some(config) = state.server(&self.id) else {
+            return;
+        };
         self.mods_known = config.mods.len();
         self.mods = mods::list(state.launcher(), config).unwrap_or_default();
         cx.notify();
@@ -142,9 +170,20 @@ impl ServerPage {
     // Header
     // -----------------------------------------------------------------------
 
-    fn header(&self, config: &baleya_core::ServerConfig, status: RunStatus, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(
+        &self,
+        config: &baleya_core::ServerConfig,
+        status: RunStatus,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let launcher = self.state.read(cx).launcher().clone();
-        let icon = widgets::project_icon(&launcher, config.icon_url.as_deref(), &config.name, px(56.), cx);
+        let icon = widgets::project_icon(
+            &launcher,
+            config.icon_url.as_deref(),
+            &config.name,
+            px(56.),
+            cx,
+        );
         let theme = cx.theme().clone();
         let state = self.state.clone();
         let id = self.id.clone();
@@ -156,11 +195,25 @@ impl ServerPage {
             let stopping = status == RunStatus::Stopping;
             Button::new("stop")
                 .outline()
-                .icon(Icon::new(if stopping { Lucide::Skull } else { Lucide::Square }))
+                .icon(Icon::new(if stopping {
+                    Lucide::Skull
+                } else {
+                    Lucide::Square
+                }))
                 .label(if stopping { "Force stop" } else { "Stop" })
-                .tooltip(if stopping { "End the process now. Unsaved changes are lost." } else { "Save the world and stop" })
+                .tooltip(if stopping {
+                    "End the process now. Unsaved changes are lost."
+                } else {
+                    "Save the world and stop"
+                })
                 .on_click(move |_, _, cx| {
-                    state.update(cx, |s, cx| if stopping { s.kill_server(&id, cx) } else { s.stop_server(&id, cx) })
+                    state.update(cx, |s, cx| {
+                        if stopping {
+                            s.kill_server(&id, cx)
+                        } else {
+                            s.stop_server(&id, cx)
+                        }
+                    })
                 })
         } else {
             let state = state.clone();
@@ -181,7 +234,13 @@ impl ServerPage {
                     .flex_1()
                     .min_w_0()
                     .gap_1()
-                    .child(div().text_xl().font_semibold().truncate().child(config.name.clone()))
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_semibold()
+                            .truncate()
+                            .child(config.name.clone()),
+                    )
                     .child(
                         h_flex()
                             .gap_3()
@@ -252,37 +311,44 @@ impl ServerPage {
         }
 
         let mono = theme.mono_font_family.clone();
-        let list = v_virtual_list(cx.entity().clone(), "console-lines", self.line_sizes.clone(), {
-            let mono = mono.clone();
-            move |this: &mut Self, range, _, cx| {
-                let state = this.state.read(cx);
-                let Some(session) = state.sessions.get(&this.id) else { return Vec::new() };
-                let warn = cx.theme().warning;
-                let error = cx.theme().danger;
-                range
-                    .filter_map(|ix| session.lines.get(ix).cloned())
-                    .map(|line| {
-                        let color = if line.contains("/ERROR]") || line.contains("Exception") {
-                            Some(error)
-                        } else if line.contains("/WARN]") {
-                            Some(warn)
-                        } else {
-                            None
-                        };
-                        div()
-                            .h(px(LINE_HEIGHT))
-                            .w_full()
-                            .px_3()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .whitespace_nowrap()
-                            .truncate()
-                            .when_some(color, |this, color| this.text_color(color))
-                            .child(line)
-                    })
-                    .collect()
-            }
-        })
+        let list = v_virtual_list(
+            cx.entity().clone(),
+            "console-lines",
+            self.line_sizes.clone(),
+            {
+                let mono = mono.clone();
+                move |this: &mut Self, range, _, cx| {
+                    let state = this.state.read(cx);
+                    let Some(session) = state.sessions.get(&this.id) else {
+                        return Vec::new();
+                    };
+                    let warn = cx.theme().warning;
+                    let error = cx.theme().danger;
+                    range
+                        .filter_map(|ix| session.lines.get(ix).cloned())
+                        .map(|line| {
+                            let color = if line.contains("/ERROR]") || line.contains("Exception") {
+                                Some(error)
+                            } else if line.contains("/WARN]") {
+                                Some(warn)
+                            } else {
+                                None
+                            };
+                            div()
+                                .h(px(LINE_HEIGHT))
+                                .w_full()
+                                .px_3()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .whitespace_nowrap()
+                                .truncate()
+                                .when_some(color, |this, color| this.text_color(color))
+                                .child(line)
+                        })
+                        .collect()
+                }
+            },
+        )
         .track_scroll(&self.console_scroll);
 
         let empty = self.line_sizes.is_empty();
@@ -316,7 +382,11 @@ impl ServerPage {
                         }
                     }),
             )
-            .child(Input::new(&self.command).disabled(!status.is_live()).prefix(Icon::new(Lucide::Terminal)))
+            .child(
+                Input::new(&self.command)
+                    .disabled(!status.is_live())
+                    .prefix(Icon::new(Lucide::Terminal)),
+            )
             .into_any_element()
     }
 
@@ -331,13 +401,18 @@ impl ServerPage {
             .primary()
             .icon(Icon::new(Lucide::Plus))
             .label("Add mods")
-            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.navigate(Page::DiscoverMods(id.clone()), cx)));
+            .on_click(move |_, _, cx| {
+                state.update(cx, |s, cx| s.navigate(Page::DiscoverMods(id.clone()), cx))
+            });
 
         if self.mods.is_empty() {
             return widgets::empty_state(
                 gpui_kit::component::IconName::Inbox,
                 "No mods yet",
-                format!("Browse Modrinth for server mods that run on {} {}.", config.loader, config.game_version),
+                format!(
+                    "Browse Modrinth for server mods that run on {} {}.",
+                    config.loader, config.game_version
+                ),
                 Some(add.into_any_element()),
                 cx,
             )
@@ -396,7 +471,12 @@ impl ServerPage {
             .into_any_element()
     }
 
-    fn mod_row(&self, launcher: &baleya_core::Launcher, entry: ModEntry, cx: &mut Context<Self>) -> AnyElement {
+    fn mod_row(
+        &self,
+        launcher: &baleya_core::Launcher,
+        entry: ModEntry,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let icon_url = entry.meta.as_ref().and_then(|m| m.icon_url.clone());
         let title = entry.title().to_string();
         let icon = widgets::project_icon(launcher, icon_url.as_deref(), &title, px(36.), cx);
@@ -422,7 +502,13 @@ impl ServerPage {
                     .flex_1()
                     .min_w_0()
                     .child(div().font_medium().truncate().child(title.clone()))
-                    .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(detail)),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(detail),
+                    ),
             )
             .child(
                 Switch::new(SharedString::from(format!("toggle-{}", entry.file_name)))
@@ -431,7 +517,8 @@ impl ServerPage {
                     .on_change(cx.listener(move |this, value: &bool, _, cx| {
                         let state = this.state.read(cx);
                         if let Some(config) = state.server(&this.id)
-                            && let Err(error) = mods::set_enabled(state.launcher(), config, &file, *value)
+                            && let Err(error) =
+                                mods::set_enabled(state.launcher(), config, &file, *value)
                         {
                             this.state.update(cx, |s, cx| {
                                 s.notify_error(format!("Could not change the mod: {error}"));
@@ -454,7 +541,13 @@ impl ServerPage {
             .into_any_element()
     }
 
-    fn confirm_remove(&mut self, file: String, title: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_remove(
+        &mut self,
+        file: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let page = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let page = page.clone();
@@ -468,7 +561,9 @@ impl ServerPage {
                 .on_ok(move |_, _, cx| {
                     let _ = page.update(cx, |this, cx| {
                         let launcher = this.state.read(cx).launcher().clone();
-                        let Some(mut config) = this.state.read(cx).server(&this.id).cloned() else { return };
+                        let Some(mut config) = this.state.read(cx).server(&this.id).cloned() else {
+                            return;
+                        };
                         match mods::remove(&launcher, &mut config, &file) {
                             Ok(()) => this.state.update(cx, |s, cx| s.update_server(config, cx)),
                             Err(error) => this.state.update(cx, |s, cx| {
@@ -489,14 +584,25 @@ impl ServerPage {
 
     fn save_settings(&mut self, cx: &mut Context<Self>) {
         let launcher = self.state.read(cx).launcher().clone();
-        let Some(mut config) = self.state.read(cx).server(&self.id).cloned() else { return };
+        let Some(mut config) = self.state.read(cx).server(&self.id).cloned() else {
+            return;
+        };
         let name = self.name.read(cx).value().trim().to_string();
         if !name.is_empty() {
             config.name = name;
         }
         let memory_index = self.memory.read(cx).selected_index(cx).map_or(2, |i| i.row);
-        config.memory_mb = MEMORY_CHOICES_MB.get(memory_index).copied().unwrap_or(config.memory_mb);
-        config.jvm_args = self.jvm_args.read(cx).value().split_whitespace().map(str::to_string).collect();
+        config.memory_mb = MEMORY_CHOICES_MB
+            .get(memory_index)
+            .copied()
+            .unwrap_or(config.memory_mb);
+        config.jvm_args = self
+            .jvm_args
+            .read(cx)
+            .value()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
 
         let dir = config.dir(&launcher);
         let mut props = ServerProperties::load(&dir).unwrap_or_default();
@@ -523,7 +629,11 @@ impl ServerPage {
     fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.clone();
         let id = self.id.clone();
-        let name = state.read(cx).server(&id).map(|c| c.name.clone()).unwrap_or_default();
+        let name = state
+            .read(cx)
+            .server(&id)
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let state = state.clone();
             let id = id.clone();
@@ -561,7 +671,11 @@ impl ServerPage {
                         Form::new()
                             .columns(2)
                             .child(Field::new().label("Name").child(Input::new(&self.name)))
-                            .child(Field::new().label("Memory").child(Select::new(&self.memory)))
+                            .child(
+                                Field::new()
+                                    .label("Memory")
+                                    .child(Select::new(&self.memory)),
+                            )
                             .child(
                                 Field::new()
                                     .label("Extra Java arguments")
@@ -610,7 +724,9 @@ impl ServerPage {
                                 .icon(Icon::new(Lucide::Trash))
                                 .label("Delete server")
                                 .disabled(status.is_live())
-                                .on_click(cx.listener(|this, _, window, cx| this.confirm_delete(window, cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_delete(window, cx)
+                                })),
                         ),
                     ),
             )
@@ -622,7 +738,10 @@ impl Render for ServerPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let Some(config) = state.server(&self.id).cloned() else {
-            return div().p_6().child("This server no longer exists.").into_any_element();
+            return div()
+                .p_6()
+                .child("This server no longer exists.")
+                .into_any_element();
         };
         let status = state.status(&self.id);
         let accepted = config.eula_accepted(state.launcher());
@@ -666,4 +785,3 @@ impl Render for ServerPage {
             .into_any_element()
     }
 }
-

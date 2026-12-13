@@ -53,7 +53,10 @@ impl ServerProperties {
                     Some(i) => (&trimmed[..i], trimmed[i + 1..].trim_start()),
                     None => (trimmed, ""),
                 };
-                Line::Entry { key: unescape(key.trim_end()), value: unescape(value) }
+                Line::Entry {
+                    key: unescape(key.trim_end()),
+                    value: unescape(value),
+                }
             })
             .collect();
         Self { lines }
@@ -75,7 +78,10 @@ impl ServerProperties {
                 return;
             }
         }
-        self.lines.push(Line::Entry { key: key.to_string(), value: value.to_string() });
+        self.lines.push(Line::Entry {
+            key: key.to_string(),
+            value: value.to_string(),
+        });
     }
 
     pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {

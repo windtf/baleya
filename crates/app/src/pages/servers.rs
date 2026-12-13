@@ -7,20 +7,21 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _};
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 pub fn render(state: &Entity<AppState>, _window: &mut Window, cx: &mut App) -> impl IntoElement {
     let launcher = state.read(cx).launcher().clone();
     let servers = state.read(cx).servers.clone();
 
-    let new_button = Button::new("new-server")
-        .primary()
-        .icon(Icon::new(Lucide::Plus))
-        .label("New server")
-        .on_click({
-            let state = state.clone();
-            move |_, window, cx| open_create_dialog(&state, window, cx)
-        });
+    let new_button = |id: &'static str| {
+        let state = state.clone();
+        Button::new(id)
+            .primary()
+            .icon(Icon::new(Lucide::Plus))
+            .label("New server")
+            .on_click(move |_, window, cx| open_create_dialog(&state, window, cx))
+    };
 
     let body: AnyElement = if servers.is_empty() {
         let state = state.clone();
@@ -31,7 +32,7 @@ pub fn render(state: &Entity<AppState>, _window: &mut Window, cx: &mut App) -> i
             Some(
                 h_flex()
                     .gap_2()
-                    .child(new_button.clone())
+                    .child(new_button("new-server-empty"))
                     .child(
                         Button::new("browse-modpacks")
                             .outline()
@@ -52,7 +53,11 @@ pub fn render(state: &Entity<AppState>, _window: &mut Window, cx: &mut App) -> i
             let status = state.read(cx).status(&server.id);
             cards.push(card(state, &launcher, server, status, cx));
         }
-        h_flex().flex_wrap().gap_3().children(cards).into_any_element()
+        h_flex()
+            .flex_wrap()
+            .gap_3()
+            .children(cards)
+            .into_any_element()
     };
 
     v_flex()
@@ -64,7 +69,7 @@ pub fn render(state: &Entity<AppState>, _window: &mut Window, cx: &mut App) -> i
         .child(widgets::page_header(
             "Servers",
             Some(format!("{} servers", servers.len()).into()),
-            new_button,
+            new_button("new-server"),
             cx,
         ))
         .child(body)
@@ -78,7 +83,13 @@ fn card(
     cx: &mut App,
 ) -> AnyElement {
     let id = server.id.clone();
-    let icon = widgets::project_icon(launcher, server.icon_url.as_deref(), &server.name, px(48.), cx);
+    let icon = widgets::project_icon(
+        launcher,
+        server.icon_url.as_deref(),
+        &server.name,
+        px(48.),
+        cx,
+    );
     let theme = cx.theme();
     let action = {
         let state = state.clone();
@@ -120,23 +131,19 @@ fn card(
         .cursor_pointer()
         .on_click(open)
         .child(
-            h_flex()
-                .gap_3()
-                .items_center()
-                .child(icon)
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(div().font_semibold().truncate().child(server.name.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child(format!("{} {}", server.loader, server.game_version)),
-                        ),
-                ),
+            h_flex().gap_3().items_center().child(icon).child(
+                v_flex()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().font_semibold().truncate().child(server.name.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(format!("{} {}", server.loader, server.game_version)),
+                    ),
+            ),
         )
         .child(
             h_flex()
@@ -144,7 +151,11 @@ fn card(
                 .items_center()
                 .child(widgets::status_badge(status, cx))
                 // Stop the click from also opening the server page.
-                .child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(action)),
+                .child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(action),
+                ),
         )
         .into_any_element()
 }
@@ -156,4 +167,3 @@ pub fn open_create_dialog(state: &Entity<AppState>, window: &mut Window, cx: &mu
         dialog.title("New server").w(px(520.)).child(form.clone())
     });
 }
-

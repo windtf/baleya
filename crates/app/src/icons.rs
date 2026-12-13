@@ -39,10 +39,14 @@ pub fn get(launcher: &Launcher, url: &str, cx: &mut App) -> Option<Arc<std::path
     let cached: PathBuf = baleya_core::icons::cache_path(launcher, url);
     if cached.is_file() {
         let path: Arc<std::path::Path> = cached.into();
-        cx.global_mut::<IconCache>().slots.insert(url.to_string(), Slot::Ready(path.clone()));
+        cx.global_mut::<IconCache>()
+            .slots
+            .insert(url.to_string(), Slot::Ready(path.clone()));
         return Some(path);
     }
-    cx.global_mut::<IconCache>().slots.insert(url.to_string(), Slot::Loading);
+    cx.global_mut::<IconCache>()
+        .slots
+        .insert(url.to_string(), Slot::Loading);
     let launcher = launcher.clone();
     let key = url.to_string();
     let fetch = runtime::run(async move { baleya_core::icons::fetch(&launcher, &key).await });

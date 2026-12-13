@@ -64,7 +64,11 @@ pub struct SearchPage {
 }
 
 fn facet(kind: &str, op: &str, value: &str) -> Facet {
-    Facet::Custom { _type: kind.to_string(), operation: op.to_string(), value: value.to_string() }
+    Facet::Custom {
+        _type: kind.to_string(),
+        operation: op.to_string(),
+        value: value.to_string(),
+    }
 }
 
 /// Searches Modrinth. Results are always limited to projects that run on a
@@ -96,7 +100,13 @@ pub async fn search(launcher: &Launcher, query: &SearchQuery) -> Result<SearchPa
     };
     let response = launcher
         .modrinth()
-        .search_paged(&query.text, sort, query.limit.clamp(1, 100), query.offset, facets)
+        .search_paged(
+            &query.text,
+            sort,
+            query.limit.clamp(1, 100),
+            query.offset,
+            facets,
+        )
         .await
         .context("Modrinth search failed")?;
     Ok(SearchPage {

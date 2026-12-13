@@ -77,7 +77,12 @@ pub async fn manifest(launcher: &Launcher) -> Result<Manifest> {
 /// Minecraft release versions, newest first.
 pub async fn release_versions(launcher: &Launcher) -> Result<Vec<String>> {
     let manifest = manifest(launcher).await?;
-    Ok(manifest.versions.into_iter().filter(|v| v.is_release()).map(|v| v.id).collect())
+    Ok(manifest
+        .versions
+        .into_iter()
+        .filter(|v| v.is_release())
+        .map(|v| v.id)
+        .collect())
 }
 
 pub async fn version_detail(launcher: &Launcher, game_version: &str) -> Result<VersionDetail> {
@@ -106,8 +111,13 @@ pub async fn download_server_jar(
     progress::step(reporter, &message);
     launcher
         .http()
-        .download(&server.url, dest, Some(&Hash::Sha1(server.sha1.clone())), &|done, total| {
-            progress::fraction(reporter, &message, done, total.unwrap_or(server.size));
-        })
+        .download(
+            &server.url,
+            dest,
+            Some(&Hash::Sha1(server.sha1.clone())),
+            &|done, total| {
+                progress::fraction(reporter, &message, done, total.unwrap_or(server.size));
+            },
+        )
         .await
 }

@@ -31,8 +31,13 @@ pub enum Loader {
 }
 
 impl Loader {
-    pub const ALL: [Loader; 5] =
-        [Loader::Vanilla, Loader::Fabric, Loader::Quilt, Loader::Forge, Loader::NeoForge];
+    pub const ALL: [Loader; 5] = [
+        Loader::Vanilla,
+        Loader::Fabric,
+        Loader::Quilt,
+        Loader::Forge,
+        Loader::NeoForge,
+    ];
 
     pub fn display_name(self) -> &'static str {
         match self {
@@ -110,7 +115,10 @@ pub struct LaunchTarget {
 
 impl LaunchTarget {
     pub fn jar(path: &str) -> Self {
-        Self { args: vec!["-jar".into(), path.into()], windows_args: None }
+        Self {
+            args: vec!["-jar".into(), path.into()],
+            windows_args: None,
+        }
     }
 
     pub fn for_this_platform(&self) -> &[String] {
@@ -224,12 +232,19 @@ async fn forge_versions(launcher: &Launcher, game_version: &str) -> Result<Vec<L
         .json("https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json")
         .await
         .ok();
-    let recommended =
-        promos.and_then(|p| p.promos.get(&format!("{game_version}-recommended")).cloned());
+    let recommended = promos.and_then(|p| {
+        p.promos
+            .get(&format!("{game_version}-recommended"))
+            .cloned()
+    });
 
     Ok(ids
         .into_iter()
-        .map(|id| LoaderVersion { recommended: Some(&id) == recommended.as_ref(), stable: true, id })
+        .map(|id| LoaderVersion {
+            recommended: Some(&id) == recommended.as_ref(),
+            stable: true,
+            id,
+        })
         .collect())
 }
 
@@ -271,7 +286,11 @@ async fn neoforge_versions(launcher: &Launcher, game_version: &str) -> Result<Ve
     ids.sort_by(|a, b| compare_versions(b, a));
     Ok(ids
         .into_iter()
-        .map(|id| LoaderVersion { stable: !id.contains("beta"), recommended: false, id })
+        .map(|id| LoaderVersion {
+            stable: !id.contains("beta"),
+            recommended: false,
+            id,
+        })
         .collect())
 }
 
@@ -317,8 +336,14 @@ pub async fn install(
             let url = format!(
                 "https://maven.neoforged.net/releases/net/neoforged/neoforge/{version}/neoforge-{version}-installer.jar"
             );
-            install_forge_like(launcher, &request, &url, &format!("neoforge-{version}"), reporter)
-                .await
+            install_forge_like(
+                launcher,
+                &request,
+                &url,
+                &format!("neoforge-{version}"),
+                reporter,
+            )
+            .await
         }
     }
 }
@@ -355,8 +380,10 @@ async fn install_fabric(
     // ourselves (with a hash check) avoids a download on first start.
     install_vanilla(launcher, request, reporter).await?;
 
-    let installers: Vec<FabricInstaller> =
-        launcher.http().json("https://meta.fabricmc.net/v2/versions/installer").await?;
+    let installers: Vec<FabricInstaller> = launcher
+        .http()
+        .json("https://meta.fabricmc.net/v2/versions/installer")
+        .await?;
     let installer = installers
         .iter()
         .find(|i| i.stable)
@@ -396,13 +423,27 @@ async fn install_quilt(
     loader_version: &str,
     reporter: &Reporter,
 ) -> Result<LaunchTarget> {
-    let installers: Vec<QuiltInstaller> =
-        launcher.http().json("https://meta.quiltmc.org/v3/versions/installer").await?;
-    let installer = installers.first().context("Quilt lists no installer versions")?;
-    let jar = launcher.dirs().cache().join(format!("quilt-installer-{}.jar", installer.version));
-    let hash = installer.hashes.as_ref().and_then(|h| h.sha256.clone()).map(Hash::Sha256);
+    let installers: Vec<QuiltInstaller> = launcher
+        .http()
+        .json("https://meta.quiltmc.org/v3/versions/installer")
+        .await?;
+    let installer = installers
+        .first()
+        .context("Quilt lists no installer versions")?;
+    let jar = launcher
+        .dirs()
+        .cache()
+        .join(format!("quilt-installer-{}.jar", installer.version));
+    let hash = installer
+        .hashes
+        .as_ref()
+        .and_then(|h| h.sha256.clone())
+        .map(Hash::Sha256);
     progress::step(reporter, "Downloading the Quilt installer");
-    launcher.http().download(&installer.url, &jar, hash.as_ref(), &|_, _| {}).await?;
+    launcher
+        .http()
+        .download(&installer.url, &jar, hash.as_ref(), &|_, _| {})
+        .await?;
 
     progress::step(reporter, format!("Installing Quilt {loader_version}"));
     let install_dir = format!("--install-dir={}", request.server_dir.display());
@@ -436,7 +477,10 @@ async fn install_forge_like(
     name: &str,
     reporter: &Reporter,
 ) -> Result<LaunchTarget> {
-    let jar = launcher.dirs().cache().join(format!("{name}-installer.jar"));
+    let jar = launcher
+        .dirs()
+        .cache()
+        .join(format!("{name}-installer.jar"));
     let message = format!("Downloading the {} installer", request.loader);
     progress::step(reporter, &message);
     launcher
@@ -449,7 +493,12 @@ async fn install_forge_like(
     progress::step(reporter, format!("Installing {}", request.loader));
     run_installer(
         request.java,
-        &["-jar".as_ref(), jar.as_os_str(), "--installServer".as_ref(), request.server_dir.as_os_str()],
+        &[
+            "-jar".as_ref(),
+            jar.as_os_str(),
+            "--installServer".as_ref(),
+            request.server_dir.as_os_str(),
+        ],
         request.server_dir,
         reporter,
     )
@@ -472,12 +521,20 @@ async fn install_forge_like(
 /// that line rather than guess paths. Older installers write a single
 /// `forge-<version>.jar` to run with `-jar`.
 pub fn detect_forge_launch(dir: &Path) -> Result<LaunchTarget> {
-    let unix = std::fs::read_to_string(dir.join("run.sh")).ok().and_then(|s| args_from_script(&s));
-    let windows =
-        std::fs::read_to_string(dir.join("run.bat")).ok().and_then(|s| args_from_script(&s));
+    let unix = std::fs::read_to_string(dir.join("run.sh"))
+        .ok()
+        .and_then(|s| args_from_script(&s));
+    let windows = std::fs::read_to_string(dir.join("run.bat"))
+        .ok()
+        .and_then(|s| args_from_script(&s));
     match (unix, windows) {
         (Some(args), windows_args) => return Ok(LaunchTarget { args, windows_args }),
-        (None, Some(args)) => return Ok(LaunchTarget { args, windows_args: None }),
+        (None, Some(args)) => {
+            return Ok(LaunchTarget {
+                args,
+                windows_args: None,
+            });
+        }
         (None, None) => {}
     }
     let mut jars: Vec<String> = std::fs::read_dir(dir)?
@@ -497,11 +554,14 @@ pub fn detect_forge_launch(dir: &Path) -> Result<LaunchTarget> {
 }
 
 fn args_from_script(script: &str) -> Option<Vec<String>> {
-    // Newer installers write `exec java ...` in run.sh.
+    // Newer installers write `exec java ...`, and Forge first runs a
+    // `java -jar ...shim.jar --onlyCheckJava` version check: the real launch
+    // is the last `java` line that is not that check.
     let line = script
         .lines()
+        .rev()
         .map(|l| l.trim().trim_start_matches("exec ").trim_start())
-        .find(|l| l.starts_with("java "))?;
+        .find(|l| l.starts_with("java ") && !l.contains("--onlyCheckJava"))?;
     let args: Vec<String> = line
         .split_whitespace()
         .skip(1)
@@ -537,7 +597,10 @@ async fn run_installer(
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    for stream in [Box::new(stdout) as Box<dyn tokio::io::AsyncRead + Unpin + Send>, Box::new(stderr)] {
+    for stream in [
+        Box::new(stdout) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+        Box::new(stderr),
+    ] {
         let tx = tx.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stream).lines();
@@ -609,14 +672,30 @@ mod tests {
             args_from_script(exec).unwrap(),
             vec!["@libraries/net/neoforged/neoforge/26.4.0.25-beta/unix_args.txt"]
         );
+        let forge = "#!/usr/bin/env sh\njava -jar forge-1.21.1-52.1.20-shim.jar --onlyCheckJava || exit 1\njava @user_jvm_args.txt @libraries/net/minecraftforge/forge/1.21.1-52.1.20/unix_args.txt \"$@\"\n";
+        assert_eq!(
+            args_from_script(forge).unwrap(),
+            vec!["@libraries/net/minecraftforge/forge/1.21.1-52.1.20/unix_args.txt"]
+        );
         let shim = "java @user_jvm_args.txt -jar forge-1.20.4-49.0.1-shim.jar \"$@\"";
-        assert_eq!(args_from_script(shim).unwrap(), vec!["-jar", "forge-1.20.4-49.0.1-shim.jar"]);
+        assert_eq!(
+            args_from_script(shim).unwrap(),
+            vec!["-jar", "forge-1.20.4-49.0.1-shim.jar"]
+        );
     }
 
     #[test]
     fn default_prefers_recommended_then_stable() {
-        let v = |id: &str, stable, recommended| LoaderVersion { id: id.into(), stable, recommended };
-        let list = vec![v("3", false, false), v("2", true, false), v("1", true, true)];
+        let v = |id: &str, stable, recommended| LoaderVersion {
+            id: id.into(),
+            stable,
+            recommended,
+        };
+        let list = vec![
+            v("3", false, false),
+            v("2", true, false),
+            v("1", true, true),
+        ];
         assert_eq!(default_version(&list).unwrap().id, "1");
         let list = vec![v("3", false, false), v("2", true, false)];
         assert_eq!(default_version(&list).unwrap().id, "2");

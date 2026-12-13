@@ -98,7 +98,10 @@ pub enum ModpackSource {
     /// An `.mrpack` file on disk.
     File(PathBuf),
     /// A modpack version on Modrinth.
-    Modrinth { project_id: String, version_id: String },
+    Modrinth {
+        project_id: String,
+        version_id: String,
+    },
 }
 
 pub struct ModpackInstall {
@@ -116,7 +119,8 @@ pub fn read_index(mrpack: &Path) -> Result<PackIndex> {
     zip.by_name(INDEX_FILE)
         .context("the modpack has no modrinth.index.json")?
         .read_to_string(&mut text)?;
-    let index: PackIndex = serde_json::from_str(&text).context("modrinth.index.json is not valid")?;
+    let index: PackIndex =
+        serde_json::from_str(&text).context("modrinth.index.json is not valid")?;
     if index.game != "minecraft" {
         bail!("the modpack is for {}, not Minecraft", index.game);
     }
@@ -124,7 +128,11 @@ pub fn read_index(mrpack: &Path) -> Result<PackIndex> {
 }
 
 /// Creates a new server from a modpack.
-pub async fn install(launcher: &Launcher, request: ModpackInstall, reporter: &Reporter) -> Result<ServerConfig> {
+pub async fn install(
+    launcher: &Launcher,
+    request: ModpackInstall,
+    reporter: &Reporter,
+) -> Result<ServerConfig> {
     let (mrpack, link, icon_url) = fetch(launcher, &request.source, reporter).await?;
     let index = {
         let mrpack = mrpack.clone();
@@ -178,7 +186,10 @@ async fn fetch(
 ) -> Result<(PathBuf, Option<ModpackLink>, Option<String>)> {
     match source {
         ModpackSource::File(path) => Ok((path.clone(), None, None)),
-        ModpackSource::Modrinth { project_id, version_id } => {
+        ModpackSource::Modrinth {
+            project_id,
+            version_id,
+        } => {
             progress::step(reporter, "Looking up the modpack");
             let project = launcher.modrinth().project_get(project_id).await?;
             let version = launcher.modrinth().version_get(version_id).await?;
@@ -191,7 +202,10 @@ async fn fetch(
             if !file.filename.ends_with(".mrpack") {
                 bail!("this modpack version is not in Modrinth's .mrpack format");
             }
-            let dest = launcher.dirs().cache().join(format!("{}.mrpack", version.id));
+            let dest = launcher
+                .dirs()
+                .cache()
+                .join(format!("{}.mrpack", version.id));
             let message = format!("Downloading {}", project.title);
             launcher
                 .http()
@@ -199,7 +213,9 @@ async fn fetch(
                     file.url.as_str(),
                     &dest,
                     Some(&Hash::Sha1(file.hashes.sha1.clone())),
-                    &|d, t| progress::fraction(reporter, &message, d, t.unwrap_or(file.size as u64)),
+                    &|d, t| {
+                        progress::fraction(reporter, &message, d, t.unwrap_or(file.size as u64))
+                    },
                 )
                 .await?;
             let link = ModpackLink {
@@ -213,39 +229,32 @@ async fn fetch(
     }
 }
 
-async fn download_files(launcher: &Launcher, index: &PackIndex, dir: &Path, reporter: &Reporter) -> Result<()> {
-    let files: Vec<&PackFile> = index.files.iter().filter(|f| f.needed_on_server()).collect();
+async fn download_files(
+    launcher: &Launcher,
+    index: &PackIndex,
+    dir: &Path,
+    reporter: &Reporter,
+) -> Result<()> {
+    // Each download future owns its data, so the stream of futures is Send.
+    let files: Vec<PackFile> = index
+        .files
+        .iter()
+        .filter(|f| f.needed_on_server())
+        .cloned()
+        .collect();
     let total = files.len() as u64;
     let done = Arc::new(AtomicU64::new(0));
-    let message = format!("Downloading {} mods and files", total);
+    let message = format!("Downloading {total} mods and files");
     progress::fraction(reporter, &message, 0, total);
 
     let results: Vec<Result<()>> = futures_util::stream::iter(files)
         .map(|file| {
-            let done = done.clone();
-            let message = message.clone();
+            let (launcher, dir, reporter) = (launcher.clone(), dir.to_path_buf(), reporter.clone());
+            let (done, message) = (done.clone(), message.clone());
             async move {
-                let dest = safe_join(dir, &file.path)
-                    .with_context(|| format!("the modpack has an unsafe path: {}", file.path))?;
-                let hash = file.hash();
-                let mut last_error = None;
-                for url in &file.downloads {
-                    match launcher.http().download(url, &dest, hash.as_ref(), &|_, _| {}).await {
-                        Ok(()) => {
-                            last_error = None;
-                            break;
-                        }
-                        Err(error) => last_error = Some(error),
-                    }
-                }
-                if let Some(error) = last_error {
-                    return Err(error.context(format!("could not download {}", file.path)));
-                }
-                if file.downloads.is_empty() {
-                    bail!("{} has no download links", file.path);
-                }
+                download_one(&launcher, &file, &dir).await?;
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                progress::fraction(reporter, &message, n, total);
+                progress::fraction(&reporter, &message, n, total);
                 Ok(())
             }
         })
@@ -255,6 +264,30 @@ async fn download_files(launcher: &Launcher, index: &PackIndex, dir: &Path, repo
     results.into_iter().collect()
 }
 
+/// Downloads one modpack file, trying each of its mirrors in turn.
+async fn download_one(launcher: &Launcher, file: &PackFile, dir: &Path) -> Result<()> {
+    let dest = safe_join(dir, &file.path)
+        .with_context(|| format!("the modpack has an unsafe path: {}", file.path))?;
+    if file.downloads.is_empty() {
+        bail!("{} has no download links", file.path);
+    }
+    let hash = file.hash();
+    let mut last_error = None;
+    for url in &file.downloads {
+        match launcher
+            .http()
+            .download(url, &dest, hash.as_ref(), &|_, _| {})
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error
+        .unwrap()
+        .context(format!("could not download {}", file.path)))
+}
+
 /// Copies `overrides/` and then `server-overrides/` from the pack into `dir`.
 fn extract_overrides(mrpack: &Path, dir: &Path) -> Result<()> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(mrpack)?)?;
@@ -262,7 +295,9 @@ fn extract_overrides(mrpack: &Path, dir: &Path) -> Result<()> {
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i)?;
             let name = entry.name().replace('\\', "/");
-            let Some(relative) = name.strip_prefix(prefix) else { continue };
+            let Some(relative) = name.strip_prefix(prefix) else {
+                continue;
+            };
             if relative.is_empty() {
                 continue;
             }
@@ -290,7 +325,9 @@ mod tests {
         PackFile {
             path: "mods/a.jar".into(),
             hashes: HashMap::new(),
-            env: env.map(|(c, s)| HashMap::from([("client".into(), c.into()), ("server".into(), s.into())])),
+            env: env.map(|(c, s)| {
+                HashMap::from([("client".into(), c.into()), ("server".into(), s.into())])
+            }),
             downloads: vec![],
             file_size: 0,
         }
@@ -319,6 +356,9 @@ mod tests {
             ]),
         };
         let (game, loader, version) = index.target().unwrap();
-        assert_eq!((game.as_str(), loader, version.as_deref()), ("1.21.1", Loader::Fabric, Some("0.16.5")));
+        assert_eq!(
+            (game.as_str(), loader, version.as_deref()),
+            ("1.21.1", Loader::Fabric, Some("0.16.5"))
+        );
     }
 }

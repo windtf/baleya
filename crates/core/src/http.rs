@@ -92,7 +92,10 @@ pub struct Http {
 impl Http {
     pub fn new() -> Result<Self> {
         let client = reqwest::Client::builder()
-            .user_agent(format!("{APP_NAME}/{} ({APP_CONTACT})", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!(
+                "{APP_NAME}/{} ({APP_CONTACT})",
+                env!("CARGO_PKG_VERSION")
+            ))
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(60))
             .build()?;
@@ -105,7 +108,10 @@ impl Http {
 
     pub async fn json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
         let response = self.get(url).await?;
-        response.json().await.with_context(|| format!("unexpected response from {url}"))
+        response
+            .json()
+            .await
+            .with_context(|| format!("unexpected response from {url}"))
     }
 
     pub async fn text(&self, url: &str) -> Result<String> {
@@ -154,7 +160,10 @@ impl Http {
             match self.download_once(url, dest, hash, on_progress).await {
                 Ok(()) => return Ok(()),
                 Err(error) => {
-                    tracing::warn!("download of {url} failed (attempt {}): {error:#}", attempt + 1);
+                    tracing::warn!(
+                        "download of {url} failed (attempt {}): {error:#}",
+                        attempt + 1
+                    );
                     last_error = Some(error);
                 }
             }
@@ -189,7 +198,10 @@ impl Http {
             let actual = hasher.finish();
             if !actual.eq_ignore_ascii_case(hash.expected()) {
                 let _ = tokio::fs::remove_file(&part).await;
-                bail!("{url} failed its hash check (expected {}, got {actual})", hash.expected());
+                bail!(
+                    "{url} failed its hash check (expected {}, got {actual})",
+                    hash.expected()
+                );
             }
         }
         tokio::fs::rename(&part, dest).await?;

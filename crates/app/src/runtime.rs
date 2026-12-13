@@ -35,11 +35,19 @@ where
     }
 }
 
-/// Runs blocking file-system work on the core runtime's blocking pool.
-pub fn run_blocking<F, T>(work: F) -> impl Future<Output = anyhow::Result<T>> + 'static
+/// Runs `future` on the core runtime without waiting for its result.
+pub fn spawn<F>(future: F)
 where
-    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
-    T: Send + 'static,
+    F: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
-    run(async move { tokio::task::spawn_blocking(work).await? })
+    runtime().spawn(async move {
+        if let Err(error) = future.await {
+            tracing::warn!("{error:#}");
+        }
+    });
+}
+
+/// Blocks the calling thread until `future` finishes. Only for shutdown.
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    runtime().block_on(future)
 }

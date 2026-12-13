@@ -48,7 +48,10 @@ impl RunStatus {
     }
 
     pub fn is_live(self) -> bool {
-        matches!(self, RunStatus::Starting | RunStatus::Running | RunStatus::Stopping)
+        matches!(
+            self,
+            RunStatus::Starting | RunStatus::Running | RunStatus::Stopping
+        )
     }
 }
 
@@ -79,6 +82,12 @@ pub struct AppState {
     pub notice: Option<(SharedString, bool)>,
 }
 
+async fn futures_wait(handles: &[RunningServer]) {
+    for handle in handles {
+        handle.wait().await;
+    }
+}
+
 impl AppState {
     pub fn new(launcher: Launcher) -> Self {
         let servers = instance::list(&launcher).unwrap_or_default();
@@ -102,7 +111,9 @@ impl AppState {
     }
 
     pub fn status(&self, id: &str) -> RunStatus {
-        self.sessions.get(id).map_or(RunStatus::Stopped, |s| s.status)
+        self.sessions
+            .get(id)
+            .map_or(RunStatus::Stopped, |s| s.status)
     }
 
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -158,7 +169,10 @@ impl AppState {
         self.jobs.push(Job {
             id,
             title: title.clone().into(),
-            progress: Progress { message: "Starting".into(), fraction: None },
+            progress: Progress {
+                message: "Starting".into(),
+                fraction: None,
+            },
             error: None,
         });
         cx.notify();
@@ -232,7 +246,12 @@ impl AppState {
         );
     }
 
-    pub fn install_modpack(&mut self, request: ModpackInstall, title: String, cx: &mut Context<Self>) {
+    pub fn install_modpack(
+        &mut self,
+        request: ModpackInstall,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
         let launcher = self.launcher.clone();
         self.start_job(
             format!("Installing {title}"),
@@ -247,13 +266,22 @@ impl AppState {
         );
     }
 
-    pub fn install_mod(&mut self, server_id: &str, project_id: String, title: String, cx: &mut Context<Self>) {
-        let Some(mut config) = self.server(server_id).cloned() else { return };
+    pub fn install_mod(
+        &mut self,
+        server_id: &str,
+        project_id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut config) = self.server(server_id).cloned() else {
+            return;
+        };
         let launcher = self.launcher.clone();
         self.start_job(
             format!("Installing {title}"),
             move |reporter| async move {
-                let installed = mods::install(&launcher, &mut config, &project_id, &reporter).await?;
+                let installed =
+                    mods::install(&launcher, &mut config, &project_id, &reporter).await?;
                 Ok((config, installed))
             },
             |this, (config, installed): (ServerConfig, Vec<String>), cx| {
@@ -265,7 +293,9 @@ impl AppState {
     }
 
     pub fn is_installing(&self, title_part: &str) -> bool {
-        self.jobs.iter().any(|j| j.error.is_none() && j.title.contains(title_part))
+        self.jobs
+            .iter()
+            .any(|j| j.error.is_none() && j.title.contains(title_part))
     }
 
     // -----------------------------------------------------------------------
@@ -276,7 +306,9 @@ impl AppState {
         if self.status(id).is_live() {
             return;
         }
-        let Some(mut config) = self.server(id).cloned() else { return };
+        let Some(mut config) = self.server(id).cloned() else {
+            return;
+        };
         let launcher = self.launcher.clone();
         let id = id.to_string();
         let session = self.sessions.entry(id.clone()).or_insert_with(|| Session {
@@ -285,7 +317,9 @@ impl AppState {
             handle: None,
         });
         session.status = RunStatus::Starting;
-        session.lines.push_back(format!("Starting {}…", config.name).into());
+        session
+            .lines
+            .push_back(format!("Starting {}…", config.name).into());
         cx.notify();
 
         let started = runtime::run(async move {
@@ -299,7 +333,9 @@ impl AppState {
                     let _ = this.update(cx, |this, cx| {
                         if let Some(session) = this.sessions.get_mut(&id) {
                             session.status = RunStatus::Crashed;
-                            session.lines.push_back(format!("Could not start: {error:#}").into());
+                            session
+                                .lines
+                                .push_back(format!("Could not start: {error:#}").into());
                         }
                         this.notify_error(format!("Could not start the server: {error:#}"));
                         cx.notify();
@@ -320,7 +356,9 @@ impl AppState {
                     batch.push(more);
                 }
                 let alive = this.update(cx, |this, cx| {
-                    let Some(session) = this.sessions.get_mut(&id) else { return };
+                    let Some(session) = this.sessions.get_mut(&id) else {
+                        return;
+                    };
                     for event in batch {
                         match event {
                             ServerEvent::Output(line) => {
@@ -331,14 +369,17 @@ impl AppState {
                             }
                             ServerEvent::Ready => session.status = RunStatus::Running,
                             ServerEvent::Exited(code) => {
-                                let stopping = session.handle.as_ref().is_some_and(|h| h.is_stopping());
+                                let stopping =
+                                    session.handle.as_ref().is_some_and(|h| h.is_stopping());
                                 session.status = if code == Some(0) || stopping {
                                     RunStatus::Stopped
                                 } else {
                                     RunStatus::Crashed
                                 };
                                 let code = code.map_or("none".to_string(), |c| c.to_string());
-                                session.lines.push_back(format!("Server stopped (exit code {code})").into());
+                                session
+                                    .lines
+                                    .push_back(format!("Server stopped (exit code {code})").into());
                                 session.handle = None;
                             }
                         }
@@ -354,11 +395,15 @@ impl AppState {
     }
 
     pub fn stop_server(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(session) = self.sessions.get_mut(id) else { return };
-        let Some(handle) = session.handle.clone() else { return };
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        let Some(handle) = session.handle.clone() else {
+            return;
+        };
         session.status = RunStatus::Stopping;
         cx.notify();
-        let _ = runtime::run(async move { handle.stop().await });
+        runtime::spawn(async move { handle.stop().await });
     }
 
     pub fn kill_server(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -369,20 +414,44 @@ impl AppState {
     }
 
     pub fn send_command(&mut self, id: &str, command: String, cx: &mut Context<Self>) {
-        let Some(session) = self.sessions.get_mut(id) else { return };
-        let Some(handle) = session.handle.clone() else { return };
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        let Some(handle) = session.handle.clone() else {
+            return;
+        };
         session.lines.push_back(format!("> {command}").into());
         cx.notify();
-        let _ = runtime::run(async move { handle.send(&command).await });
+        runtime::spawn(async move { handle.send(&command).await });
     }
 
-    /// Stops every running server. Called when the window closes.
-    pub fn stop_all(&mut self) {
-        for session in self.sessions.values() {
-            if let Some(handle) = session.handle.clone() {
-                let _ = runtime::run(async move { handle.stop().await });
-            }
+    /// Stops every running server and waits for them to save and exit, so
+    /// closing Baleya never leaves a server running in the background or loses
+    /// world changes. Servers still running after 30 seconds are killed.
+    pub fn stop_all_and_wait(&mut self) {
+        let handles: Vec<RunningServer> = self
+            .sessions
+            .values()
+            .filter_map(|s| s.handle.clone())
+            .collect();
+        if handles.is_empty() {
+            return;
         }
+        runtime::block_on(async move {
+            for handle in &handles {
+                let _ = handle.stop().await;
+            }
+            let all = futures_wait(&handles);
+            if tokio::time::timeout(std::time::Duration::from_secs(30), all)
+                .await
+                .is_err()
+            {
+                for handle in &handles {
+                    handle.kill();
+                }
+                futures_wait(&handles).await;
+            }
+        });
     }
 
     pub fn delete_server(&mut self, id: &str, cx: &mut Context<Self>) {
