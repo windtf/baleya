@@ -28,7 +28,11 @@ jobs:
 
       - name: Install Linux libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev
+        # GPUI needs these to build on Linux.
+        run: >
+          sudo apt-get update && sudo apt-get install -y
+          libfontconfig-dev libfreetype-dev libxcb1-dev libxkbcommon-dev
+          libxkbcommon-x11-dev libvulkan-dev libwayland-dev libssl-dev
 
       - name: Format
         run: cargo fmt --all --check
