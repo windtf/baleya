@@ -188,8 +188,11 @@ async fn forward(
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
+        // NeoForge and some mods color their logs. Drop the escape codes so
+        // the console shows plain text.
+        let plain = strip_ansi_escapes::strip(&buf);
         // Lossy decoding: a stray byte in a mod's log line must not end the stream.
-        let line = String::from_utf8_lossy(&buf)
+        let line = String::from_utf8_lossy(&plain)
             .trim_end_matches(['\r', '\n'])
             .to_string();
         let ready = detect_ready && !ready_sent && is_ready_line(&line);
@@ -223,6 +226,13 @@ pub fn hide_console_window(command: &mut tokio::process::Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_color_codes() {
+        let raw = b"\x1b[m\x1b[32m[12:51:30] [main/INFO] Hello\x1b[m";
+        let plain = String::from_utf8(strip_ansi_escapes::strip(raw)).unwrap();
+        assert_eq!(plain, "[12:51:30] [main/INFO] Hello");
+    }
 
     #[test]
     fn ready_line() {

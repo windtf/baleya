@@ -61,6 +61,14 @@ impl PackFile {
             .is_none_or(|side| side != "unsupported")
     }
 
+    /// True when the pack does not say whether the server needs this file.
+    fn server_support_unclear(&self) -> bool {
+        self.env
+            .as_ref()
+            .and_then(|env| env.get("server"))
+            .is_none_or(|side| side == "unknown")
+    }
+
     fn hash(&self) -> Option<Hash> {
         self.hashes
             .get("sha512")
@@ -242,6 +250,7 @@ async fn download_files(
         .filter(|f| f.needed_on_server())
         .cloned()
         .collect();
+    let files = drop_client_only(launcher, files).await;
     let total = files.len() as u64;
     let done = Arc::new(AtomicU64::new(0));
     let message = format!("Downloading {total} mods and files");
@@ -262,6 +271,71 @@ async fn download_files(
         .collect()
         .await;
     results.into_iter().collect()
+}
+
+/// Pack authors often leave a file's server support blank or "unknown". For
+/// those files, asks Modrinth, which records whether each project runs on a
+/// server, and drops the ones it marks unsupported. A client-only mod would
+/// otherwise crash the server at start. If Modrinth cannot be reached, keeps
+/// every file.
+async fn drop_client_only(launcher: &Launcher, files: Vec<PackFile>) -> Vec<PackFile> {
+    let hashes: Vec<String> = files
+        .iter()
+        .filter(|f| f.server_support_unclear())
+        .filter_map(|f| f.hashes.get("sha1").cloned())
+        .collect();
+    if hashes.is_empty() {
+        return files;
+    }
+    let client_only = match client_only_hashes(launcher, hashes).await {
+        Ok(set) => set,
+        Err(error) => {
+            tracing::warn!("could not check which modpack files are client-only: {error:#}");
+            return files;
+        }
+    };
+    files
+        .into_iter()
+        .filter(|f| {
+            let skip = f
+                .hashes
+                .get("sha1")
+                .is_some_and(|h| client_only.contains(h));
+            if skip {
+                tracing::info!("skipping client-only {}", f.path);
+            }
+            !skip
+        })
+        .collect()
+}
+
+/// Returns the sha1 hashes, out of `hashes`, of files whose Modrinth project
+/// does not run on a server.
+async fn client_only_hashes(
+    launcher: &Launcher,
+    hashes: Vec<String>,
+) -> Result<std::collections::HashSet<String>> {
+    let versions = launcher
+        .modrinth()
+        .version_get_from_multiple_hashes(hashes)
+        .await?;
+    let mut ids: Vec<&str> = versions.values().map(|v| v.project_id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let projects = launcher.modrinth().project_get_multiple(&ids).await?;
+    let unsupported: std::collections::HashSet<&str> = projects
+        .iter()
+        .filter(|p| p.server_side == ferinth::structures::project::SideType::Unsupported)
+        .map(|p| p.id.as_str())
+        .collect();
+    Ok(versions
+        .into_iter()
+        .filter(|(_, v)| unsupported.contains(v.project_id.as_str()))
+        .map(|(hash, _)| hash)
+        .collect())
 }
 
 /// Downloads one modpack file, trying each of its mirrors in turn.

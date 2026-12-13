@@ -58,6 +58,17 @@ screen of the app, driven on a virtual display.
 UTF-8 console output, Windows paths), and CI builds on both, but nobody has
 clicked through it there yet. See [Next steps](#next-steps).
 
+## Example: a modpack server in four clicks
+
+Search Discover, pick a pack, accept the EULA and press Create server. Baleya
+downloads the loader, Java and every mod, then opens the server page. Press
+Start, and the console streams the log until the server is ready.
+
+| | |
+| --- | --- |
+| ![Search](docs/flow/02-search.png) | ![Install dialog](docs/flow/03-dialog.png) |
+| ![Installing](docs/flow/04-installing.png) | ![Running](docs/flow/06-command.png) |
+
 ## Running it
 
 You need Rust 1.100 or newer.
@@ -139,16 +150,27 @@ Suggested order, most useful first:
 
 1. **Try it on macOS and Windows.** Check Java download and unpacking, the file
    picker, "Open folder", and that the console shows text correctly.
-2. **Use better controls in Settings.** Booleans and enums in
+2. **Add CurseForge** (and other sources, as Prism Launcher does). Many
+   packs, such as Nomifactory, are only on CurseForge. This needs three things:
+   - An API key. CurseForge gives keys to apps that apply at
+     console.curseforge.com; ship it with the app or let users paste their own.
+   - Importing CurseForge pack zips (`manifest.json` lists project and file IDs
+     instead of URLs, and loaders as `forge-47.2.0`).
+   - A fallback for mods whose authors forbid third-party downloads
+     (`allowModDistribution: false`): list them and open their pages so the
+     user can download them by hand, as Prism does.
+   A `Source` trait in core (search, versions, download) would keep Modrinth
+   and CurseForge equal, the same way loaders are.
+3. **Use better controls in Settings.** Booleans and enums in
    `server.properties` are plain text fields; switches and selects would be
    friendlier.
-3. **Update mods and modpacks.** The data is stored (`project_id`, `version_id`),
+4. **Update mods and modpacks.** The data is stored (`project_id`, `version_id`),
    but there is no "update available" check yet.
-4. **Show CPU, memory and player count** for running servers.
-5. **Dark theme toggle** (GPUI Kit has light and dark themes built in).
-6. **Packaging**: a signed macOS `.app` and a Windows installer
+5. **Show CPU, memory and player count** for running servers.
+6. **Dark theme toggle** (GPUI Kit has light and dark themes built in).
+7. **Packaging**: a signed macOS `.app` and a Windows installer
    (see GPUI Kit's packaging guide).
-7. Known rough edges:
+8. Known rough edges:
    - Closing the window while servers run freezes it for up to 30 seconds while
      they save. A "Stopping servers…" message would help.
    - The console may stop one line short of the bottom when a server exits.

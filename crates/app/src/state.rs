@@ -6,7 +6,7 @@
 
 use crate::runtime;
 use baleya_core::instance::{self, NewServer, ServerConfig};
-use baleya_core::modpack::{self, ModpackInstall};
+use baleya_core::modpack::{self, ModpackInstall, ModpackSource};
 use baleya_core::runner::{self, RunningServer, ServerEvent};
 use baleya_core::{Launcher, Progress, Reporter, mods};
 use gpui_kit::*;
@@ -67,6 +67,9 @@ pub struct Session {
 pub struct Job {
     pub id: u64,
     pub title: SharedString,
+    /// The Modrinth project being installed, if any. Titles are not unique,
+    /// so the Discover page matches jobs by this instead.
+    pub project: Option<String>,
     pub progress: Progress,
     pub error: Option<SharedString>,
 }
@@ -157,8 +160,14 @@ impl AppState {
 
     /// Starts a background job. `work` gets a progress reporter; its result is
     /// handed to `done` on the main thread.
-    fn start_job<T, W, F, D>(&mut self, title: String, work: W, done: D, cx: &mut Context<Self>)
-    where
+    fn start_job<T, W, F, D>(
+        &mut self,
+        title: String,
+        project: Option<String>,
+        work: W,
+        done: D,
+        cx: &mut Context<Self>,
+    ) where
         T: Send + 'static,
         W: FnOnce(Reporter) -> F,
         F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
@@ -169,6 +178,7 @@ impl AppState {
         self.jobs.push(Job {
             id,
             title: title.clone().into(),
+            project,
             progress: Progress {
                 message: "Starting".into(),
                 fraction: None,
@@ -235,6 +245,7 @@ impl AppState {
         let title = format!("Creating {}", new.name);
         self.start_job(
             title,
+            None,
             move |reporter| async move { instance::create(&launcher, new, &reporter).await },
             |this, config: ServerConfig, cx| {
                 let id = config.id.clone();
@@ -253,8 +264,13 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let launcher = self.launcher.clone();
+        let project = match &request.source {
+            ModpackSource::Modrinth { project_id, .. } => Some(project_id.clone()),
+            ModpackSource::File(_) => None,
+        };
         self.start_job(
             format!("Installing {title}"),
+            project,
             move |reporter| async move { modpack::install(&launcher, request, &reporter).await },
             |this, config: ServerConfig, cx| {
                 let id = config.id.clone();
@@ -279,6 +295,7 @@ impl AppState {
         let launcher = self.launcher.clone();
         self.start_job(
             format!("Installing {title}"),
+            Some(project_id.clone()),
             move |reporter| async move {
                 let installed =
                     mods::install(&launcher, &mut config, &project_id, &reporter).await?;
@@ -292,10 +309,10 @@ impl AppState {
         );
     }
 
-    pub fn is_installing(&self, title_part: &str) -> bool {
+    pub fn is_installing(&self, project_id: &str) -> bool {
         self.jobs
             .iter()
-            .any(|j| j.error.is_none() && j.title.contains(title_part))
+            .any(|j| j.error.is_none() && j.project.as_deref() == Some(project_id))
     }
 
     // -----------------------------------------------------------------------

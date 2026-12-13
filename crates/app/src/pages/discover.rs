@@ -314,7 +314,7 @@ impl Render for DiscoverPage {
             .clone()
             .iter()
             .map(|hit| {
-                let busy = self.state.read(cx).is_installing(&hit.title);
+                let busy = self.state.read(cx).is_installing(&hit.project_id);
                 self.row(hit, installed.contains(&hit.project_id), busy, cx)
             })
             .collect();
