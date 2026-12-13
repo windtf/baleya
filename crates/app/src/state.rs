@@ -1,0 +1,406 @@
+//! Application state shared by every view.
+//!
+//! Views hold an `Entity<AppState>` and observe it. All long operations (creating
+//! servers, installing mods, running servers) are started here, so their
+//! progress survives navigating between pages.
+
+use crate::runtime;
+use baleya_core::instance::{self, NewServer, ServerConfig};
+use baleya_core::modpack::{self, ModpackInstall};
+use baleya_core::runner::{self, RunningServer, ServerEvent};
+use baleya_core::{Launcher, Progress, Reporter, mods};
+use gpui_kit::*;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+/// Console lines kept per server. Older lines are dropped; the full log is in
+/// the server's `logs/` folder.
+const CONSOLE_LIMIT: usize = 5_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Page {
+    Servers,
+    Server(String),
+    /// Browse modpacks to create a server from.
+    DiscoverModpacks,
+    /// Browse mods to add to this server.
+    DiscoverMods(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunStatus {
+    Starting,
+    Running,
+    Stopping,
+    Stopped,
+    Crashed,
+}
+
+impl RunStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            RunStatus::Starting => "Starting",
+            RunStatus::Running => "Running",
+            RunStatus::Stopping => "Stopping",
+            RunStatus::Stopped => "Stopped",
+            RunStatus::Crashed => "Crashed",
+        }
+    }
+
+    pub fn is_live(self) -> bool {
+        matches!(self, RunStatus::Starting | RunStatus::Running | RunStatus::Stopping)
+    }
+}
+
+/// A server that is running, or ran since Baleya started.
+pub struct Session {
+    pub status: RunStatus,
+    pub lines: VecDeque<SharedString>,
+    handle: Option<RunningServer>,
+}
+
+/// An install or other long operation, shown in the sidebar.
+#[derive(Clone)]
+pub struct Job {
+    pub id: u64,
+    pub title: SharedString,
+    pub progress: Progress,
+    pub error: Option<SharedString>,
+}
+
+pub struct AppState {
+    launcher: Launcher,
+    pub page: Page,
+    pub servers: Vec<ServerConfig>,
+    pub sessions: HashMap<String, Session>,
+    pub jobs: Vec<Job>,
+    next_job: u64,
+    /// The last error a user action produced, shown as a notification.
+    pub notice: Option<(SharedString, bool)>,
+}
+
+impl AppState {
+    pub fn new(launcher: Launcher) -> Self {
+        let servers = instance::list(&launcher).unwrap_or_default();
+        Self {
+            launcher,
+            page: Page::Servers,
+            servers,
+            sessions: HashMap::new(),
+            jobs: Vec::new(),
+            next_job: 0,
+            notice: None,
+        }
+    }
+
+    pub fn launcher(&self) -> &Launcher {
+        &self.launcher
+    }
+
+    pub fn server(&self, id: &str) -> Option<&ServerConfig> {
+        self.servers.iter().find(|s| s.id == id)
+    }
+
+    pub fn status(&self, id: &str) -> RunStatus {
+        self.sessions.get(id).map_or(RunStatus::Stopped, |s| s.status)
+    }
+
+    pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            cx.notify();
+        }
+    }
+
+    pub fn reload_servers(&mut self, cx: &mut Context<Self>) {
+        match instance::list(&self.launcher) {
+            Ok(servers) => self.servers = servers,
+            Err(error) => self.notify_error(format!("Could not read servers: {error:#}")),
+        }
+        cx.notify();
+    }
+
+    /// Replaces one server's config after it was edited and saved.
+    pub fn update_server(&mut self, config: ServerConfig, cx: &mut Context<Self>) {
+        if let Some(slot) = self.servers.iter_mut().find(|s| s.id == config.id) {
+            *slot = config;
+        }
+        cx.notify();
+    }
+
+    pub fn notify_error(&mut self, message: impl Into<SharedString>) {
+        self.notice = Some((message.into(), true));
+    }
+
+    pub fn notify_info(&mut self, message: impl Into<SharedString>) {
+        self.notice = Some((message.into(), false));
+    }
+
+    pub fn take_notice(&mut self) -> Option<(SharedString, bool)> {
+        self.notice.take()
+    }
+
+    // -----------------------------------------------------------------------
+    // Jobs
+    // -----------------------------------------------------------------------
+
+    /// Starts a background job. `work` gets a progress reporter; its result is
+    /// handed to `done` on the main thread.
+    fn start_job<T, W, F, D>(&mut self, title: String, work: W, done: D, cx: &mut Context<Self>)
+    where
+        T: Send + 'static,
+        W: FnOnce(Reporter) -> F,
+        F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+        D: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    {
+        let id = self.next_job;
+        self.next_job += 1;
+        self.jobs.push(Job {
+            id,
+            title: title.clone().into(),
+            progress: Progress { message: "Starting".into(), fraction: None },
+            error: None,
+        });
+        cx.notify();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Progress>();
+        let reporter: Reporter = Arc::new(move |p| {
+            let _ = tx.send(p);
+        });
+        let result = runtime::run(work(reporter));
+
+        // Forward progress to the job while it runs.
+        cx.spawn(async move |this, cx| {
+            while let Some(mut progress) = rx.recv().await {
+                // Skip ahead to the newest update so a fast download does not
+                // queue up thousands of redraws.
+                while let Ok(newer) = rx.try_recv() {
+                    progress = newer;
+                }
+                let alive = this.update(cx, |this, cx| {
+                    if let Some(job) = this.jobs.iter_mut().find(|j| j.id == id) {
+                        job.progress = progress;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let result = result.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(value) => {
+                        this.jobs.retain(|j| j.id != id);
+                        done(this, value, cx);
+                    }
+                    Err(error) => {
+                        if let Some(job) = this.jobs.iter_mut().find(|j| j.id == id) {
+                            job.error = Some(format!("{error:#}").into());
+                        }
+                        this.notify_error(format!("{title} failed: {error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn dismiss_job(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.jobs.retain(|j| j.id != id);
+        cx.notify();
+    }
+
+    pub fn create_server(&mut self, new: NewServer, cx: &mut Context<Self>) {
+        let launcher = self.launcher.clone();
+        let title = format!("Creating {}", new.name);
+        self.start_job(
+            title,
+            move |reporter| async move { instance::create(&launcher, new, &reporter).await },
+            |this, config: ServerConfig, cx| {
+                let id = config.id.clone();
+                this.notify_info(format!("{} is ready", config.name));
+                this.reload_servers(cx);
+                this.navigate(Page::Server(id), cx);
+            },
+            cx,
+        );
+    }
+
+    pub fn install_modpack(&mut self, request: ModpackInstall, title: String, cx: &mut Context<Self>) {
+        let launcher = self.launcher.clone();
+        self.start_job(
+            format!("Installing {title}"),
+            move |reporter| async move { modpack::install(&launcher, request, &reporter).await },
+            |this, config: ServerConfig, cx| {
+                let id = config.id.clone();
+                this.notify_info(format!("{} is ready", config.name));
+                this.reload_servers(cx);
+                this.navigate(Page::Server(id), cx);
+            },
+            cx,
+        );
+    }
+
+    pub fn install_mod(&mut self, server_id: &str, project_id: String, title: String, cx: &mut Context<Self>) {
+        let Some(mut config) = self.server(server_id).cloned() else { return };
+        let launcher = self.launcher.clone();
+        self.start_job(
+            format!("Installing {title}"),
+            move |reporter| async move {
+                let installed = mods::install(&launcher, &mut config, &project_id, &reporter).await?;
+                Ok((config, installed))
+            },
+            |this, (config, installed): (ServerConfig, Vec<String>), cx| {
+                this.notify_info(format!("Installed {}", installed.join(", ")));
+                this.update_server(config, cx);
+            },
+            cx,
+        );
+    }
+
+    pub fn is_installing(&self, title_part: &str) -> bool {
+        self.jobs.iter().any(|j| j.error.is_none() && j.title.contains(title_part))
+    }
+
+    // -----------------------------------------------------------------------
+    // Running servers
+    // -----------------------------------------------------------------------
+
+    pub fn start_server(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.status(id).is_live() {
+            return;
+        }
+        let Some(mut config) = self.server(id).cloned() else { return };
+        let launcher = self.launcher.clone();
+        let id = id.to_string();
+        let session = self.sessions.entry(id.clone()).or_insert_with(|| Session {
+            status: RunStatus::Starting,
+            lines: VecDeque::new(),
+            handle: None,
+        });
+        session.status = RunStatus::Starting;
+        session.lines.push_back(format!("Starting {}…", config.name).into());
+        cx.notify();
+
+        let started = runtime::run(async move {
+            let (handle, events) = runner::start(&launcher, &mut config).await?;
+            Ok((config, handle, events))
+        });
+        cx.spawn(async move |this, cx| {
+            let (config, handle, mut events) = match started.await {
+                Ok(started) => started,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(session) = this.sessions.get_mut(&id) {
+                            session.status = RunStatus::Crashed;
+                            session.lines.push_back(format!("Could not start: {error:#}").into());
+                        }
+                        this.notify_error(format!("Could not start the server: {error:#}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.update_server(config, cx);
+                if let Some(session) = this.sessions.get_mut(&id) {
+                    session.handle = Some(handle);
+                }
+            });
+
+            while let Some(event) = events.recv().await {
+                let mut batch = vec![event];
+                while let Ok(more) = events.try_recv() {
+                    batch.push(more);
+                }
+                let alive = this.update(cx, |this, cx| {
+                    let Some(session) = this.sessions.get_mut(&id) else { return };
+                    for event in batch {
+                        match event {
+                            ServerEvent::Output(line) => {
+                                session.lines.push_back(line.into());
+                                if session.lines.len() > CONSOLE_LIMIT {
+                                    session.lines.pop_front();
+                                }
+                            }
+                            ServerEvent::Ready => session.status = RunStatus::Running,
+                            ServerEvent::Exited(code) => {
+                                let stopping = session.handle.as_ref().is_some_and(|h| h.is_stopping());
+                                session.status = if code == Some(0) || stopping {
+                                    RunStatus::Stopped
+                                } else {
+                                    RunStatus::Crashed
+                                };
+                                let code = code.map_or("none".to_string(), |c| c.to_string());
+                                session.lines.push_back(format!("Server stopped (exit code {code})").into());
+                                session.handle = None;
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn stop_server(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get_mut(id) else { return };
+        let Some(handle) = session.handle.clone() else { return };
+        session.status = RunStatus::Stopping;
+        cx.notify();
+        let _ = runtime::run(async move { handle.stop().await });
+    }
+
+    pub fn kill_server(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(handle) = self.sessions.get(id).and_then(|s| s.handle.clone()) {
+            handle.kill();
+        }
+        cx.notify();
+    }
+
+    pub fn send_command(&mut self, id: &str, command: String, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get_mut(id) else { return };
+        let Some(handle) = session.handle.clone() else { return };
+        session.lines.push_back(format!("> {command}").into());
+        cx.notify();
+        let _ = runtime::run(async move { handle.send(&command).await });
+    }
+
+    /// Stops every running server. Called when the window closes.
+    pub fn stop_all(&mut self) {
+        for session in self.sessions.values() {
+            if let Some(handle) = session.handle.clone() {
+                let _ = runtime::run(async move { handle.stop().await });
+            }
+        }
+    }
+
+    pub fn delete_server(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.status(id).is_live() {
+            self.notify_error("Stop the server before deleting it");
+            cx.notify();
+            return;
+        }
+        match instance::delete(&self.launcher, id) {
+            Ok(()) => {
+                self.sessions.remove(id);
+                self.navigate(Page::Servers, cx);
+                self.reload_servers(cx);
+            }
+            Err(error) => {
+                self.notify_error(format!("Could not delete the server: {error:#}"));
+                cx.notify();
+            }
+        }
+    }
+}

@@ -1,0 +1,262 @@
+//! `baleya-cli`: the core without the GUI. Useful for scripts, servers without
+//! a screen, and testing installs.
+
+use anyhow::{Context, Result};
+use baleya_core::instance::{self, DEFAULT_MEMORY_MB};
+use baleya_core::modpack::{self, ModpackInstall, ModpackSource};
+use baleya_core::modrinth::{self, ProjectKind, SearchQuery, SortBy};
+use baleya_core::runner::{self, ServerEvent};
+use baleya_core::{Launcher, Loader, NewServer, Progress, Reporter, loader, mods, mojang};
+use clap::{Parser, Subcommand};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::AsyncBufReadExt;
+
+#[derive(Parser)]
+#[command(name = "baleya-cli", about = "Create and run modded Minecraft servers")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List Minecraft release versions.
+    Versions,
+    /// List a loader's versions for a Minecraft version.
+    LoaderVersions { loader: String, game_version: String },
+    /// List servers.
+    List,
+    /// Create a server.
+    Create {
+        name: String,
+        #[arg(long = "mc")]
+        game_version: String,
+        #[arg(long, default_value = "vanilla")]
+        loader: String,
+        #[arg(long)]
+        loader_version: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_MEMORY_MB)]
+        memory: u32,
+        /// Agree to the Minecraft EULA (https://aka.ms/MinecraftEULA).
+        #[arg(long)]
+        accept_eula: bool,
+    },
+    /// Create a server from a modpack: an .mrpack file or a Modrinth version.
+    Modpack {
+        #[arg(long, conflicts_with_all = ["project", "version"])]
+        file: Option<PathBuf>,
+        #[arg(long, requires = "version")]
+        project: Option<String>,
+        #[arg(long, requires = "project")]
+        version: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_MEMORY_MB)]
+        memory: u32,
+        #[arg(long)]
+        accept_eula: bool,
+    },
+    /// Search Modrinth for server mods or modpacks.
+    Search {
+        query: String,
+        #[arg(long)]
+        modpacks: bool,
+        #[arg(long = "mc")]
+        game_version: Option<String>,
+        #[arg(long)]
+        loader: Option<String>,
+    },
+    /// List a modpack's versions.
+    PackVersions { project: String },
+    /// Install a Modrinth mod (and its required dependencies) into a server.
+    AddMod { server: String, project: String },
+    /// List a server's mods.
+    Mods { server: String },
+    /// Run a server in the foreground. Lines typed on stdin are sent as commands.
+    Run {
+        server: String,
+        /// Send `stop` as soon as the server is ready. For smoke tests.
+        #[arg(long)]
+        stop_when_ready: bool,
+    },
+    /// Delete a server and its worlds.
+    Delete { server: String },
+}
+
+fn reporter() -> Reporter {
+    let last = Arc::new(std::sync::Mutex::new(String::new()));
+    Arc::new(move |p: Progress| {
+        let mut last = last.lock().unwrap();
+        let line = match p.fraction {
+            Some(f) => format!("{} {:>3.0}%", p.message, f * 100.0),
+            None => p.message.clone(),
+        };
+        // Only print when the message changes or a 10% step passes.
+        let key = match p.fraction {
+            Some(f) => format!("{} {}", p.message, (f * 10.0) as u32),
+            None => p.message,
+        };
+        if *last != key {
+            *last = key;
+            eprintln!("  {line}");
+        }
+    })
+}
+
+fn parse_loader(s: &str) -> Result<Loader> {
+    Loader::from_id(s).with_context(|| format!("unknown loader {s}; use vanilla, fabric, quilt, forge or neoforge"))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+    ).with_writer(std::io::stderr).init();
+    let cli = Cli::parse();
+    let launcher = Launcher::new()?;
+
+    match cli.command {
+        Command::Versions => {
+            for v in mojang::release_versions(&launcher).await?.iter().take(40) {
+                println!("{v}");
+            }
+        }
+        Command::LoaderVersions { loader: l, game_version } => {
+            let versions = loader::versions(&launcher, parse_loader(&l)?, &game_version).await?;
+            let default = loader::default_version(&versions).map(|v| v.id.clone());
+            for v in versions.iter().take(20) {
+                let mark = if Some(&v.id) == default.as_ref() { " (default)" } else { "" };
+                let beta = if v.stable { "" } else { " [unstable]" };
+                println!("{}{beta}{mark}", v.id);
+            }
+            if versions.is_empty() {
+                println!("no versions for Minecraft {game_version}");
+            }
+        }
+        Command::List => {
+            for s in instance::list(&launcher)? {
+                println!(
+                    "{:<24} {:<28} {} {} {}",
+                    s.id,
+                    s.name,
+                    s.game_version,
+                    s.loader,
+                    s.loader_version.unwrap_or_default()
+                );
+            }
+        }
+        Command::Create { name, game_version, loader, loader_version, memory, accept_eula } => {
+            let config = instance::create(
+                &launcher,
+                NewServer {
+                    name,
+                    game_version,
+                    loader: parse_loader(&loader)?,
+                    loader_version,
+                    memory_mb: memory,
+                    accept_eula,
+                },
+                &reporter(),
+            )
+            .await?;
+            println!("created {} in {}", config.id, config.dir(&launcher).display());
+            println!("launch: java {}", runner::java_args(&config).join(" "));
+        }
+        Command::Modpack { file, project, version, name, memory, accept_eula } => {
+            let source = match (file, project, version) {
+                (Some(file), _, _) => ModpackSource::File(file),
+                (None, Some(project_id), Some(version_id)) => ModpackSource::Modrinth { project_id, version_id },
+                _ => anyhow::bail!("give --file, or --project and --version"),
+            };
+            let config = modpack::install(
+                &launcher,
+                ModpackInstall { source, name, memory_mb: memory, accept_eula },
+                &reporter(),
+            )
+            .await?;
+            println!(
+                "created {} ({} {} {}) in {}",
+                config.id,
+                config.game_version,
+                config.loader,
+                config.loader_version.clone().unwrap_or_default(),
+                config.dir(&launcher).display()
+            );
+            println!("{} mods", mods::list(&launcher, &config)?.len());
+        }
+        Command::Search { query, modpacks, game_version, loader } => {
+            let page = modrinth::search(
+                &launcher,
+                &SearchQuery {
+                    text: query,
+                    kind: if modpacks { ProjectKind::Modpack } else { ProjectKind::Mod },
+                    game_version,
+                    loader: loader.as_deref().map(parse_loader).transpose()?,
+                    sort: SortBy::Relevance,
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+            .await?;
+            println!("{} results", page.total);
+            for hit in page.hits {
+                println!("{:<10} {:<30} {:>10} downloads  {}", hit.project_id, hit.title, hit.downloads, hit.description);
+            }
+        }
+        Command::PackVersions { project } => {
+            for v in modrinth::modpack_versions(&launcher, &project).await?.iter().take(15) {
+                println!("{:<10} {:<20} {} {}", v.id, v.version_number, v.game_versions.join(","), v.loaders.join(","));
+            }
+        }
+        Command::AddMod { server, project } => {
+            let mut config = instance::load(&launcher, &server)?;
+            let installed = mods::install(&launcher, &mut config, &project, &reporter()).await?;
+            println!("installed: {}", installed.join(", "));
+        }
+        Command::Mods { server } => {
+            let config = instance::load(&launcher, &server)?;
+            for m in mods::list(&launcher, &config)? {
+                println!("{} {:<40} {}", if m.enabled { "on " } else { "off" }, m.title(), m.file_name);
+            }
+        }
+        Command::Run { server, stop_when_ready } => {
+            let mut config = instance::load(&launcher, &server)?;
+            let (handle, mut events) = runner::start(&launcher, &mut config).await?;
+            let input = handle.clone();
+            tokio::spawn(async move {
+                let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if input.send(&line).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let started = std::time::Instant::now();
+            while let Some(event) = events.recv().await {
+                match event {
+                    ServerEvent::Output(line) => {
+                        println!("{line}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    ServerEvent::Ready => {
+                        eprintln!(">> ready after {:.1}s", started.elapsed().as_secs_f32());
+                        if stop_when_ready {
+                            handle.stop().await?;
+                        }
+                    }
+                    ServerEvent::Exited(code) => {
+                        eprintln!(">> exited with {code:?}");
+                        std::process::exit(code.unwrap_or(1));
+                    }
+                }
+            }
+        }
+        Command::Delete { server } => {
+            instance::delete(&launcher, &server)?;
+            println!("deleted {server}");
+        }
+    }
+    Ok(())
+}

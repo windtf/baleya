@@ -1,0 +1,229 @@
+//! Servers on disk. Each server is one folder under `<root>/servers/` holding
+//! the server files and a `baleya.json` describing it.
+
+use crate::loader::{self, InstallRequest, LaunchTarget, Loader};
+use crate::progress::{self, Reporter};
+use crate::util::{now_unix, slugify};
+use crate::{Launcher, eula, java, mojang};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+pub const CONFIG_FILE: &str = "baleya.json";
+pub const DEFAULT_MEMORY_MB: u32 = 4096;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServerConfig {
+    /// The folder name. Stable; used to refer to the server.
+    pub id: String,
+    pub name: String,
+    pub game_version: String,
+    pub loader: Loader,
+    pub loader_version: Option<String>,
+    pub java_major: u32,
+    pub memory_mb: u32,
+    /// Extra JVM arguments, placed before the launch arguments.
+    #[serde(default)]
+    pub jvm_args: Vec<String>,
+    pub launch: LaunchTarget,
+    #[serde(default)]
+    pub modpack: Option<ModpackLink>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    /// What we know about files in `mods/`, keyed by file name (without the
+    /// `.disabled` suffix). Files added by hand have no entry.
+    #[serde(default)]
+    pub mods: BTreeMap<String, ModMeta>,
+    pub created_at: u64,
+    #[serde(default)]
+    pub last_started_at: Option<u64>,
+}
+
+/// The Modrinth modpack a server was created from.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModpackLink {
+    pub project_id: Option<String>,
+    pub version_id: Option<String>,
+    pub title: String,
+    pub version_number: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModMeta {
+    pub project_id: Option<String>,
+    pub version_id: Option<String>,
+    pub title: String,
+    pub version_number: Option<String>,
+    pub icon_url: Option<String>,
+    #[serde(default)]
+    pub from_modpack: bool,
+}
+
+impl ServerConfig {
+    pub fn dir(&self, launcher: &Launcher) -> PathBuf {
+        launcher.dirs().servers().join(&self.id)
+    }
+
+    pub fn mods_dir(&self, launcher: &Launcher) -> PathBuf {
+        self.dir(launcher).join("mods")
+    }
+
+    pub fn save(&self, launcher: &Launcher) -> Result<()> {
+        let dir = self.dir(launcher);
+        let tmp = dir.join(format!("{CONFIG_FILE}.tmp"));
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(tmp, dir.join(CONFIG_FILE))?;
+        Ok(())
+    }
+
+    pub fn eula_accepted(&self, launcher: &Launcher) -> bool {
+        eula::accepted(&self.dir(launcher))
+    }
+}
+
+/// What the user asks for when creating a server.
+#[derive(Clone, Debug)]
+pub struct NewServer {
+    pub name: String,
+    pub game_version: String,
+    pub loader: Loader,
+    /// `None` picks the loader's recommended or newest stable version.
+    pub loader_version: Option<String>,
+    pub memory_mb: u32,
+    /// Writes `eula=true`. Only set this when the user agreed to the EULA.
+    pub accept_eula: bool,
+}
+
+/// All servers, most recently used first.
+pub fn list(launcher: &Launcher) -> Result<Vec<ServerConfig>> {
+    let mut servers = Vec::new();
+    for entry in std::fs::read_dir(launcher.dirs().servers())?.flatten() {
+        let path = entry.path().join(CONFIG_FILE);
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        match serde_json::from_slice::<ServerConfig>(&bytes) {
+            Ok(mut config) => {
+                // The folder name wins if the two disagree (folder renamed by hand).
+                config.id = entry.file_name().to_string_lossy().to_string();
+                servers.push(config);
+            }
+            Err(error) => tracing::warn!("skipping {}: {error}", path.display()),
+        }
+    }
+    servers.sort_by_key(|s| std::cmp::Reverse(s.last_started_at.unwrap_or(s.created_at)));
+    Ok(servers)
+}
+
+pub fn load(launcher: &Launcher, id: &str) -> Result<ServerConfig> {
+    let path = launcher.dirs().servers().join(id).join(CONFIG_FILE);
+    let bytes = std::fs::read(&path).with_context(|| format!("no server named {id}"))?;
+    let mut config: ServerConfig = serde_json::from_slice(&bytes)?;
+    config.id = id.to_string();
+    Ok(config)
+}
+
+/// Deletes a server folder and everything in it, worlds included.
+pub fn delete(launcher: &Launcher, id: &str) -> Result<()> {
+    let dir = launcher.dirs().servers().join(id);
+    if !dir.join(CONFIG_FILE).is_file() {
+        bail!("{} is not a Baleya server folder", dir.display());
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Picks a free folder name based on `name` and creates the folder.
+pub(crate) fn allocate(launcher: &Launcher, name: &str) -> Result<(String, PathBuf)> {
+    let base = slugify(name);
+    for n in 1.. {
+        let id = if n == 1 { base.clone() } else { format!("{base}-{n}") };
+        let dir = launcher.dirs().servers().join(&id);
+        if !dir.exists() {
+            std::fs::create_dir_all(&dir)?;
+            return Ok((id, dir));
+        }
+    }
+    unreachable!()
+}
+
+/// Creates a new server: picks Java, installs the loader, writes the config.
+/// On failure the half-made folder is removed.
+pub async fn create(launcher: &Launcher, new: NewServer, reporter: &Reporter) -> Result<ServerConfig> {
+    let (id, dir) = allocate(launcher, &new.name)?;
+    match install_base(launcher, &id, &new, reporter).await {
+        Ok(config) => {
+            config.save(launcher)?;
+            progress::step(reporter, "Done");
+            Ok(config)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(error)
+        }
+    }
+}
+
+/// Installs Java and the server software into an allocated folder and returns
+/// the (unsaved) config. Shared by plain servers and modpacks.
+pub(crate) async fn install_base(
+    launcher: &Launcher,
+    id: &str,
+    new: &NewServer,
+    reporter: &Reporter,
+) -> Result<ServerConfig> {
+    let dir = launcher.dirs().servers().join(id);
+    progress::step(reporter, format!("Looking up Minecraft {}", new.game_version));
+    let detail = mojang::version_detail(launcher, &new.game_version).await?;
+    let java_major = detail.java_major();
+
+    let loader_version = match (&new.loader_version, new.loader) {
+        (_, Loader::Vanilla) => None,
+        (Some(v), _) => Some(v.clone()),
+        (None, loader) => {
+            progress::step(reporter, format!("Finding a {loader} version"));
+            let versions = loader::versions(launcher, loader, &new.game_version).await?;
+            let chosen = loader::default_version(&versions).with_context(|| {
+                format!("{loader} does not support Minecraft {}", new.game_version)
+            })?;
+            Some(chosen.id.clone())
+        }
+    };
+
+    let java = java::ensure(launcher, java_major, reporter).await?;
+    let launch = loader::install(
+        launcher,
+        InstallRequest {
+            loader: new.loader,
+            game_version: &new.game_version,
+            loader_version: loader_version.as_deref(),
+            java: &java,
+            server_dir: &dir,
+        },
+        reporter,
+    )
+    .await?;
+
+    if new.accept_eula {
+        eula::accept(&dir)?;
+    }
+    if new.loader.supports_mods() {
+        std::fs::create_dir_all(dir.join("mods"))?;
+    }
+
+    Ok(ServerConfig {
+        id: id.to_string(),
+        name: new.name.clone(),
+        game_version: new.game_version.clone(),
+        loader: new.loader,
+        loader_version,
+        java_major,
+        memory_mb: new.memory_mb,
+        jvm_args: Vec::new(),
+        launch,
+        modpack: None,
+        icon_url: None,
+        mods: BTreeMap::new(),
+        created_at: now_unix(),
+        last_started_at: None,
+    })
+}

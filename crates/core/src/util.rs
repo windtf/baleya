@@ -1,0 +1,91 @@
+use std::cmp::Ordering;
+use std::path::{Component, Path, PathBuf};
+
+/// Compares version strings piece by piece, numbers as numbers.
+/// `1.21.10` sorts after `1.21.9`; `21.1.100` after `21.1.99`.
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    let split = |s: &str| -> Vec<String> {
+        s.split(['.', '-', '+', '_']).map(str::to_string).collect()
+    };
+    let (a, b) = (split(a), split(b));
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            (Ok(_), Err(_)) => Ordering::Greater,
+            (Err(_), Ok(_)) => Ordering::Less,
+            (Err(_), Err(_)) => x.cmp(y),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Joins a relative path from untrusted input (a modpack, an archive) onto
+/// `base`, refusing absolute paths and `..` so nothing escapes `base`.
+pub fn safe_join(base: &Path, relative: &str) -> Option<PathBuf> {
+    let relative = Path::new(relative);
+    let mut out = base.to_path_buf();
+    let mut depth = 0;
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                out.push(part);
+                depth += 1;
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (depth > 0).then_some(out)
+}
+
+/// Turns a display name into a folder name: lowercase ASCII, digits and dashes.
+pub fn slugify(name: &str) -> String {
+    let mut slug = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_end_matches('-').to_string();
+    if slug.is_empty() { "server".to_string() } else { slug }
+}
+
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare_numerically() {
+        assert_eq!(compare_versions("1.21.10", "1.21.9"), Ordering::Greater);
+        assert_eq!(compare_versions("21.1.100", "21.1.99"), Ordering::Greater);
+        assert_eq!(compare_versions("26.4.0.25-beta", "26.4.0.3-beta"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0", "1.0.1"), Ordering::Less);
+    }
+
+    #[test]
+    fn safe_join_rejects_escapes() {
+        let base = Path::new("/srv");
+        assert_eq!(safe_join(base, "mods/a.jar"), Some(PathBuf::from("/srv/mods/a.jar")));
+        assert_eq!(safe_join(base, "../etc/passwd"), None);
+        assert_eq!(safe_join(base, "/etc/passwd"), None);
+        assert_eq!(safe_join(base, ""), None);
+    }
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slugify("My Cool Server!"), "my-cool-server");
+        assert_eq!(slugify("???"), "server");
+    }
+}

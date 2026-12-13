@@ -1,0 +1,20 @@
+[package]
+name = "baleya"
+description = "A fast desktop launcher for modded Minecraft servers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+baleya-core.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+gpui-kit = "0.13"
+
+[features]
+# Lets scripts drive the app and take screenshots (debug builds only).
+# See https://gpui-kit.com/docs/driver.md
+driver = ["gpui-kit/driver"]

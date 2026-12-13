@@ -1,0 +1,222 @@
+//! Running a server as a child process.
+//!
+//! [`start`] spawns Java in the server folder and returns a [`RunningServer`]
+//! handle plus a channel of [`ServerEvent`]s: console lines, a "ready" signal
+//! when the server finishes loading, and the exit.
+
+use crate::instance::ServerConfig;
+use crate::progress;
+use crate::util::now_unix;
+use crate::{Launcher, java};
+use anyhow::{Context, Result, bail};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::process::ChildStdin;
+use tokio::sync::{Mutex, Notify, mpsc};
+
+/// How long a server gets to save and shut down after `stop` before it is killed.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerEvent {
+    /// One line of console output (stdout or stderr).
+    Output(String),
+    /// The server finished loading and accepts players.
+    Ready,
+    /// The process ended, with its exit code when there is one.
+    Exited(Option<i32>),
+}
+
+/// A handle to a running server. Cloning gives another handle to the same
+/// process.
+#[derive(Clone)]
+pub struct RunningServer {
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    kill: Arc<Notify>,
+    stopping: Arc<AtomicBool>,
+    pid: Option<u32>,
+}
+
+impl RunningServer {
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// Sends a console command, as if typed into the server console.
+    pub async fn send(&self, command: &str) -> Result<()> {
+        let mut guard = self.stdin.lock().await;
+        let stdin = guard.as_mut().context("the server is not running")?;
+        stdin.write_all(command.trim_end().as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        Ok(())
+    }
+
+    /// Asks the server to save and shut down. Kills it if it has not exited
+    /// after [`STOP_TIMEOUT`].
+    pub async fn stop(&self) -> Result<()> {
+        if self.stopping.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let sent = self.send("stop").await;
+        let kill = self.kill.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(STOP_TIMEOUT).await;
+            kill.notify_one();
+        });
+        if sent.is_err() {
+            self.kill();
+        }
+        Ok(())
+    }
+
+    /// Ends the process immediately. Unsaved world changes are lost.
+    pub fn kill(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.kill.notify_one();
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+}
+
+/// The full Java command line for a server, without the `java` itself.
+pub fn java_args(config: &ServerConfig) -> Vec<String> {
+    let mut args = vec![
+        format!("-Xmx{}M", config.memory_mb),
+        // Make console output UTF-8 everywhere, Windows included.
+        // Older Java versions ignore these properties.
+        "-Dstdout.encoding=UTF-8".to_string(),
+        "-Dstderr.encoding=UTF-8".to_string(),
+        "-Dfile.encoding=UTF-8".to_string(),
+    ];
+    args.extend(config.jvm_args.iter().cloned());
+    args.extend(config.launch.for_this_platform().iter().cloned());
+    args.push("nogui".to_string());
+    args
+}
+
+/// Starts the server. The EULA must already be accepted.
+pub async fn start(
+    launcher: &Launcher,
+    config: &mut ServerConfig,
+) -> Result<(RunningServer, mpsc::UnboundedReceiver<ServerEvent>)> {
+    let dir = config.dir(launcher);
+    if !config.eula_accepted(launcher) {
+        bail!("accept the Minecraft EULA before starting the server");
+    }
+    let java = java::ensure(launcher, config.java_major, &progress::silent()).await?;
+
+    let mut command = tokio::process::Command::new(&java);
+    command
+        .args(java_args(config))
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    hide_console_window(&mut command);
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("could not start {}", java.display()))?;
+
+    config.last_started_at = Some(now_unix());
+    config.save(launcher)?;
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let readers = [
+        tokio::spawn(forward(stdout, tx.clone(), true)),
+        tokio::spawn(forward(stderr, tx.clone(), false)),
+    ];
+
+    let handle = RunningServer {
+        stdin: Arc::new(Mutex::new(child.stdin.take())),
+        kill: Arc::new(Notify::new()),
+        stopping: Arc::new(AtomicBool::new(false)),
+        pid: child.id(),
+    };
+
+    let kill = handle.kill.clone();
+    let stdin = handle.stdin.clone();
+    tokio::spawn(async move {
+        let status = tokio::select! {
+            status = child.wait() => status,
+            _ = kill.notified() => {
+                let _ = child.kill().await;
+                child.wait().await
+            }
+        };
+        // Let the readers drain the last lines before reporting the exit.
+        for reader in readers {
+            let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
+        }
+        stdin.lock().await.take();
+        let code = status.ok().and_then(|s| s.code());
+        let _ = tx.send(ServerEvent::Exited(code));
+    });
+
+    Ok((handle, rx))
+}
+
+async fn forward(
+    stream: impl AsyncRead + Unpin,
+    tx: mpsc::UnboundedSender<ServerEvent>,
+    detect_ready: bool,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    let mut ready_sent = false;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // Lossy decoding: a stray byte in a mod's log line must not end the stream.
+        let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
+        let ready = detect_ready && !ready_sent && is_ready_line(&line);
+        if tx.send(ServerEvent::Output(line)).is_err() {
+            break;
+        }
+        if ready {
+            ready_sent = true;
+            let _ = tx.send(ServerEvent::Ready);
+        }
+    }
+}
+
+/// Vanilla and every loader print `Done (4.2s)! For help, type "help"` once
+/// the server accepts players.
+pub fn is_ready_line(line: &str) -> bool {
+    line.contains("Done (") && line.contains("For help")
+}
+
+/// On Windows, stops a console window from flashing up for the Java process.
+pub fn hide_console_window(command: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_line() {
+        assert!(is_ready_line(
+            "[12:00:01] [Server thread/INFO]: Done (3.512s)! For help, type \"help\""
+        ));
+        assert!(!is_ready_line("[12:00:01] [Server thread/INFO]: Preparing spawn area"));
+    }
+}
