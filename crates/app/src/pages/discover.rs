@@ -5,14 +5,12 @@ use crate::pages::{MEMORY_CHOICES_MB, memory_index, memory_labels};
 use crate::state::{AppState, Page};
 use crate::{format, runtime, widgets};
 use baleya_core::curseforge::NO_KEY;
-use baleya_core::eula::EULA_URL;
 use baleya_core::modpack::{ModpackInstall, ModpackSource};
 use baleya_core::source::{
     self, PackVersion, ProjectHit, ProjectKind, SearchQuery, SortBy, Source,
 };
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -476,6 +474,7 @@ impl ModpackForm {
             )
         });
         let launcher = state.read(cx).launcher().clone();
+        let eula = state.read(cx).prefs.eula_agreed;
         let (source, project) = (hit.source, hit.project_id.clone());
         let fetch =
             runtime::run(
@@ -524,7 +523,7 @@ impl ModpackForm {
             version,
             name,
             memory,
-            eula: false,
+            eula,
             loading: true,
             error: None,
         }
@@ -552,8 +551,10 @@ impl ModpackForm {
             accept_eula: self.eula,
         };
         let title = self.hit.title.clone();
-        self.state
-            .update(cx, |s, cx| s.install_modpack(request, title, cx));
+        self.state.update(cx, |s, cx| {
+            s.agree_to_eula();
+            s.install_modpack(request, title, cx)
+        });
         window.close_dialog(cx);
     }
 }
@@ -562,6 +563,7 @@ impl Render for ModpackForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let can_create = self.eula && self.selected_version(cx).is_some();
+        let agreed_before = self.state.read(cx).prefs.eula_agreed;
         v_flex()
             .gap_4()
             .child(
@@ -584,26 +586,16 @@ impl Render for ModpackForm {
                             .child(Select::new(&self.memory)),
                     ),
             )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Checkbox::new("pack-eula")
-                            .label("I agree to the Minecraft EULA")
-                            .checked(self.eula)
-                            .on_change(cx.listener(|this, value: &bool, _, cx| {
-                                this.eula = *value;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("pack-eula-link")
-                            .link()
-                            .label("Read it")
-                            .on_click(|_, _, cx| cx.open_url(EULA_URL)),
-                    ),
-            )
+            .child(widgets::eula_row(
+                "pack-eula",
+                agreed_before,
+                self.eula,
+                cx.listener(|this, value: &bool, _, cx| {
+                    this.eula = *value;
+                    cx.notify();
+                }),
+                cx,
+            ))
             .when_some(self.error.clone(), |this, error| {
                 this.child(div().text_sm().text_color(theme.danger).child(error))
             })

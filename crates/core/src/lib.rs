@@ -20,11 +20,13 @@ pub mod modpack;
 pub mod modrinth;
 pub mod mods;
 pub mod mojang;
+pub mod network;
 pub mod paths;
 pub mod progress;
 pub mod properties;
 pub mod runner;
 pub mod source;
+pub mod stats;
 pub mod technic;
 pub mod util;
 

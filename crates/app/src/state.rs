@@ -4,14 +4,17 @@
 //! servers, installing mods, running servers) are started here, so their
 //! progress survives navigating between pages.
 
+use crate::prefs::Prefs;
 use crate::runtime;
 use baleya_core::instance::{self, NewServer, ServerConfig};
 use baleya_core::modpack::{self, ModpackInstall};
 use baleya_core::runner::{self, RunningServer, ServerEvent};
-use baleya_core::{Launcher, Progress, Reporter, Source, mods};
+use baleya_core::stats::{self, PlayerEvent};
+use baleya_core::{Launcher, Progress, Reporter, Source, eula, mods};
 use gpui_kit::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Console lines kept per server. Older lines are dropped; the full log is in
 /// the server's `logs/` folder.
@@ -59,7 +62,18 @@ impl RunStatus {
 pub struct Session {
     pub status: RunStatus,
     pub lines: VecDeque<SharedString>,
+    /// Players online now, read from the console.
+    pub players: BTreeSet<String>,
+    /// When the server process started; `None` once it exited.
+    pub started_at: Option<Instant>,
     handle: Option<RunningServer>,
+}
+
+impl Session {
+    /// The Java process, while it runs.
+    pub fn pid(&self) -> Option<u32> {
+        self.handle.as_ref().and_then(|h| h.pid())
+    }
 }
 
 /// An install or other long operation, shown in the sidebar.
@@ -83,6 +97,10 @@ pub struct AppState {
     next_job: u64,
     /// The last error a user action produced, shown as a notification.
     pub notice: Option<(SharedString, bool)>,
+    pub prefs: Prefs,
+    /// A server page to open on its Mods tab: set after creating a modded
+    /// server, which starts with no mods.
+    pub open_mods_for: Option<String>,
 }
 
 async fn futures_wait(handles: &[RunningServer]) {
@@ -94,6 +112,7 @@ async fn futures_wait(handles: &[RunningServer]) {
 impl AppState {
     pub fn new(launcher: Launcher) -> Self {
         let servers = instance::list(&launcher).unwrap_or_default();
+        let prefs = Prefs::load(launcher.dirs().root());
         Self {
             launcher,
             page: Page::Servers,
@@ -102,6 +121,21 @@ impl AppState {
             jobs: Vec::new(),
             next_job: 0,
             notice: None,
+            prefs,
+            open_mods_for: None,
+        }
+    }
+
+    pub fn save_prefs(&self) {
+        self.prefs.save(self.launcher.dirs().root());
+    }
+
+    /// Remembers that the user agreed to the Minecraft EULA. Called when they
+    /// tick the box, so they are asked once, not for every server.
+    pub fn agree_to_eula(&mut self) {
+        if !self.prefs.eula_agreed {
+            self.prefs.eula_agreed = true;
+            self.save_prefs();
         }
     }
 
@@ -243,14 +277,18 @@ impl AppState {
     pub fn create_server(&mut self, new: NewServer, cx: &mut Context<Self>) {
         let launcher = self.launcher.clone();
         let title = format!("Creating {}", new.name);
+        let modded = new.loader.supports_mods();
         self.start_job(
             title,
             None,
             move |reporter| async move { instance::create(&launcher, new, &reporter).await },
-            |this, config: ServerConfig, cx| {
+            move |this, config: ServerConfig, cx| {
                 let id = config.id.clone();
                 this.notify_info(format!("{} is ready", config.name));
                 this.reload_servers(cx);
+                if modded {
+                    this.open_mods_for = Some(id.clone());
+                }
                 this.navigate(Page::Server(id), cx);
             },
             cx,
@@ -331,13 +369,25 @@ impl AppState {
             return;
         };
         let launcher = self.launcher.clone();
+        // Agreed once in Baleya: servers made before that, or imported, get
+        // their eula.txt now.
+        if self.prefs.eula_agreed
+            && !config.eula_accepted(&launcher)
+            && let Err(error) = eula::accept(&config.dir(&launcher))
+        {
+            self.notify_error(format!("Could not save eula.txt: {error}"));
+        }
         let id = id.to_string();
         let session = self.sessions.entry(id.clone()).or_insert_with(|| Session {
             status: RunStatus::Starting,
             lines: VecDeque::new(),
+            players: BTreeSet::new(),
+            started_at: None,
             handle: None,
         });
         session.status = RunStatus::Starting;
+        session.players.clear();
+        session.started_at = Some(Instant::now());
         session
             .lines
             .push_back(format!("Starting {}…", config.name).into());
@@ -354,6 +404,7 @@ impl AppState {
                     let _ = this.update(cx, |this, cx| {
                         if let Some(session) = this.sessions.get_mut(&id) {
                             session.status = RunStatus::Crashed;
+                            session.started_at = None;
                             session
                                 .lines
                                 .push_back(format!("Could not start: {error:#}").into());
@@ -383,6 +434,15 @@ impl AppState {
                     for event in batch {
                         match event {
                             ServerEvent::Output(line) => {
+                                match stats::player_event(&line) {
+                                    Some(PlayerEvent::Joined(name)) => {
+                                        session.players.insert(name);
+                                    }
+                                    Some(PlayerEvent::Left(name)) => {
+                                        session.players.remove(&name);
+                                    }
+                                    None => {}
+                                }
                                 session.lines.push_back(line.into());
                                 if session.lines.len() > CONSOLE_LIMIT {
                                     session.lines.pop_front();
@@ -402,6 +462,8 @@ impl AppState {
                                     .lines
                                     .push_back(format!("Server stopped (exit code {code})").into());
                                 session.handle = None;
+                                session.players.clear();
+                                session.started_at = None;
                             }
                         }
                     }

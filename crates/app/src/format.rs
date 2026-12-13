@@ -34,3 +34,24 @@ pub fn initial(name: &str) -> String {
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_else(|| "?".into())
 }
+
+/// "45s", "12m", "1h 5m", "2d 3h"
+pub fn duration(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3_600 => format!("{}m", s / 60),
+        3_600..86_400 => format!("{}h {}m", s / 3_600, s % 3_600 / 60),
+        _ => format!("{}d {}h", s / 86_400, s % 86_400 / 3_600),
+    }
+}
+
+/// "512 MB", "2.1 GB"
+pub fn bytes(n: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if n < 1024 * MB {
+        format!("{} MB", n / MB)
+    } else {
+        format!("{:.1} GB", n as f64 / (1024 * MB) as f64)
+    }
+}

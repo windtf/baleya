@@ -4,9 +4,10 @@ use crate::pages::{MEMORY_CHOICES_MB, memory_index, memory_labels};
 use crate::state::{AppState, Page, RunStatus};
 use crate::{format, runtime, widgets};
 use baleya_core::eula::{self, EULA_URL};
-use baleya_core::handoff;
 use baleya_core::mods::{self, ModEntry};
 use baleya_core::properties::{COMMON_KEYS, ServerProperties};
+use baleya_core::stats::{Sampler, Usage};
+use baleya_core::{handoff, mojang, network};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::form::{Field, Form};
@@ -22,10 +23,24 @@ use gpui_kit::component::{
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::net::IpAddr;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const LINE_HEIGHT: f32 = 20.;
+
+/// Java versions offered in Settings. Baleya downloads the one picked.
+const JAVA_CHOICES: [u32; 5] = [8, 11, 17, 21, 25];
+
+/// The server's address on the internet, looked up only when asked for.
+#[derive(Clone)]
+enum PublicAddress {
+    NotAsked,
+    Loading,
+    Known(IpAddr),
+    Failed(SharedString),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabKind {
@@ -50,7 +65,19 @@ pub struct ServerPage {
     memory: Entity<SelectState<Vec<SharedString>>>,
     jvm_args: Entity<InputState>,
     properties: Vec<(&'static str, &'static str, Entity<InputState>)>,
+    java: Entity<SelectState<Vec<SharedString>>>,
+    java_choices: Vec<u32>,
+    /// The Java version Mojang lists for this Minecraft version.
+    java_recommended: Option<u32>,
+    // Address and stats
+    port: u16,
+    max_players: u32,
+    lan: Option<IpAddr>,
+    public: PublicAddress,
+    usage: Option<Usage>,
     _subscriptions: Vec<Subscription>,
+    /// Measures CPU and memory, and refreshes the uptime, while the page is open.
+    _watch_usage: Task<()>,
     /// Moves hand downloads from the Downloads folder while the page is open.
     _watch_downloads: Task<()>,
 }
@@ -108,6 +135,28 @@ impl ServerPage {
             .as_deref()
             .and_then(|d| ServerProperties::load(d).ok())
             .unwrap_or_default();
+        let (port, max_players) = dir.as_deref().map_or((network::DEFAULT_PORT, 20), |d| {
+            (network::port(d), max_players(&props))
+        });
+
+        let current_java = config.as_ref().map_or(21, |c| c.java_major);
+        let mut java_choices = JAVA_CHOICES.to_vec();
+        if !java_choices.contains(&current_java) {
+            java_choices.push(current_java);
+            java_choices.sort_unstable();
+        }
+        let java = cx.new(|cx| {
+            SelectState::new(
+                java_labels(&java_choices, None),
+                java_choices
+                    .iter()
+                    .position(|j| *j == current_java)
+                    .map(|i| IndexPath::default().row(i)),
+                window,
+                cx,
+            )
+        });
+
         let properties = COMMON_KEYS
             .iter()
             .map(|(key, label)| {
@@ -121,10 +170,24 @@ impl ServerPage {
             })
             .collect();
 
+        // A new modded server opens on its (empty) Mods tab.
+        let open_mods = state.update(cx, |s, _| {
+            if s.open_mods_for.as_deref() == Some(id.as_str()) {
+                s.open_mods_for.take().is_some()
+            } else {
+                false
+            }
+        });
+        let game_version = config.as_ref().map(|c| c.game_version.clone());
+
         let mut this = Self {
             state,
             id,
-            tab: TabKind::Console,
+            tab: if open_mods {
+                TabKind::Mods
+            } else {
+                TabKind::Console
+            },
             command,
             line_sizes: Rc::new(Vec::new()),
             console_scroll: VirtualListScrollHandle::new(),
@@ -134,9 +197,21 @@ impl ServerPage {
             memory,
             jvm_args,
             properties,
+            java,
+            java_choices,
+            java_recommended: None,
+            port,
+            max_players,
+            lan: network::lan_address(),
+            public: PublicAddress::NotAsked,
+            usage: None,
             _subscriptions: vec![on_command, on_state],
             _watch_downloads: Self::watch_downloads(cx),
+            _watch_usage: Self::watch_usage(cx),
         };
+        if let Some(game_version) = game_version {
+            this.load_java_recommendation(game_version, window, cx);
+        }
         this.refresh_mods(cx);
         this.on_state_changed(cx);
         this
@@ -192,6 +267,106 @@ impl ServerPage {
                 });
             }
         })
+    }
+
+    /// Every two seconds, measures the server process while it runs.
+    fn watch_usage(cx: &mut Context<Self>) -> Task<()> {
+        let sampler = Arc::new(Mutex::new(Sampler::new()));
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let Ok(pid) = this.update(cx, |this, cx| {
+                    let pid = this.state.read(cx).sessions.get(&this.id)?.pid();
+                    if pid.is_none() {
+                        this.usage = None;
+                    }
+                    // Redraw for the uptime even without a new measurement.
+                    cx.notify();
+                    pid
+                }) else {
+                    return;
+                };
+                let Some(pid) = pid else {
+                    continue;
+                };
+                let sampler = sampler.clone();
+                let usage = runtime::run(async move {
+                    tokio::task::spawn_blocking(move || {
+                        sampler.lock().ok().and_then(|mut s| s.sample(pid))
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
+                })
+                .await
+                .ok()
+                .flatten();
+                let _ = this.update(cx, |this, cx| {
+                    this.usage = usage;
+                    cx.notify();
+                });
+            }
+        })
+    }
+
+    fn load_java_recommendation(
+        &mut self,
+        game_version: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let launcher = self.state.read(cx).launcher().clone();
+        let detail =
+            runtime::run(async move { mojang::version_detail(&launcher, &game_version).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(detail) = detail.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let recommended = detail.java_major();
+                this.java_recommended = Some(recommended);
+                if !this.java_choices.contains(&recommended) {
+                    this.java_choices.push(recommended);
+                    this.java_choices.sort_unstable();
+                }
+                let labels = java_labels(&this.java_choices, Some(recommended));
+                let current = this.state.read(cx).server(&this.id).map(|c| c.java_major);
+                let selected = current
+                    .and_then(|c| this.java_choices.iter().position(|j| *j == c))
+                    .map(|i| IndexPath::default().row(i));
+                this.java.update(cx, |select, cx| {
+                    select.set_items(labels, window, cx);
+                    select.set_selected_index(selected, window, cx);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn find_public_address(&mut self, cx: &mut Context<Self>) {
+        self.public = PublicAddress::Loading;
+        cx.notify();
+        let launcher = self.state.read(cx).launcher().clone();
+        let lookup = runtime::run(async move { network::public_address(&launcher).await });
+        cx.spawn(async move |this, cx| {
+            let result = lookup.await;
+            let _ = this.update(cx, |this, cx| {
+                this.public = match result {
+                    Ok(ip) => PublicAddress::Known(ip),
+                    Err(error) => PublicAddress::Failed(format!("{error:#}").into()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn copy(&self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        self.state.update(cx, |s, cx| {
+            s.notify_info(format!("Copied {text}"));
+            cx.notify();
+        });
     }
 
     pub fn server_id(&self) -> &str {
@@ -357,6 +532,7 @@ impl ServerPage {
                                     if let Err(error) = eula::accept(&dir) {
                                         state.update(cx, |s, _| s.notify_error(format!("Could not save eula.txt: {error}")));
                                     }
+                                    state.update(cx, |s, _| s.agree_to_eula());
                                     state.update(cx, |_, cx| cx.notify());
                                 }),
                         )
@@ -770,6 +946,14 @@ impl ServerPage {
             .get(memory_index)
             .copied()
             .unwrap_or(config.memory_mb);
+        if let Some(java) = self
+            .java
+            .read(cx)
+            .selected_index(cx)
+            .and_then(|i| self.java_choices.get(i.row))
+        {
+            config.java_major = *java;
+        }
         config.jvm_args = self
             .jvm_args
             .read(cx)
@@ -788,6 +972,8 @@ impl ServerPage {
             }
         }
         let result = config.save(&launcher).and_then(|_| props.save(&dir));
+        self.port = network::port(&dir);
+        self.max_players = max_players(&props);
         self.state.update(cx, |s, cx| {
             match result {
                 Ok(()) => {
@@ -849,6 +1035,22 @@ impl ServerPage {
                                 Field::new()
                                     .label("Memory")
                                     .child(Select::new(&self.memory)),
+                            )
+                            .child(
+                                Field::new()
+                                    .label("Java")
+                                    .description(match self.java_recommended {
+                                        Some(j) => format!(
+                                            "Minecraft {} asks for Java {j}. Baleya downloads \
+                                             the version you pick.",
+                                            self.state
+                                                .read(cx)
+                                                .server(&self.id)
+                                                .map_or("", |c| c.game_version.as_str())
+                                        ),
+                                        None => "Baleya downloads the version you pick.".into(),
+                                    })
+                                    .child(Select::new(&self.java)),
                             )
                             .child(
                                 Field::new()
@@ -918,7 +1120,8 @@ impl Render for ServerPage {
                 .into_any_element();
         };
         let status = state.status(&self.id);
-        let accepted = config.eula_accepted(state.launcher());
+        // Agreed once in Baleya: eula.txt is written when the server starts.
+        let accepted = config.eula_accepted(state.launcher()) || state.prefs.eula_agreed;
 
         let mut tabs = vec![TabKind::Console];
         if config.loader.supports_mods() {
@@ -938,6 +1141,7 @@ impl Render for ServerPage {
             .p_6()
             .gap_5()
             .child(self.header(&config, status, cx))
+            .child(self.info_strip(status, cx))
             .child(
                 TabBar::new("server-tabs")
                     .underline()
@@ -958,4 +1162,224 @@ impl Render for ServerPage {
             .child(body)
             .into_any_element()
     }
+}
+
+impl ServerPage {
+    // -----------------------------------------------------------------------
+    // Address and stats
+    // -----------------------------------------------------------------------
+
+    /// How to join, and while the server runs: players, uptime, CPU, memory.
+    fn info_strip(&self, status: RunStatus, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let port = self.port;
+        let state = self.state.read(cx);
+        let session = state.sessions.get(&self.id);
+        let memory_mb = state.server(&self.id).map_or(0, |c| c.memory_mb);
+        let players = session.map_or(0, |s| s.players.len());
+        let names = session
+            .map(|s| s.players.iter().cloned().collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
+        let uptime = session
+            .and_then(|s| s.started_at)
+            .map_or("—".to_string(), |t| format::duration(t.elapsed()));
+
+        // Players on the same network.
+        let local = format!("localhost:{port}");
+        let lan = self.lan.map(|ip| network::join_address(ip, port));
+        let lan_tile = {
+            let copy_text = lan.clone().unwrap_or_else(|| local.clone());
+            tile(
+                "On your network",
+                &theme,
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(div().font_medium().truncate().child(copy_text.clone()))
+                    .child(copy_button("copy-lan", copy_text, cx)),
+                Some(format!("On this computer: {local}").into()),
+            )
+        };
+
+        // Friends elsewhere: needs the router to forward the port.
+        let forward = format!("Your router must forward port {port} to this computer.");
+        let internet_value = match &self.public {
+            PublicAddress::NotAsked => Button::new("find-public")
+                .link()
+                .label("Show address")
+                .tooltip("Looks up your internet address (asks api.ipify.org)")
+                .on_click(cx.listener(|this, _, _, cx| this.find_public_address(cx)))
+                .into_any_element(),
+            PublicAddress::Loading => div()
+                .text_color(theme.muted_foreground)
+                .child("Looking up…")
+                .into_any_element(),
+            PublicAddress::Known(ip) => {
+                let text = network::join_address(*ip, port);
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(div().font_medium().truncate().child(text.clone()))
+                    .child(copy_button("copy-public", text, cx))
+                    .into_any_element()
+            }
+            PublicAddress::Failed(error) => Button::new("find-public")
+                .link()
+                .label("Could not look it up. Try again")
+                .tooltip(error.clone())
+                .on_click(cx.listener(|this, _, _, cx| this.find_public_address(cx)))
+                .into_any_element(),
+        };
+        let internet_tile = tile(
+            "Over the internet",
+            &theme,
+            internet_value,
+            Some(forward.into()),
+        );
+
+        let live = status.is_live();
+        let stats = live.then(|| {
+            let (cpu, memory) = match self.usage {
+                Some(u) => (
+                    format!("{:.0}%", u.cpu_percent),
+                    format::bytes(u.memory_bytes),
+                ),
+                None => ("—".to_string(), "—".to_string()),
+            };
+            let cell = |id: &'static str| div().id(id).flex_1().flex_basis(relative(0.)).min_w_0();
+            h_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    cell("players-tile")
+                        .when(!names.is_empty(), |this| {
+                            let names: SharedString = names.into();
+                            this.tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(names.clone())
+                                    .build(window, cx)
+                            })
+                        })
+                        .child(tile(
+                            "Players",
+                            &theme,
+                            div()
+                                .font_medium()
+                                .child(format!("{players} of {}", self.max_players)),
+                            None,
+                        )),
+                )
+                .child(cell("uptime-tile").child(tile(
+                    "Running for",
+                    &theme,
+                    div().font_medium().child(uptime),
+                    None,
+                )))
+                .child(cell("cpu-tile").child(tile(
+                    "CPU",
+                    &theme,
+                    div().font_medium().child(cpu),
+                    None,
+                )))
+                .child(
+                    cell("memory-tile").child(tile(
+                        "Memory",
+                        &theme,
+                        div()
+                            .font_medium()
+                            .child(format!("{memory} of {}", format::memory(memory_mb))),
+                        None,
+                    )),
+                )
+        });
+
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex_basis(relative(0.))
+                            .min_w_0()
+                            .child(lan_tile),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex_basis(relative(0.))
+                            .min_w_0()
+                            .child(internet_tile),
+                    ),
+            )
+            .children(stats)
+    }
+}
+
+/// A small labeled box in the info strip.
+fn tile(
+    label: &'static str,
+    theme: &gpui_kit::component::Theme,
+    value: impl IntoElement,
+    note: Option<SharedString>,
+) -> AnyElement {
+    v_flex()
+        .w_full()
+        .h_full()
+        .min_w_0()
+        .gap_0p5()
+        .px_3()
+        .py_2()
+        .rounded(theme.radius_lg)
+        .border_1()
+        .border_color(theme.border)
+        .text_sm()
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(label),
+        )
+        .child(h_flex().h_6().min_w_0().items_center().child(value))
+        .when_some(note, |this, note| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(note),
+            )
+        })
+        .into_any_element()
+}
+
+fn copy_button(id: &'static str, text: String, cx: &mut Context<ServerPage>) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(Lucide::Copy))
+        .tooltip("Copy")
+        .on_click(cx.listener(move |this, _, _, cx| this.copy(text.clone(), cx)))
+}
+
+fn max_players(props: &ServerProperties) -> u32 {
+    props
+        .get("max-players")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(20)
+}
+
+fn java_labels(choices: &[u32], recommended: Option<u32>) -> Vec<SharedString> {
+    choices
+        .iter()
+        .map(|j| {
+            if Some(*j) == recommended {
+                format!("Java {j} (recommended)").into()
+            } else {
+                format!("Java {j}").into()
+            }
+        })
+        .collect()
 }

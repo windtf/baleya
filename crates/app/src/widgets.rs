@@ -3,6 +3,9 @@
 use crate::icons;
 use crate::state::RunStatus;
 use baleya_core::Launcher;
+use baleya_core::eula::EULA_URL;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -134,4 +137,37 @@ pub fn empty_state(
             this.child(div().pt_2().child(action))
         })
         .into_any_element()
+}
+
+/// The EULA line of a "create a server" dialog: a checkbox the first time,
+/// and a plain note once the user has agreed in Baleya before.
+pub fn eula_row(
+    id: &'static str,
+    agreed_before: bool,
+    checked: bool,
+    on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let read = Button::new(SharedString::from(format!("{id}-link")))
+        .link()
+        .label("Read it")
+        .on_click(|_, _, cx| cx.open_url(EULA_URL));
+    let row = h_flex().gap_2().items_center();
+    if agreed_before {
+        row.text_sm()
+            .text_color(theme.muted_foreground)
+            .child("You agreed to the Minecraft EULA.")
+            .child(read)
+            .into_any_element()
+    } else {
+        row.child(
+            Checkbox::new(id)
+                .label("I agree to the Minecraft EULA")
+                .checked(checked)
+                .on_change(on_change),
+        )
+        .child(read)
+        .into_any_element()
+    }
 }

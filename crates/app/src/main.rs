@@ -5,6 +5,7 @@ mod assets;
 mod format;
 mod icons;
 mod pages;
+mod prefs;
 mod runtime;
 mod state;
 mod widgets;

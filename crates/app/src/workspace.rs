@@ -1,7 +1,7 @@
 //! The window's root view: navigation sidebar on the left, the current page on
 //! the right.
 
-use crate::appearance::{self, Appearance};
+use crate::appearance::Appearance;
 use crate::pages::{discover::DiscoverPage, server::ServerPage, servers};
 use crate::state::{AppState, Page, RunStatus};
 use crate::widgets;
@@ -46,7 +46,7 @@ impl Workspace {
                 true
             }
         });
-        let appearance = appearance::load(state.read(cx).launcher().dirs().root());
+        let appearance = state.read(cx).prefs.appearance;
         appearance.apply(window, cx);
         // Follow the system when it switches between light and dark.
         let follow = cx.observe_window_appearance(window, |this, window, cx| {
@@ -112,10 +112,17 @@ impl Workspace {
                 })
         };
 
+        // Every server is on the Servers page; the sidebar lists only the ones
+        // running (or that crashed), to get back to their consoles quickly.
         let mut servers = SidebarMenu::new();
+        let mut live = 0;
         for server in &state.servers {
             let id = server.id.clone();
             let status = state.status(&id);
+            if !(status.is_live() || status == RunStatus::Crashed) {
+                continue;
+            }
+            live += 1;
             let target = Page::Server(id.clone());
             let active = page == target || page == Page::DiscoverMods(id.clone());
             let handle = self.state.clone();
@@ -168,8 +175,8 @@ impl Workspace {
                     ),
                 ])),
             )
-            .when(!state.servers.is_empty(), |this| {
-                this.child(SidebarGroup::new("Your servers").child(servers))
+            .when(live > 0, |this| {
+                this.child(SidebarGroup::new("Running").child(servers))
             })
             .footer(SidebarFooter::new().child(self.jobs_panel(jobs, cx)))
     }
@@ -189,10 +196,11 @@ impl Workspace {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.appearance = this.appearance.next();
                 this.appearance.apply(window, cx);
-                appearance::save(
-                    this.state.read(cx).launcher().dirs().root(),
-                    this.appearance,
-                );
+                let appearance = this.appearance;
+                this.state.update(cx, |s, _| {
+                    s.prefs.appearance = appearance;
+                    s.save_prefs();
+                });
                 cx.notify();
             }))
     }

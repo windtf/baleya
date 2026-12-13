@@ -85,6 +85,29 @@ pub async fn release_versions(launcher: &Launcher) -> Result<Vec<String>> {
         .collect())
 }
 
+/// A Minecraft version and whether it is a full release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameVersion {
+    pub id: String,
+    pub release: bool,
+}
+
+/// Every Minecraft version with a server, newest first: releases, and
+/// snapshots, pre-releases and release candidates after 1.14 (when the
+/// manifest's own "snapshot" type took them all).
+pub async fn game_versions(launcher: &Launcher) -> Result<Vec<GameVersion>> {
+    let manifest = manifest(launcher).await?;
+    Ok(manifest
+        .versions
+        .into_iter()
+        .filter(|v| v.is_release() || v.kind == "snapshot")
+        .map(|v| GameVersion {
+            release: v.is_release(),
+            id: v.id,
+        })
+        .collect())
+}
+
 pub async fn version_detail(launcher: &Launcher, game_version: &str) -> Result<VersionDetail> {
     let manifest = manifest(launcher).await?;
     let entry = manifest

@@ -5,8 +5,9 @@
 use crate::pages::{MEMORY_CHOICES_MB, memory_index, memory_labels};
 use crate::runtime;
 use crate::state::AppState;
-use baleya_core::eula::EULA_URL;
+use crate::widgets;
 use baleya_core::modpack::{ModpackInstall, ModpackSource};
+use baleya_core::mojang::GameVersion;
 use baleya_core::{Loader, LoaderVersion, NewServer, loader, mojang};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,14 +16,42 @@ use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _, WindowExt as _};
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+/// One line on what each loader is for, shown under the loader tabs.
+fn loader_hint(loader: Loader) -> &'static str {
+    match loader {
+        Loader::Vanilla => "Plain Minecraft with no mods. Players join with the normal game.",
+        Loader::Fabric => {
+            "Light and quick to update; most performance and utility mods. \
+             Players need Fabric and the same mods."
+        }
+        Loader::Quilt => {
+            "A fork of Fabric that runs most Fabric mods. \
+             Players need Quilt and the same mods."
+        }
+        Loader::Forge => {
+            "The classic loader, with the big content mods, especially for 1.12 \
+             and older. Players need Forge and the same mods."
+        }
+        Loader::NeoForge => {
+            "Forge's successor for Minecraft 1.20.2 and newer; most new big mods. \
+             Players need NeoForge and the same mods."
+        }
+    }
+}
+
 pub struct CreateServerForm {
     state: Entity<AppState>,
     name: Entity<InputState>,
+    /// Every version Mojang lists, snapshots included.
+    all_versions: Vec<GameVersion>,
+    /// The versions in the select, in the same order.
+    shown_versions: Vec<String>,
+    show_snapshots: bool,
     game_version: Entity<SelectState<Vec<SharedString>>>,
     loader: Loader,
     loader_version: Entity<SelectState<Vec<SharedString>>>,
@@ -61,16 +90,20 @@ impl CreateServerForm {
                 this.load_loader_versions(window, cx);
             },
         );
+        let eula = state.read(cx).prefs.eula_agreed;
 
         let mut this = Self {
             state,
             name,
+            all_versions: Vec::new(),
+            shown_versions: Vec::new(),
+            show_snapshots: false,
             game_version,
-            loader: Loader::Fabric,
+            loader: Loader::Vanilla,
             loader_version,
             loader_versions: Vec::new(),
             memory,
-            eula: false,
+            eula,
             loading_versions: true,
             request: 0,
             error: None,
@@ -86,19 +119,14 @@ impl CreateServerForm {
 
     fn load_game_versions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let launcher = self.launcher(cx);
-        let versions = runtime::run(async move { mojang::release_versions(&launcher).await });
+        let versions = runtime::run(async move { mojang::game_versions(&launcher).await });
         cx.spawn_in(window, async move |this, cx| {
             let result = versions.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(versions) => {
-                        let items: Vec<SharedString> =
-                            versions.into_iter().map(Into::into).collect();
-                        this.game_version.update(cx, |select, cx| {
-                            select.set_items(items, window, cx);
-                            select.set_selected_index(Some(IndexPath::default()), window, cx);
-                        });
-                        this.load_loader_versions(window, cx);
+                        this.all_versions = versions;
+                        this.fill_game_versions(window, cx);
                     }
                     Err(error) => {
                         this.loading_versions = false;
@@ -112,11 +140,40 @@ impl CreateServerForm {
         .detach();
     }
 
+    /// Puts the versions in the select, with or without snapshots, keeping the
+    /// selected version when it is still listed.
+    fn fill_game_versions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.selected_game_version(cx);
+        let shown: Vec<&GameVersion> = self
+            .all_versions
+            .iter()
+            .filter(|v| v.release || self.show_snapshots)
+            .collect();
+        let labels: Vec<SharedString> = shown
+            .iter()
+            .map(|v| {
+                if v.release {
+                    v.id.clone().into()
+                } else {
+                    format!("{} (snapshot)", v.id).into()
+                }
+            })
+            .collect();
+        self.shown_versions = shown.iter().map(|v| v.id.clone()).collect();
+        let index = previous
+            .and_then(|p| self.shown_versions.iter().position(|v| *v == p))
+            .unwrap_or(0);
+        let selected = (!labels.is_empty()).then(|| IndexPath::default().row(index));
+        self.game_version.update(cx, |select, cx| {
+            select.set_items(labels, window, cx);
+            select.set_selected_index(selected, window, cx);
+        });
+        self.load_loader_versions(window, cx);
+    }
+
     fn selected_game_version(&self, cx: &App) -> Option<String> {
-        self.game_version
-            .read(cx)
-            .selected_value()
-            .map(|v| v.to_string())
+        let index = self.game_version.read(cx).selected_index(cx)?;
+        self.shown_versions.get(index.row).cloned()
     }
 
     fn load_loader_versions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -197,6 +254,13 @@ impl CreateServerForm {
             && (self.loader == Loader::Vanilla || self.selected_loader_version(cx).is_some())
     }
 
+    /// Remembers the agreement, so the next dialog does not ask again.
+    fn remember_eula(&self, cx: &mut Context<Self>) {
+        if self.eula {
+            self.state.update(cx, |s, _| s.agree_to_eula());
+        }
+    }
+
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(game_version) = self.selected_game_version(cx) else {
             return;
@@ -215,6 +279,7 @@ impl CreateServerForm {
             memory_mb: self.memory_mb(cx),
             accept_eula: self.eula,
         };
+        self.remember_eula(cx);
         self.state.update(cx, |s, cx| s.create_server(new, cx));
         window.close_dialog(cx);
     }
@@ -227,7 +292,10 @@ impl CreateServerForm {
             prompt: Some("Choose a modpack (.mrpack or CurseForge .zip)".into()),
         });
         let memory_mb = self.memory_mb(cx);
+        // Without the agreement the server is made anyway; its page asks for
+        // the agreement before the first start.
         let accept_eula = self.eula;
+        self.remember_eula(cx);
         let state = self.state.clone();
         cx.spawn_in(window, async move |_, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
@@ -269,6 +337,11 @@ impl Render for CreateServerForm {
         let no_loader_versions = self.loader != Loader::Vanilla
             && !self.loading_versions
             && self.loader_versions.is_empty();
+        let snapshot = self
+            .selected_game_version(cx)
+            .and_then(|id| self.all_versions.iter().find(|v| v.id == id))
+            .is_some_and(|v| !v.release);
+        let agreed_before = self.state.read(cx).prefs.eula_agreed;
 
         v_flex()
             .gap_4()
@@ -277,24 +350,46 @@ impl Render for CreateServerForm {
                     .child(Field::new().label("Name").child(Input::new(&self.name)))
                     .child(
                         Field::new().label("Minecraft version").child(
-                            Select::new(&self.game_version).placeholder("Loading versions…"),
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(
+                                    Select::new(&self.game_version)
+                                        .placeholder("Loading versions…"),
+                                )
+                                .child(
+                                    Checkbox::new("snapshots")
+                                        .small()
+                                        .label("Show snapshots (test versions of the next update)")
+                                        .checked(self.show_snapshots)
+                                        .on_change(cx.listener(
+                                            |this, value: &bool, window, cx| {
+                                                this.show_snapshots = *value;
+                                                this.fill_game_versions(window, cx);
+                                                cx.notify();
+                                            },
+                                        )),
+                                ),
                         ),
                     )
                     .child(
-                        Field::new().label("Mod loader").child(
-                            TabBar::new("loader")
-                                .segmented()
-                                .selected_index(loader_index)
-                                .on_click(cx.listener(|this, index: &usize, window, cx| {
-                                    this.loader = Loader::ALL[*index];
-                                    this.load_loader_versions(window, cx);
-                                }))
-                                .children(
-                                    Loader::ALL
-                                        .iter()
-                                        .map(|l| Tab::new().label(l.display_name())),
-                                ),
-                        ),
+                        Field::new()
+                            .label("Mod loader")
+                            .description(loader_hint(self.loader))
+                            .child(
+                                TabBar::new("loader")
+                                    .segmented()
+                                    .selected_index(loader_index)
+                                    .on_click(cx.listener(|this, index: &usize, window, cx| {
+                                        this.loader = Loader::ALL[*index];
+                                        this.load_loader_versions(window, cx);
+                                    }))
+                                    .children(
+                                        Loader::ALL
+                                            .iter()
+                                            .map(|l| Tab::new().label(l.display_name())),
+                                    ),
+                            ),
                     )
                     .when(self.loader != Loader::Vanilla, |form| {
                         form.child(
@@ -308,10 +403,18 @@ impl Render for CreateServerForm {
                                     },
                                 ))
                                 .when(no_loader_versions, |field| {
-                                    field.description(format!(
-                                        "{} has no builds for this Minecraft version.",
-                                        self.loader
-                                    ))
+                                    field.description(if snapshot {
+                                        format!(
+                                            "{} has no builds for this snapshot. \
+                                             Fabric and Quilt support most snapshots.",
+                                            self.loader
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} has no builds for this Minecraft version.",
+                                            self.loader
+                                        )
+                                    })
                                 }),
                         )
                     })
@@ -321,26 +424,16 @@ impl Render for CreateServerForm {
                             .child(Select::new(&self.memory)),
                     ),
             )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Checkbox::new("eula")
-                            .label("I agree to the Minecraft EULA")
-                            .checked(self.eula)
-                            .on_change(cx.listener(|this, value: &bool, _, cx| {
-                                this.eula = *value;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("eula-link")
-                            .link()
-                            .label("Read it")
-                            .on_click(|_, _, cx| cx.open_url(EULA_URL)),
-                    ),
-            )
+            .child(widgets::eula_row(
+                "eula",
+                agreed_before,
+                self.eula,
+                cx.listener(|this, value: &bool, _, cx| {
+                    this.eula = *value;
+                    cx.notify();
+                }),
+                cx,
+            ))
             .when_some(self.error.clone(), |this, error| {
                 this.child(div().text_sm().text_color(theme.danger).child(error))
             })
@@ -353,8 +446,7 @@ impl Render for CreateServerForm {
                             .ghost()
                             .icon(Icon::new(Lucide::FileUp))
                             .label("Import modpack file…")
-                            .disabled(!self.eula)
-                            .tooltip("Create the server from a modpack file")
+                            .tooltip("Create the server from a .mrpack or CurseForge .zip")
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.import_file(window, cx)),
                             ),
@@ -372,6 +464,7 @@ impl Render for CreateServerForm {
                                     .primary()
                                     .label("Create")
                                     .disabled(!self.can_create(cx))
+                                    .when(!self.eula, |b| b.tooltip("Agree to the EULA first"))
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.create(window, cx)),
                                     ),

@@ -14,7 +14,11 @@ it is copied from the Modrinth App, which is GPL-licensed.
 ## What it does
 
 - **Create a server** for Vanilla, Fabric, Quilt, Forge or NeoForge, on any
-  Minecraft release, including the 2026 versions (26.x).
+  Minecraft release, including the 2026 versions (26.x), or on a snapshot.
+  Each loader has a one-line note on what it is for. A new modded server
+  opens on its Mods tab, ready for "Add mods".
+- **Agree to the Minecraft EULA once.** Baleya remembers it and writes
+  `eula.txt` for every server after that.
 - **Create a server from a modpack** from **Modrinth, CurseForge, FTB,
   ATLauncher or Technic**, or import a Modrinth `.mrpack` or CurseForge `.zip`.
   Client-only mods are skipped.
@@ -34,8 +38,14 @@ it is copied from the Modrinth App, which is GPL-licensed.
   mod ids inside the jars). Toggle or remove mods from the Mods tab.
 - **Run the server** with a live console, send commands, and stop it cleanly
   (the world is saved). Closing Baleya stops running servers first.
-- **Settings**: name, memory, extra Java arguments, and the common
-  `server.properties` fields.
+- **See how to join.** Each server shows the address players on your
+  network use (with a copy button) and, when you ask, your internet address
+  for friends elsewhere. That one needs the port forwarded on your router.
+- **See how it is doing.** While a server runs: players online (hover for
+  their names), how long it has run, and its CPU and memory use. The sidebar
+  lists only running servers, so getting back to a console is one click.
+- **Settings**: name, memory, Java version, extra Java arguments, and the
+  common `server.properties` fields.
 - **Light and dark themes.** Baleya follows the system; the button next to
   its name in the sidebar switches between system, light and dark.
 
@@ -204,6 +214,12 @@ crates/app    baleya: the GPUI desktop app
   data; FTB labels every file, so its labels are trusted as they are.
 - `mods`: the mods folder, and installs with dependencies from either source.
   Every download is checked against its hash.
+- `network`: the server's port and the addresses players join with. The
+  local address comes from the operating system (no network traffic); the
+  internet address is asked of `api.ipify.org`, only when the user clicks.
+- `stats`: CPU and memory of the server process, via
+  [`sysinfo`](https://crates.io/crates/sysinfo), and players joining and
+  leaving, read from the console.
 - `runner`: starts the server, streams its console, sends commands, and stops
   it (sends `stop`, then kills it if it has not exited after 60 seconds).
 - `instance`, `properties`, `eula`: server folders and their files.
@@ -228,16 +244,15 @@ Suggested order, most useful first:
    friendlier.
 4. **Update mods and modpacks.** The data is stored (`project_id`, `version_id`),
    but there is no "update available" check yet.
-5. **Show CPU, memory and player count** for running servers.
-6. **Plain Forge servers before 1.5.2.** Old ATLauncher packs already work:
-   Forge comes as a "jar mod", which Baleya merges into the vanilla server jar.
-   A new server could do the same with Forge's universal zip from its Maven.
-7. **Packaging**: a signed macOS `.app` and a Windows installer
+5. **Packaging**: a signed macOS `.app` and a Windows installer
    (see GPUI Kit's packaging guide).
-8. Known rough edges:
+6. Known rough edges:
    - Closing the window while servers run freezes it for up to 30 seconds while
      they save. A "Stopping servers…" message would help.
    - The console may stop one line short of the bottom when a server exits.
+   - If Baleya is force-quit (killed, not closed), a running server keeps
+     running in the background, and the next start fails because the port is
+     taken. Closing the window normally stops servers first.
    - For Forge 1.16 and older, Baleya downloads the vanilla server itself,
      because old installers use retired Mojang URLs.
    - Plain Forge servers can only be made for Minecraft 1.5.2 and later, the
