@@ -17,11 +17,9 @@ use crate::loader::Loader;
 use crate::modpack::{Overrides, PackPlan};
 use crate::progress::{self, Reporter};
 use crate::source::{PackVersion, ProjectHit, SearchPage, SearchQuery, SortBy, Source};
-use crate::util::compare_versions;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::Deserialize;
-use std::cmp::Ordering;
 use std::io::{Cursor, Read};
 use std::path::Path;
 use tokio::sync::OnceCell;
@@ -303,6 +301,7 @@ pub async fn plan(
         },
         icon_url: pack.icon.and_then(|i| i.url),
         bundled_jar: found.bundled_jar,
+        jar_mods: Vec::new(),
     })
 }
 
@@ -318,9 +317,6 @@ struct Inspection {
     /// installer before Minecraft 1.5.2): the pack's own jar to start.
     bundled_jar: Option<String>,
 }
-
-/// The oldest Minecraft version Forge has an installer for.
-const FIRST_FORGE_INSTALLER: &str = "1.5.2";
 
 /// Reads a server download: its folder, Minecraft version and loader.
 fn inspect(archive: &Path, listed_version: &str) -> Result<Inspection> {
@@ -370,7 +366,7 @@ fn inspect(archive: &Path, listed_version: &str) -> Result<Inspection> {
     let has_mods = relative
         .iter()
         .any(|n| n.starts_with("mods/") || n.starts_with("coremods/"));
-    let too_old = compare_versions(&game_version, FIRST_FORGE_INSTALLER) == Ordering::Less;
+    let too_old = crate::loader::forge_is_jar_mod(&game_version);
     let (loader, loader_version, bundled_jar) = match detected {
         Some((loader, version)) if !(too_old && loader == Loader::Forge) => (loader, version, None),
         detected if has_mods => {

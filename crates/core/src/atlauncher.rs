@@ -260,7 +260,21 @@ impl Config {
                 Some(self.plain_forge_version(&forge.version)),
             ));
         }
+        // The oldest list it as a jar mod, with the version in the file name.
+        if let Some(forge) = self
+            .mods
+            .iter()
+            .find(|m| m.kind == "jar" && m.server && m.name.contains("Forge"))
+        {
+            return Ok((Loader::Forge, four_part_version(&forge.file)));
+        }
         Ok((Loader::Vanilla, None))
+    }
+
+    /// Whether a mod goes into the server jar itself. Before Forge had an
+    /// installer, Forge was one such mod.
+    fn is_jar_mod(&self, m: &Mod) -> bool {
+        m.kind == "jar" || (m.kind == "forge" && crate::loader::forge_is_jar_mod(&self.minecraft))
     }
 
     /// Strips the Minecraft version some Forge versions carry on either side
@@ -314,6 +328,15 @@ impl Config {
             .filter(|m| chosen.contains(m.name.as_str()))
             .collect()
     }
+}
+
+/// The first `a.b.c.d` version in a file name, like `6.6.2.534` in
+/// `Forge-6.6.2.534.zip`.
+fn four_part_version(name: &str) -> Option<String> {
+    name.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .map(|part| part.trim_matches('.'))
+        .find(|part| part.split('.').count() == 4 && part.split('.').all(|n| !n.is_empty()))
+        .map(str::to_string)
 }
 
 /// Where a mod of this type goes in a server, or `None` if servers do not
@@ -374,6 +397,8 @@ impl Mod {
 /// files the user must download by hand.
 struct ModPlan<'a> {
     files: Vec<PlanFile>,
+    /// Paths of jar mods (Forge before 1.5.2 among them), in order.
+    jar_mods: Vec<String>,
     extracts: Vec<&'a Mod>,
     manual: Vec<ManualDownload>,
 }
@@ -381,11 +406,15 @@ struct ModPlan<'a> {
 fn plan_mods(config: &Config) -> Result<ModPlan<'_>> {
     let mut plan = ModPlan {
         files: Vec::new(),
+        jar_mods: Vec::new(),
         extracts: Vec::new(),
         manual: Vec::new(),
     };
     for m in config.server_mods() {
-        let folder = if m.kind == "extract" {
+        let jar_mod = config.is_jar_mod(m);
+        let folder = if jar_mod {
+            Some("jarmods/".to_string())
+        } else if m.kind == "extract" {
             None
         } else {
             match folder(&m.kind, &config.minecraft) {
@@ -416,6 +445,9 @@ fn plan_mods(config: &Config) -> Result<ModPlan<'_>> {
         } else if folder.is_none() {
             plan.extracts.push(m);
         } else {
+            if jar_mod {
+                plan.jar_mods.push(path.clone());
+            }
             plan.files.push(PlanFile {
                 path,
                 urls: vec![m.url()],
@@ -512,6 +544,7 @@ pub async fn plan(
         },
         icon_url: Some(icon(&pack.name)),
         bundled_jar: None,
+        jar_mods: mods.jar_mods,
     })
 }
 

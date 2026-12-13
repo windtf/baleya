@@ -578,6 +578,7 @@ pub async fn plan_from_zip(
         link,
         icon_url,
         bundled_jar: None,
+        jar_mods: Vec::new(),
     })
 }
 

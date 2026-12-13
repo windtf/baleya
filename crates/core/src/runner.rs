@@ -91,6 +91,16 @@ impl RunningServer {
     }
 }
 
+/// Written next to Java 8 servers; see [`JAVA8_SECURITY`].
+const JAVA8_SECURITY_FILE: &str = "baleya-java8.security";
+
+/// Recent Java 8 updates treat jars signed with SHA-1 and no timestamp as
+/// unsigned. Mods from around 2013 were signed that way, and some (Railcraft,
+/// for one) stop the server when their signature does not check out ("Tampering
+/// Detected"). This keeps Java's other limits and allows those signatures again.
+const JAVA8_SECURITY: &str =
+    "jdk.jar.disabledAlgorithms=MD2, MD5, RSA keySize < 1024, DSA keySize < 1024\n";
+
 /// The full Java command line for a server, without the `java` itself.
 pub fn java_args(config: &ServerConfig) -> Vec<String> {
     let mut args = vec![
@@ -101,6 +111,9 @@ pub fn java_args(config: &ServerConfig) -> Vec<String> {
         "-Dstderr.encoding=UTF-8".to_string(),
         "-Dfile.encoding=UTF-8".to_string(),
     ];
+    if config.java_major <= 8 {
+        args.push(format!("-Djava.security.properties={JAVA8_SECURITY_FILE}"));
+    }
     args.extend(config.jvm_args.iter().cloned());
     args.extend(config.launch.for_this_platform().iter().cloned());
     args.push("nogui".to_string());
@@ -117,6 +130,9 @@ pub async fn start(
         bail!("accept the Minecraft EULA before starting the server");
     }
     let java = java::ensure(launcher, config.java_major, &progress::silent()).await?;
+    if config.java_major <= 8 {
+        std::fs::write(dir.join(JAVA8_SECURITY_FILE), JAVA8_SECURITY)?;
+    }
 
     let mut command = tokio::process::Command::new(&java);
     command

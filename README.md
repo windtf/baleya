@@ -77,6 +77,7 @@ Also booted these modpacks, each installed and run until `Done`:
 | Tekkit | Technic | Forge 1.6.4 |
 | Hexxit, Voltz | Technic | Forge 1.5.2 |
 | Tekkit Classic | Technic (the pack's own server jar) | Minecraft 1.4.7 or older |
+| DNS Techpack 3.0.9 | ATLauncher (Forge merged into the game jar) | Forge 1.4.7, 36 mods |
 
 Also tested: adding mods with dependencies from Modrinth and CurseForge and
 booting with them, including the same dependency from both; every screen of the
@@ -173,7 +174,10 @@ crates/app    baleya: the GPUI desktop app
   keep working. Forge for 1.5.2 and older downloads helper libraries at first
   start from an address Forge has since removed; Baleya fetches them first
   from Prism Launcher's mirror (`files.prismlauncher.org/fmllibs`), reading
-  the names from Forge's own jar.
+  the names from Forge's own jar. Before 1.5.2 Forge had no installer and was
+  copied into the game jar; for such packs Baleya merges the "jar mods" into
+  the vanilla server jar (`minecraft_server_modded.jar`), keeping vanilla's
+  manifest.
 - `source`: the five sources (`Source::Modrinth`, `CurseForge`, `Ftb`,
   `AtLauncher`, `Technic`) behind one set of types, the way `loader` treats
   loaders. `modrinth` uses the [`ferinth`](https://crates.io/crates/ferinth)
@@ -225,9 +229,9 @@ Suggested order, most useful first:
 4. **Update mods and modpacks.** The data is stored (`project_id`, `version_id`),
    but there is no "update available" check yet.
 5. **Show CPU, memory and player count** for running servers.
-6. **Old ATLauncher packs.** ATLauncher packs for Minecraft before 1.5.2 list
-   Forge as a jar to merge into the game, which Baleya does not do yet. Technic
-   packs avoid this by shipping a ready server jar.
+6. **Plain Forge servers before 1.5.2.** Old ATLauncher packs already work:
+   Forge comes as a "jar mod", which Baleya merges into the vanilla server jar.
+   A new server could do the same with Forge's universal zip from its Maven.
 7. **Packaging**: a signed macOS `.app` and a Windows installer
    (see GPUI Kit's packaging guide).
 8. Known rough edges:
@@ -238,6 +242,11 @@ Suggested order, most useful first:
      because old installers use retired Mojang URLs.
    - Plain Forge servers can only be made for Minecraft 1.5.2 and later, the
      first version with a Forge installer. Modrinth draws the same line.
+   - New Java 8 updates treat mods signed with SHA-1 and no timestamp, which
+     is how mods were signed around 2013, as unsigned. Some (Railcraft) then
+     stop the server with "Tampering Detected". On Java 8 Baleya starts the
+     server with a small security file (`baleya-java8.security`) that allows
+     those signatures again; Java's other limits stay on.
    - ATLauncher and Technic have no download counts or dates, so "Downloads"
      and "Updated" sorting do nothing for them; ATLauncher's icons are
      banners, cropped to a square.

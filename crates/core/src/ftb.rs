@@ -387,6 +387,7 @@ pub async fn plan(
         },
         icon_url: pack.icon(),
         bundled_jar: None,
+        jar_mods: Vec::new(),
     })
 }
 

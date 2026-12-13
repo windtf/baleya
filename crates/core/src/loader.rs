@@ -16,7 +16,7 @@ use crate::progress::{self, Reporter};
 use crate::util::compare_versions;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -534,6 +534,49 @@ async fn install_forge_like(
     Ok(launch)
 }
 
+/// The oldest Minecraft version Forge has an installer for. Before it, Forge
+/// and other "jar mods" were copied into the server jar itself.
+pub const FIRST_FORGE_INSTALLER: &str = "1.5.2";
+
+/// True for Minecraft versions whose Forge is a jar mod, not an installer.
+pub fn forge_is_jar_mod(game_version: &str) -> bool {
+    compare_versions(game_version, FIRST_FORGE_INSTALLER) == std::cmp::Ordering::Less
+}
+
+/// Builds a server jar the old way: the vanilla server with each jar mod's
+/// files laid on top, in order, so later mods replace earlier files. Of
+/// `META-INF`, only the vanilla manifest (which names the class to start) is
+/// kept: signatures would no longer match the changed classes. This is what Forge's own instructions said to do
+/// before it had an installer.
+pub(crate) fn merge_jar_mods(vanilla: &Path, mods: &[PathBuf], out: &Path) -> Result<()> {
+    use std::collections::HashSet;
+    let mut sources = vec![vanilla.to_path_buf()];
+    sources.extend(mods.iter().cloned());
+    let part = out.with_extension("jar.part");
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&part)?);
+    let mut written = HashSet::new();
+    // The last source wins, so go backwards and skip names already written.
+    for (index, source) in sources.iter().enumerate().rev() {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(source)?)
+            .with_context(|| format!("{} is not a valid zip", source.display()))?;
+        for i in 0..zip.len() {
+            let entry = zip.by_index_raw(i)?;
+            let name = entry.name().replace('\\', "/");
+            let vanilla_manifest = index == 0 && name == "META-INF/MANIFEST.MF";
+            if (name.starts_with("META-INF/") && !vanilla_manifest)
+                || entry.is_dir()
+                || !written.insert(name)
+            {
+                continue;
+            }
+            writer.raw_copy_file(entry)?;
+        }
+    }
+    writer.finish()?;
+    std::fs::rename(&part, out)?;
+    Ok(())
+}
+
 /// Where Prism Launcher mirrors the files old Forge downloads at first start.
 const LEGACY_FML_MIRROR: &str = "https://files.prismlauncher.org/fmllibs";
 
@@ -587,6 +630,7 @@ fn legacy_fml_lib_names(jar: &Path, game_version: &str) -> Result<Vec<String>> {
             if text == "deobfuscation_data_" {
                 names.push(format!("deobfuscation_data_{game_version}.zip"));
             } else if (text.ends_with(".jar") || text.ends_with(".zip"))
+                && !text.starts_with('.')
                 && text
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))

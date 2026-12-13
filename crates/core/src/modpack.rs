@@ -17,7 +17,7 @@ use crate::loader::{self, LaunchTarget, Loader};
 use crate::progress::{self, Reporter};
 use crate::source::Source;
 use crate::util::safe_join;
-use crate::{Launcher, atlauncher, curseforge, ftb, modrinth, mods, technic};
+use crate::{Launcher, atlauncher, curseforge, ftb, modrinth, mods, mojang, technic};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -99,7 +99,14 @@ pub struct PackPlan {
     /// jar to start, relative to the server folder. The loader is then not
     /// installed.
     pub bundled_jar: Option<String>,
+    /// For packs older than Forge's installer: files to lay over the vanilla
+    /// server jar, in order (Forge first, usually). Each is also in `files`,
+    /// so it is downloaded with them. Paths are relative to the server.
+    pub jar_mods: Vec<String>,
 }
+
+/// The server jar Baleya builds from the vanilla jar and a pack's jar mods.
+const MERGED_JAR: &str = "minecraft_server_modded.jar";
 
 /// Where a modpack comes from.
 #[derive(Clone, Debug)]
@@ -147,6 +154,9 @@ pub async fn install(
     progress::step(reporter, "Looking up the modpack");
     let mut plan = plan(launcher, &request.source, reporter).await?;
     fetch_manual_from_modrinth(launcher, &mut plan).await;
+    if !plan.jar_mods.is_empty() {
+        plan.bundled_jar = Some(MERGED_JAR.into());
+    }
     let new = NewServer {
         name: request.name.clone().unwrap_or_else(|| plan.name.clone()),
         game_version: plan.game_version.clone(),
@@ -164,6 +174,16 @@ pub async fn install(
         for overrides in &plan.overrides {
             let (overrides, dir) = (overrides.clone(), dir.clone());
             tokio::task::spawn_blocking(move || extract(&overrides, &dir)).await??;
+        }
+        if !plan.jar_mods.is_empty() {
+            progress::step(reporter, "Adding Forge to the Minecraft server");
+            let detail = mojang::version_detail(launcher, &plan.game_version).await?;
+            let vanilla = dir.join(format!("minecraft_server.{}.jar", plan.game_version));
+            mojang::download_server_jar(launcher, &detail, &vanilla, reporter).await?;
+            let mods: Vec<PathBuf> = plan.jar_mods.iter().map(|p| dir.join(p)).collect();
+            let out = dir.join(MERGED_JAR);
+            tokio::task::spawn_blocking(move || loader::merge_jar_mods(&vanilla, &mods, &out))
+                .await??;
         }
         if let Some(jar) = &plan.bundled_jar {
             if !dir.join(jar).is_file() {
@@ -606,6 +626,7 @@ fn mrpack_plan(
         link,
         icon_url,
         bundled_jar: None,
+        jar_mods: Vec::new(),
     })
 }
 
