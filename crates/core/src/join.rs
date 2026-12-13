@@ -103,8 +103,8 @@ impl JoinError {
                  again."
                 .into(),
             JoinError::Offline => "Your friend's server is not online, or the share code \
-                 is wrong. Check that the server is running in Baleya. The code changes \
-                 each time the server starts, so ask for the current one."
+                 is wrong. If it just started, wait half a minute and try again. The code \
+                 changes each time the server starts, so ask for the current one."
                 .into(),
             JoinError::ServerNotAnswering => "Your friend's Baleya is online, but its \
                  Minecraft server did not answer. It may still be starting: try again \

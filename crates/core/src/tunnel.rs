@@ -162,6 +162,12 @@ async fn create_with_retries() -> Result<QuickTunnel> {
 }
 
 fn parse_reply(status: u16, body: &[u8]) -> Result<QuickTunnel> {
+    if status == 429 {
+        anyhow::bail!(
+            "Cloudflare is limiting new tunnels from this network; try again in a few minutes ({})",
+            String::from_utf8_lossy(&body[..body.len().min(200)]).trim()
+        );
+    }
     let reply: ApiReply = serde_json::from_slice(body).with_context(|| {
         format!(
             "Cloudflare answered {status}: {}",
@@ -177,11 +183,6 @@ fn parse_reply(status: u16, body: &[u8]) -> Result<QuickTunnel> {
                 .map(|e| e.message)
                 .collect::<Vec<_>>()
                 .join("; ");
-            if status == 429 {
-                anyhow::bail!(
-                    "Cloudflare is limiting new tunnels from this network; try again in a few minutes ({why})"
-                );
-            }
             anyhow::bail!("Cloudflare would not create a tunnel (status {status}): {why}");
         }
     };
@@ -286,6 +287,10 @@ mod tests {
     fn explains_a_refusal() {
         let body = br#"{"success":false,"result":null,"errors":[{"code":10000,"message":"Tunnelstore request failed"}]}"#;
         let error = parse_reply(429, body).unwrap_err().to_string();
+        assert!(error.contains("limiting new tunnels"), "{error}");
+        let error = parse_reply(429, b"error code: 1015")
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("limiting new tunnels"), "{error}");
         assert!(parse_reply(502, b"<html>bad gateway</html>").is_err());
     }
