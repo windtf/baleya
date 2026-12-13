@@ -237,6 +237,12 @@ crates/app    baleya: the GPUI desktop app
   Minecraft handshake, opens the tunnel over TLS with the same upgrade, and
   then copies bytes both ways. If it cannot, it answers in the client's own
   protocol, so Minecraft shows why.
+  Tested end to end on CI (`.github/workflows/tunnel.yml`): bytes through
+  a real tunnel on macOS, Linux and Windows, and real headless clients
+  ([mineflayer](https://github.com/PrismarineJS/mineflayer) for 1.8 and
+  later, [Minecraft Console Client](https://github.com/MCCTeam/Minecraft-Console-Client)
+  for 1.4 to 1.6) joining and chatting through a share code
+  (`tests/clients/tunnel_e2e.sh`).
 - `handshake`: reads the first packet of every Minecraft protocol: 1.7 and
   later, 1.3 to 1.6, 1.2.5 and the old server-list pings.
 - `stats`: CPU and memory of the server process, via

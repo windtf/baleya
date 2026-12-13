@@ -160,9 +160,12 @@ pub async fn start(
     let (tx, rx) = mpsc::unbounded_channel();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    // Servers before 1.7 log to stderr, newer ones to stdout; look for
+    // "Done" on both, and report it once.
+    let ready = Arc::new(AtomicBool::new(false));
     let readers = [
-        tokio::spawn(forward(stdout, tx.clone(), true)),
-        tokio::spawn(forward(stderr, tx.clone(), false)),
+        tokio::spawn(forward(stdout, tx.clone(), ready.clone())),
+        tokio::spawn(forward(stderr, tx.clone(), ready)),
     ];
 
     let (exited_tx, exited_rx) = watch::channel(false);
@@ -226,11 +229,10 @@ pub fn choose_port(dir: &std::path::Path) -> Result<u16> {
 async fn forward(
     stream: impl AsyncRead + Unpin,
     tx: mpsc::UnboundedSender<ServerEvent>,
-    detect_ready: bool,
+    ready_sent: Arc<AtomicBool>,
 ) {
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::new();
-    let mut ready_sent = false;
     loop {
         buf.clear();
         match reader.read_until(b'\n', &mut buf).await {
@@ -244,12 +246,11 @@ async fn forward(
         let line = String::from_utf8_lossy(&plain)
             .trim_end_matches(['\r', '\n'])
             .to_string();
-        let ready = detect_ready && !ready_sent && is_ready_line(&line);
+        let ready = is_ready_line(&line) && !ready_sent.swap(true, Ordering::Relaxed);
         if tx.send(ServerEvent::Output(line)).is_err() {
             break;
         }
         if ready {
-            ready_sent = true;
             let _ = tx.send(ServerEvent::Ready);
         }
     }

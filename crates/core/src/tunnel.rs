@@ -17,6 +17,7 @@ use libcfd::{
     websocket_accept,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -67,10 +68,15 @@ pub async fn open(
     let share_code = join::share_code(&tunnel_host);
 
     let on_event = Arc::new(on_event);
+    let connected = Arc::new(AtomicBool::new(false));
     let options = EdgeOptions {
         on_connected: Some({
             let on_event = on_event.clone();
-            Arc::new(move || on_event(TunnelEvent::Connected))
+            let connected = connected.clone();
+            Arc::new(move || {
+                connected.store(true, Ordering::Relaxed);
+                on_event(TunnelEvent::Connected)
+            })
         }),
         // HTTP/2 over TCP, not QUIC: Minecraft is TCP already, and many
         // networks block or throttle the UDP that QUIC needs.
@@ -84,9 +90,23 @@ pub async fn open(
         let shutdown = async {
             let _ = stopped.await;
         };
-        let result = EdgeConnector::new(options)
-            .run(Tunnel::quick(quick), origin, shutdown)
-            .await;
+        let connector = EdgeConnector::new(options);
+        let run = connector.run(Tunnel::quick(quick), origin, shutdown);
+        tokio::pin!(run);
+        // libcfd retries a refused edge connection forever. Some school and
+        // office networks block the port it needs, so give up after a while
+        // and say why; the user can retry.
+        let result = tokio::select! {
+            result = &mut run => result,
+            _ = tokio::time::sleep(CONNECT_TIMEOUT) => {
+                if connected.load(Ordering::Relaxed) {
+                    run.await
+                } else {
+                    on_event(TunnelEvent::Failed(NO_EDGE.into()));
+                    return;
+                }
+            }
+        };
         if let Err(error) = result {
             on_event(TunnelEvent::Failed(format!("{error:#}")));
         }
@@ -99,6 +119,10 @@ pub async fn open(
         task,
     })
 }
+
+/// How long Cloudflare's edge has to accept the tunnel before we give up.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const NO_EDGE: &str = "Could not reach Cloudflare; your network may block port 7844.";
 
 /// Where quick tunnels come from, and who we say we are. Cloudflare answers
 /// 429 to any agent but cloudflared, and libcfd sends its own crate version

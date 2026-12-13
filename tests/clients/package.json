@@ -1,0 +1,10 @@
+{
+  "name": "baleya-client-tests",
+  "private": true,
+  "description": "Real headless Minecraft clients joining Baleya servers through a share code.",
+  "type": "module",
+  "dependencies": {
+    "minecraft-protocol": "^1.66.0",
+    "mineflayer": "^4.39.1"
+  }
+}
