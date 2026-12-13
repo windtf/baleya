@@ -19,7 +19,15 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
             return ord;
         }
     }
-    a.len().cmp(&b.len())
+    // "1.0" vs "1.0.1": the longer one is newer, unless what follows is a
+    // pre-release tag ("1.0" vs "1.0-beta"), which is older.
+    let (shorter, longer, flip) = if a.len() < b.len() { (&a, &b, false) } else { (&b, &a, true) };
+    let ord = match longer.get(shorter.len()) {
+        None => Ordering::Equal,
+        Some(next) if next.parse::<u64>().is_ok() => Ordering::Less,
+        Some(_) => Ordering::Greater,
+    };
+    if flip { ord.reverse() } else { ord }
 }
 
 /// Joins a relative path from untrusted input (a modpack, an archive) onto
@@ -72,6 +80,9 @@ mod tests {
         assert_eq!(compare_versions("21.1.100", "21.1.99"), Ordering::Greater);
         assert_eq!(compare_versions("26.4.0.25-beta", "26.4.0.3-beta"), Ordering::Greater);
         assert_eq!(compare_versions("1.0", "1.0.1"), Ordering::Less);
+        assert_eq!(compare_versions("0.20.0-beta.9", "0.20.0"), Ordering::Less);
+        assert_eq!(compare_versions("0.20.0", "0.20.0-beta.9"), Ordering::Greater);
+        assert_eq!(compare_versions("0.29.2", "0.20.0-beta.9"), Ordering::Greater);
     }
 
     #[test]

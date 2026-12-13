@@ -180,14 +180,16 @@ async fn fabric_versions(launcher: &Launcher, game_version: &str) -> Result<Vec<
 async fn quilt_versions(launcher: &Launcher, game_version: &str) -> Result<Vec<LoaderVersion>> {
     let url = format!("https://meta.quiltmc.org/v3/versions/loader/{game_version}");
     let list: Vec<FabricLike> = launcher.http().json(&url).await.unwrap_or_default();
-    Ok(list
+    let mut versions: Vec<LoaderVersion> = list
         .into_iter()
         .map(|v| LoaderVersion {
             stable: !(v.loader.version.contains("beta") || v.loader.version.contains("pre")),
             id: v.loader.version,
             recommended: false,
         })
-        .collect())
+        .collect();
+    versions.sort_by(|a, b| compare_versions(&b.id, &a.id));
+    Ok(versions)
 }
 
 fn maven_versions(xml: &str) -> Vec<String> {
@@ -495,7 +497,11 @@ pub fn detect_forge_launch(dir: &Path) -> Result<LaunchTarget> {
 }
 
 fn args_from_script(script: &str) -> Option<Vec<String>> {
-    let line = script.lines().map(str::trim).find(|l| l.starts_with("java "))?;
+    // Newer installers write `exec java ...` in run.sh.
+    let line = script
+        .lines()
+        .map(|l| l.trim().trim_start_matches("exec ").trim_start())
+        .find(|l| l.starts_with("java "))?;
     let args: Vec<String> = line
         .split_whitespace()
         .skip(1)
@@ -597,6 +603,11 @@ mod tests {
         assert_eq!(
             args_from_script(bat).unwrap(),
             vec!["@libraries/net/neoforged/neoforge/21.1.1/win_args.txt"]
+        );
+        let exec = "#!/usr/bin/env sh\nexec java @user_jvm_args.txt @libraries/net/neoforged/neoforge/26.4.0.25-beta/unix_args.txt \"$@\"\n";
+        assert_eq!(
+            args_from_script(exec).unwrap(),
+            vec!["@libraries/net/neoforged/neoforge/26.4.0.25-beta/unix_args.txt"]
         );
         let shim = "java @user_jvm_args.txt -jar forge-1.20.4-49.0.1-shim.jar \"$@\"";
         assert_eq!(args_from_script(shim).unwrap(), vec!["-jar", "forge-1.20.4-49.0.1-shim.jar"]);

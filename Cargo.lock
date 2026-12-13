@@ -688,7 +688,12 @@ dependencies = [
 name = "baleya"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "baleya-core",
  "gpui-kit",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
