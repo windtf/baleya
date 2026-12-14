@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
+    # A tag such as v0.2.0 publishes a release (see the publish job).
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -18,8 +20,9 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   # Release builds compile everything a second time, with LTO. Do that only
-  # for main, or when asked.
-  RELEASE: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.release }}
+  # for main, for tags, or when asked.
+  RELEASE: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || inputs.release }}
+  TAGGED: ${{ startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   build:
@@ -86,12 +89,26 @@ jobs:
           curl -fsSLo linuxdeploy-plugin-appimage.AppImage https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage
           chmod 755 ./*
 
+      - name: Check the tag matches the version
+        if: env.TAGGED == 'true'
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "baleya") | .version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "The tag is $GITHUB_REF_NAME, but Cargo.toml says $version." >&2
+            exit 1
+          fi
+
       - name: Make installers
         if: env.RELEASE == 'true'
         env:
           BALEYA_CURSEFORGE_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
           # The AppImage tools are AppImages themselves; runners lack FUSE.
           APPIMAGE_EXTRACT_AND_RUN: 1
+          # Releases are signed so installed copies trust their updates.
+          # The key is a repository secret; see README.md, "Updates".
+          SIGN_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
+          SIGN_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
         shell: bash
         run: |
           case "${{ runner.os }}" in
@@ -99,6 +116,14 @@ jobs:
             macOS) formats=app,dmg ;;
             Linux) formats=deb,appimage ;;
           esac
+          if [ "$TAGGED" = true ]; then
+            if [ -z "$SIGN_KEY" ]; then
+              echo "A release needs the CARGO_PACKAGER_SIGN_PRIVATE_KEY secret." >&2
+              exit 1
+            fi
+            export CARGO_PACKAGER_SIGN_PRIVATE_KEY="$SIGN_KEY"
+            export CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD="$SIGN_PASSWORD"
+          fi
           cargo packager -p baleya --release -f "$formats"
 
       - name: Upload installers
@@ -111,6 +136,8 @@ jobs:
             target/packages/*.dmg
             target/packages/*.deb
             target/packages/*.AppImage
+            target/packages/*.app.tar.gz
+            target/packages/*.sig
           if-no-files-found: error
 
       - name: Upload app
@@ -125,3 +152,30 @@ jobs:
             target/release/baleya-cli.exe
             GUIDE.md
           if-no-files-found: ignore
+
+  # A tag publishes a GitHub release: the installers, their signatures, and
+  # latest.json, which installed copies read to find updates.
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: baleya-installer-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write latest.json
+        run: scripts/latest-json.sh dist "${GITHUB_REF_NAME#v}" > dist/latest.json
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/*
+          --title "Baleya ${GITHUB_REF_NAME#v}" --generate-notes

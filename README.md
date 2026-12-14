@@ -198,6 +198,41 @@ menu entry; uninstalling keeps servers and worlds. Release builds in CI
 so Windows SmartScreen and macOS Gatekeeper warn about them; the guide
 tells users how to get past the warning.
 
+### Updates
+
+Installed copies of Baleya update themselves. At launch, Baleya fetches
+`latest.json` from the newest GitHub release. If that names a newer version,
+a card in the sidebar offers **Update and restart**. Baleya downloads the
+update, stops any running servers (they save first), installs it and starts
+again. The code is in `crates/app/src/update.rs`; it uses
+[cargo-packager-updater](https://crates.io/crates/cargo-packager-updater).
+
+Only the copies that installers put in place update: the Windows installer's
+copy, Baleya.app on macOS, and the AppImage on Linux. The `.deb` does not,
+and neither does a build you run from `target`.
+
+Every update is signed. The public key is built into Baleya
+(`crates/app/assets/update-key.pub`), and Baleya refuses an update whose
+signature does not match. The private key and its password are repository
+secrets, `CARGO_PACKAGER_SIGN_PRIVATE_KEY` and
+`CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD`. Keep a copy of both somewhere
+safe: lose them, and copies already installed can never update again.
+
+To release a version:
+
+1. Raise `version` in the workspace `Cargo.toml`, and commit.
+2. Tag the commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+
+CI then builds and signs the installers on all three systems, writes
+`latest.json` (`scripts/latest-json.sh`) and publishes them as a GitHub
+release. From then on, installed copies offer the update. The macOS update
+is built for Apple silicon only.
+
+To test the updater without a release, serve a folder holding a signed file
+and a `latest.json` that names it, and run Baleya with
+`BALEYA_UPDATE_ENDPOINT=<url of latest.json>`. The ignored tests in
+`update.rs` do the same.
+
 ### Where files go
 
 | OS | Folder |
@@ -379,8 +414,8 @@ Suggested order, most useful first:
    friendlier.
 4. **Update mods and modpacks.** The data is stored (`project_id`, `version_id`),
    but there is no "update available" check yet.
-5. **Packaging**: a signed macOS `.app` and a Windows installer
-   (see GPUI Kit's packaging guide).
+5. **Code signing**: sign the Windows installer and notarize the macOS app,
+   so the systems stop warning about them. Updates are signed already.
 6. Realms:
    - **Test invites with two accounts.** Listing members works; sending an
      invite and joining as a member are untested.

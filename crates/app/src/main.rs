@@ -12,6 +12,7 @@ mod pages;
 mod prefs;
 mod runtime;
 mod state;
+mod update;
 mod widgets;
 mod workspace;
 
@@ -69,6 +70,7 @@ fn main() {
                     let mut state = state::AppState::new(launcher.clone());
                     state.start_join_proxy(cx);
                     state.init_account(cx);
+                    state.check_for_update(cx);
                     state
                 });
                 cx.new(|cx| workspace::Workspace::new(state, window, cx))

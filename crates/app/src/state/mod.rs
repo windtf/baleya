@@ -19,6 +19,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod realms;
+mod update;
+
+pub use update::UpdateState;
 pub use realms::{Auth, RealmStatus, RealmView};
 
 /// Console lines kept per server. Older lines are dropped; the full log is in
@@ -177,6 +180,8 @@ pub struct AppState {
     pub playing: Option<String>,
     /// Servers being uploaded as realms.
     pub uploading: std::collections::HashSet<String>,
+    /// A newer Baleya, if one was found.
+    pub update: UpdateState,
 }
 
 async fn futures_wait(handles: &[RunningServer]) {
@@ -211,6 +216,7 @@ impl AppState {
             polling: false,
             playing: None,
             uploading: Default::default(),
+            update: UpdateState::None,
         }
     }
 
@@ -774,6 +780,10 @@ impl AppState {
     /// Gives up on quitting. Servers already told to stop keep stopping.
     pub fn cancel_quit(&mut self, cx: &mut Context<Self>) {
         self.quitting = false;
+        // Not now: the update waits for the next click.
+        if let UpdateState::Ready(found, _) = &self.update {
+            self.update = UpdateState::Available(found.clone());
+        }
         cx.notify();
     }
 

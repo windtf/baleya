@@ -3,7 +3,7 @@
 
 use crate::appearance::Appearance;
 use crate::pages::{discover::DiscoverPage, server::ServerPage};
-use crate::state::{AppState, Page, RunStatus};
+use crate::state::{AppState, Page, RunStatus, UpdateState};
 use crate::widgets;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -39,9 +39,13 @@ impl Workspace {
                 window.push_notification((kind, message), cx);
             }
             this.sync_page(window, cx);
-            // Quitting, and the last server has exited: close, which quits.
-            let state = state.read(cx);
-            if state.quitting && state.live_servers().is_empty() {
+            // Quitting, and the last server has exited: close, which quits
+            // (after installing an update, if one is waiting).
+            let done = {
+                let state = state.read(cx);
+                state.quitting && state.live_servers().is_empty()
+            };
+            if done && state.update(cx, |s, cx| s.finish_quit(cx)) {
                 window.remove_window();
             }
             cx.notify();
@@ -122,6 +126,7 @@ impl Workspace {
     fn quit_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let live = self.state.read(cx).live_servers();
+        let updating = matches!(self.state.read(cx).update, UpdateState::Ready(..));
         let state = self.state.clone();
         let cancel_state = self.state.clone();
         div()
@@ -144,10 +149,18 @@ impl Workspace {
                     .bg(theme.background)
                     .shadow_lg()
                     .child(div().text_lg().font_semibold().child("Stopping servers…"))
-                    .child(div().text_sm().text_color(theme.muted_foreground).child(
-                        "Each server saves its world and stops. Baleya quits when \
-                                 they are done.",
-                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(if updating {
+                                "Each server saves its world and stops. Then Baleya \
+                                 updates and restarts."
+                            } else {
+                                "Each server saves its world and stops. Baleya quits \
+                                 when they are done."
+                            }),
+                    )
                     .child(
                         v_flex()
                             .gap_1()
@@ -263,10 +276,67 @@ impl Workspace {
                     v_flex()
                         .w_full()
                         .gap_3()
+                        .children(self.update_card(cx))
                         .child(self.jobs_panel(jobs, cx))
                         .children(self.account_row(cx)),
                 ),
             )
+    }
+
+    /// A newer Baleya: what it is, and a button to install it.
+    fn update_card(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let update = self.state.read(cx).update.clone();
+        let version = update.version()?.to_string();
+        let theme = cx.theme().clone();
+        let state = self.state.clone();
+        let button = |label: &'static str| {
+            Button::new("update")
+                .small()
+                .primary()
+                .label(label)
+                .tooltip("Running servers save and stop first.")
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.install_update(cx)))
+        };
+        let body: AnyElement = match &update {
+            UpdateState::None => return None,
+            UpdateState::Available(_) => button("Update and restart").into_any_element(),
+            UpdateState::Downloading(_, share) => {
+                Progress::new("update-progress")
+                    .value(share.map_or(0.0, |f| f * 100.0))
+                    .into_any_element()
+            }
+            UpdateState::Ready(..) => div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("Restarting…")
+                .into_any_element(),
+            UpdateState::Failed(_, error) => v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .line_clamp(3)
+                        .child(error.clone()),
+                )
+                .child(button("Try again"))
+                .into_any_element(),
+        };
+        let title = match &update {
+            UpdateState::Downloading(..) => format!("Downloading Baleya {version}"),
+            _ => format!("Baleya {version} is out"),
+        };
+        Some(
+            v_flex()
+                .w_full()
+                .gap_2()
+                .p_3()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .child(div().text_xs().font_medium().child(title))
+                .child(body),
+        )
     }
 
     /// Who is signed in, with Sign out.

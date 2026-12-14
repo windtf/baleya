@@ -39,6 +39,12 @@ fails: open **System Settings**, go to **Privacy & Security**, and click
 You don't need to install Java: Baleya downloads the right version for
 each Minecraft version by itself.
 
+Baleya keeps itself up to date. When a new version comes out, a box in
+the sidebar says so. Click **Update and restart**: Baleya stops your
+servers, which save their worlds first, installs the new version and opens
+again. If you installed the `.deb` on Linux, update it the way you
+installed it.
+
 ## Getting started
 
 1. **Open Baleya and sign in with Microsoft.** Use the same account you
