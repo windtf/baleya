@@ -38,7 +38,7 @@ pub enum HostEvent {
     Ready { port: u16 },
     /// Friends can join through this tunnel.
     Tunnel(String),
-    /// A snapshot was uploaded.
+    /// A snapshot was uploaded; `bytes` were sent.
     Saved { files: usize, bytes: u64 },
     /// Saving failed; Baleya tries again later.
     SaveFailed(String),
@@ -219,6 +219,7 @@ pub async fn publish(
             reporter,
         )
         .await
+        .map(|uploaded| uploaded.manifest)
     }
     .await;
     lock.release().await?;
@@ -505,7 +506,6 @@ impl Session {
             return Ok(None);
         }
         let files = staged.files.len();
-        let bytes = staged.new_bytes();
         match snapshot::upload(
             &self.realm.store,
             &self.lock,
@@ -517,8 +517,11 @@ impl Session {
         )
         .await
         {
-            Ok(_) => {
-                self.say(HostEvent::Saved { files, bytes });
+            Ok(uploaded) => {
+                self.say(HostEvent::Saved {
+                    files,
+                    bytes: uploaded.sent,
+                });
                 Ok(None)
             }
             Err(error) => {
@@ -544,7 +547,6 @@ impl Session {
                 return Ok(());
             }
             let files = staged.files.len();
-            let bytes = staged.new_bytes();
             match snapshot::upload(
                 &self.realm.store,
                 &self.lock,
@@ -556,8 +558,11 @@ impl Session {
             )
             .await
             {
-                Ok(_) => {
-                    self.say(HostEvent::Saved { files, bytes });
+                Ok(uploaded) => {
+                    self.say(HostEvent::Saved {
+                        files,
+                        bytes: uploaded.sent,
+                    });
                     return Ok(());
                 }
                 Err(error) => {

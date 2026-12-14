@@ -17,6 +17,13 @@
 //! uploaded: the manifest records its public link instead, and hosts download
 //! it from there. Everything else is uploaded, CurseForge files included.
 //!
+//! **Regions change a little at a time.** Region files are packed smaller
+//! (see [`crate::region`]). When one changes, only what changed in its
+//! chunks uploads, as a patch on the copy already stored; readers apply the
+//! patches in order. To make a patch, each computer keeps a packed copy of
+//! every region as it last synced it, in `.baleya/synced`. Once the patches add up to the size of the copy itself, the
+//! next save uploads the whole region again, so downloads stay small.
+//!
 //! **Not synced:** logs, crash reports, caches, the EULA (each host agrees
 //! to it on their own computer), and Baleya's own `.baleya` folder, where
 //! each computer keeps what it last synced.
@@ -39,7 +46,12 @@ pub const BLOBS: &str = "blobs";
 pub const LOCAL_DIR: &str = ".baleya";
 const STATE_FILE: &str = "sync.json";
 const STAGING: &str = "staging";
-const FORMAT: u32 = 1;
+/// Where each computer keeps packed copies of the regions it last synced.
+const SYNCED: &str = "synced";
+/// The newest manifest format this Baleya reads. Format 2 adds patches.
+const FORMAT: u32 = 2;
+/// The most patches on one region before it is stored whole again.
+const MAX_PATCHES: usize = 32;
 
 /// One upload or download, boxed so many can run side by side.
 type Job<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>;
@@ -69,6 +81,23 @@ pub struct FileEntry {
     /// How the blob is stored, when not as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<Encoding>,
+    /// For a packed region that was patched since: the file's hash when it
+    /// was last stored whole, which names the packed blob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// For a packed region: changes to apply to the packed blob, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<Patch>,
+    /// For a packed region: the packed blob's size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packed: Option<u64>,
+}
+
+/// Changed chunks of a region, in the blob `blobs/<sha256>.patch`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Patch {
+    pub sha256: String,
+    pub size: u64,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,9 +108,57 @@ pub enum Encoding {
 }
 
 impl FileEntry {
-    fn blob_path(&self) -> String {
-        blob_path(&self.sha256, self.encoding)
+    /// A file stored as it is.
+    fn plain(size: u64, sha256: String) -> FileEntry {
+        FileEntry {
+            size,
+            sha256,
+            url: None,
+            encoding: None,
+            base: None,
+            patches: Vec::new(),
+            packed: None,
+        }
     }
+
+    fn blob_path(&self) -> String {
+        blob_path(self.base.as_ref().unwrap_or(&self.sha256), self.encoding)
+    }
+
+    /// Every blob the file needs.
+    fn blob_paths(&self) -> Vec<String> {
+        let mut paths = vec![self.blob_path()];
+        paths.extend(self.patches.iter().map(|p| patch_path(&p.sha256)));
+        paths
+    }
+}
+
+fn patch_path(sha256: &str) -> String {
+    format!("{BLOBS}/{sha256}.patch")
+}
+
+/// A packed copy of a region as this computer last synced it, after the
+/// file's hash in the manifest. Without it, a changed region uploads whole.
+fn synced_path(dir: &Path, path: &str) -> PathBuf {
+    let name = hex::encode(&sha2::Sha256::digest(path.as_bytes())[..16]);
+    dir.join(LOCAL_DIR).join(SYNCED).join(name)
+}
+
+fn save_synced(dir: &Path, path: &str, sha256: &str, packed: &[u8]) -> Result<()> {
+    let target = synced_path(dir, path);
+    std::fs::create_dir_all(target.parent().unwrap_or(dir))?;
+    let tmp = target.with_extension("tmp");
+    let mut bytes = sha256.as_bytes().to_vec();
+    bytes.extend_from_slice(packed);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(tmp, target)?;
+    Ok(())
+}
+
+fn load_synced(dir: &Path, path: &str, sha256: &str) -> Option<region::Region> {
+    let bytes = std::fs::read(synced_path(dir, path)).ok()?;
+    let packed = bytes.strip_prefix(sha256.as_bytes())?;
+    region::Region::unpack(packed).ok()
 }
 
 fn blob_path(sha256: &str, encoding: Option<Encoding>) -> String {
@@ -376,15 +453,7 @@ fn stage_blocking(dir: &Path, state: &mut LocalState) -> Result<Staged> {
         if let Some(c) = cached
             && let Some(remote) = known.get(c.sha256.as_str())
         {
-            files.insert(
-                found.path.clone(),
-                FileEntry {
-                    size: c.size,
-                    sha256: c.sha256.clone(),
-                    url: remote.url.clone(),
-                    encoding: remote.encoding,
-                },
-            );
+            files.insert(found.path.clone(), (*remote).clone());
             cache.insert(found.path, c.clone());
             continue;
         }
@@ -395,27 +464,19 @@ fn stage_blocking(dir: &Path, state: &mut LocalState) -> Result<Staged> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e).with_context(|| format!("could not read {}", full.display())),
         };
-        let (url, encoding) = match known.get(hashes.sha256.as_str()) {
+        let entry = match known.get(hashes.sha256.as_str()) {
             Some(remote) => {
                 let _ = std::fs::remove_file(&tmp);
-                (remote.url.clone(), remote.encoding)
+                (*remote).clone()
             }
             None => {
                 let target = staging.join(&hashes.sha256);
                 std::fs::rename(&tmp, &target)?;
                 new.insert(hashes.sha256.clone(), (target, hashes.sha1.clone()));
-                (None, None)
+                FileEntry::plain(hashes.size, hashes.sha256.clone())
             }
         };
-        files.insert(
-            found.path.clone(),
-            FileEntry {
-                size: hashes.size,
-                sha256: hashes.sha256.clone(),
-                url,
-                encoding,
-            },
-        );
+        files.insert(found.path.clone(), entry);
         cache.insert(
             found.path,
             Cached {
@@ -471,7 +532,7 @@ pub async fn upload(
     staged: Staged,
     launcher: Option<&Launcher>,
     reporter: &Reporter,
-) -> Result<Manifest> {
+) -> Result<Uploaded> {
     let Staged {
         mut files,
         new,
@@ -496,87 +557,136 @@ pub async fn upload(
         }
     }
 
-    // Region files are packed smaller (see `region`).
-    let region_paths: HashSet<String> = files
+    // Region files are packed smaller, and patched when only some chunks
+    // changed (see `region`). Every region path is handled on its own, since
+    // what is already stored depends on the path.
+    let mut regions: Vec<(String, PathBuf, Option<FileEntry>)> = Vec::new();
+    let mut region_hashes = HashSet::new();
+    for (path, file) in &files {
+        let Some((copy, _)) = new.get(&file.sha256) else {
+            continue;
+        };
+        if !region::is_region_path(path) {
+            continue;
+        }
+        region_hashes.insert(file.sha256.clone());
+        let before = state
+            .remote
+            .as_ref()
+            .and_then(|m| m.files.get(path))
+            .filter(|f| f.encoding == Some(Encoding::Region) && f.patches.len() < MAX_PATCHES)
+            .cloned();
+        regions.push((path.clone(), copy.clone(), before));
+    }
+    let plain: Vec<(String, PathBuf)> = new
         .iter()
-        .filter(|(path, _)| region::is_region_path(path))
-        .map(|(_, f)| f.sha256.clone())
+        .filter(|(sha256, _)| !links.contains_key(*sha256) && !region_hashes.contains(*sha256))
+        .map(|(sha256, (path, _))| (sha256.clone(), path.clone()))
         .collect();
 
-    let uploads: Vec<(String, PathBuf, Option<Encoding>)> = new
-        .into_iter()
-        .filter(|(sha256, _)| !links.contains_key(sha256))
-        .map(|(sha256, (path, _))| {
-            let encoding = region_paths.contains(&sha256).then_some(Encoding::Region);
-            (sha256, path, encoding)
-        })
-        .collect();
-    let total: u64 = uploads
-        .iter()
-        .filter_map(|(_, p, _)| std::fs::metadata(p).ok())
-        .map(|m| m.len())
-        .sum();
+    let size_of = |path: &Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let total: u64 = plain.iter().map(|(_, p)| size_of(p)).sum::<u64>()
+        + regions.iter().map(|(_, p, _)| size_of(p)).sum::<u64>();
     let done = std::sync::atomic::AtomicU64::new(0);
-    let mut encodings: HashMap<String, Option<Encoding>> = HashMap::new();
-    let jobs: Vec<Job<'_, (String, Option<Encoding>)>> = uploads
-        .into_iter()
-        .map(
-            |(sha256, path, encoding)| -> Job<'_, (String, Option<Encoding>)> {
-                let done = &done;
-                Box::pin(async move {
-                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    let encoding = match encoding {
-                        Some(Encoding::Region) => {
-                            let packed = path.with_extension("region");
-                            let source = path.clone();
-                            let target = packed.clone();
-                            match tokio::task::spawn_blocking(move || {
-                                region::pack_file(&source, &target)
-                            })
-                            .await?
-                            {
-                                Ok(()) => {
-                                    store
-                                        .upload_new(
-                                            &blob_path(&sha256, Some(Encoding::Region)),
-                                            &packed,
-                                        )
-                                        .await?;
-                                    Some(Encoding::Region)
-                                }
-                                // Not a region file we understand: store it as it is.
-                                Err(error) => {
-                                    tracing::debug!("not packing a region file: {error:#}");
-                                    store.upload_new(&blob_path(&sha256, None), &path).await?;
-                                    None
-                                }
-                            }
-                        }
-                        None => {
-                            store.upload_new(&blob_path(&sha256, None), &path).await?;
-                            None
-                        }
+    let sent = std::sync::atomic::AtomicU64::new(0);
+    let finished = |size: u64, uploaded: u64| {
+        sent.fetch_add(uploaded, std::sync::atomic::Ordering::Relaxed);
+        let so_far = done.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
+        progress::fraction(reporter, "Uploading the realm", so_far, total);
+    };
+    let finished = &finished;
+
+    // A region's new entry, and its packed copy to keep once published.
+    type Stored = Option<(String, FileEntry, Option<Vec<u8>>)>;
+    let mut jobs: Vec<Job<'_, Stored>> = Vec::new();
+    for (sha256, path) in plain {
+        jobs.push(Box::pin(async move {
+            let size = size_of(&path);
+            store.upload_new(&blob_path(&sha256, None), &path).await?;
+            finished(size, size);
+            anyhow::Ok(None)
+        }));
+    }
+    for (path, copy, before) in regions {
+        let entry = files[&path].clone();
+        jobs.push(Box::pin(async move {
+            let size = size_of(&copy);
+            let (source, last, folder, name) = (
+                copy.clone(),
+                before.clone(),
+                dir.to_path_buf(),
+                path.clone(),
+            );
+            let work = tokio::task::spawn_blocking(move || {
+                let last = last.and_then(|f| {
+                    let region = load_synced(&folder, &name, &f.sha256)?;
+                    Some((f, region))
+                });
+                store_region(&source, last)
+            })
+            .await??;
+            let (stored, synced, uploaded) = match work {
+                RegionWork::Patch { bytes, synced } => {
+                    let Some(before) = before else {
+                        bail!("a patch with nothing to patch");
                     };
-                    let so_far = done.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
-                    progress::fraction(reporter, "Uploading the realm", so_far, total);
-                    anyhow::Ok((sha256, encoding))
-                })
-            },
-        )
-        .collect();
+                    let hash = hex::encode(sha2::Sha256::digest(&bytes));
+                    let file = copy.with_extension("patch");
+                    std::fs::write(&file, &bytes)?;
+                    store.upload_new(&patch_path(&hash), &file).await?;
+                    let mut patches = before.patches.clone();
+                    patches.push(Patch {
+                        sha256: hash,
+                        size: bytes.len() as u64,
+                    });
+                    let stored = FileEntry {
+                        encoding: Some(Encoding::Region),
+                        base: Some(before.base.clone().unwrap_or(before.sha256.clone())),
+                        patches,
+                        packed: before.packed,
+                        ..entry
+                    };
+                    (stored, Some(synced), bytes.len() as u64)
+                }
+                RegionWork::Whole { bytes } => {
+                    let file = copy.with_extension("region");
+                    std::fs::write(&file, &bytes)?;
+                    store
+                        .upload_new(&blob_path(&entry.sha256, Some(Encoding::Region)), &file)
+                        .await?;
+                    let stored = FileEntry {
+                        encoding: Some(Encoding::Region),
+                        packed: Some(bytes.len() as u64),
+                        ..entry
+                    };
+                    let sent = bytes.len() as u64;
+                    (stored, Some(bytes), sent)
+                }
+                // Not a region file we understand: store it as it is.
+                RegionWork::Plain => {
+                    store
+                        .upload_new(&blob_path(&entry.sha256, None), &copy)
+                        .await?;
+                    (entry, None, size)
+                }
+            };
+            finished(size, uploaded);
+            anyhow::Ok(Some((path, stored, synced)))
+        }));
+    }
+    let mut synced = Vec::new();
     let mut results = futures_util::stream::iter(jobs).buffer_unordered(PARALLEL);
     while let Some(result) = results.next().await {
-        let (sha256, encoding) = result?;
-        encodings.insert(sha256, encoding);
+        if let Some((path, entry, packed)) = result? {
+            synced.push((path.clone(), entry.sha256.clone(), packed));
+            files.insert(path, entry);
+        }
     }
     drop(results);
 
     for file in files.values_mut() {
         if let Some(url) = links.get(&file.sha256) {
             file.url = Some(url.clone());
-        }
-        if let Some(encoding) = encodings.get(&file.sha256) {
-            file.encoding = *encoding;
         }
     }
 
@@ -601,7 +711,11 @@ pub async fn upload(
     let manifest = loop {
         seq += 1;
         let manifest = Manifest {
-            format: FORMAT,
+            format: if files.values().any(|f| !f.patches.is_empty()) {
+                2
+            } else {
+                1
+            },
             generation,
             seq,
             by: lock.info().name.clone(),
@@ -618,8 +732,64 @@ pub async fn upload(
     };
     state.remote = Some(manifest.clone());
     state.save(dir)?;
+    for (path, sha256, packed) in synced {
+        match packed {
+            Some(packed) => save_synced(dir, &path, &sha256, &packed)?,
+            None => {
+                let _ = std::fs::remove_file(synced_path(dir, &path));
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&staging);
-    Ok(manifest)
+    Ok(Uploaded {
+        manifest,
+        sent: sent.into_inner(),
+    })
+}
+
+/// A published snapshot.
+pub struct Uploaded {
+    pub manifest: Manifest,
+    /// Bytes sent to the store.
+    pub sent: u64,
+}
+
+/// How to store one changed region.
+enum RegionWork {
+    /// What changed since the region was last synced, and the whole region
+    /// packed, to keep.
+    Patch { bytes: Vec<u8>, synced: Vec<u8> },
+    /// The whole region, packed.
+    Whole { bytes: Vec<u8> },
+    /// Not a region file: store it as it is.
+    Plain,
+}
+
+/// Packs the region file `copy`, or patches the stored copy `last` (with
+/// the region as it was then) when the patches stay smaller than the
+/// region itself.
+fn store_region(copy: &Path, last: Option<(FileEntry, region::Region)>) -> Result<RegionWork> {
+    let bytes = std::fs::read(copy)?;
+    let region = match region::Region::read(&bytes) {
+        Ok(region) => region,
+        Err(error) => {
+            tracing::debug!("not packing a region file: {error:#}");
+            return Ok(RegionWork::Plain);
+        }
+    };
+    if let Some((entry, old)) = last {
+        let (patch, _) = region.patch_from(&old)?;
+        let patched: u64 = entry.patches.iter().map(|p| p.size).sum();
+        if patched + patch.len() as u64 <= entry.packed.unwrap_or(0) {
+            return Ok(RegionWork::Patch {
+                bytes: patch,
+                synced: region.pack()?,
+            });
+        }
+    }
+    Ok(RegionWork::Whole {
+        bytes: region.pack()?,
+    })
 }
 
 /// Makes the server folder `dir` match the realm's newest snapshot:
@@ -696,9 +866,12 @@ pub async fn pull(
             let done = &done;
             Box::pin(async move {
                 let target = local_path(dir, &path)?;
-                fetch(store, http, &file, &target)
+                let synced = fetch(store, http, &file, &target)
                     .await
                     .with_context(|| format!("could not download {path}"))?;
+                if let Some(packed) = synced {
+                    save_synced(dir, &path, &file.sha256, &packed)?;
+                }
                 let so_far =
                     done.fetch_add(file.size, std::sync::atomic::Ordering::Relaxed) + file.size;
                 progress::fraction(reporter, "Downloading the realm", so_far, total);
@@ -731,20 +904,21 @@ pub async fn pull(
     Ok(Some(manifest))
 }
 
-/// Downloads one file to `target` and checks its hash.
+/// Downloads one file to `target` and checks its hash. For a region,
+/// returns it packed, to keep as the copy last synced.
 async fn fetch(
     store: &SharedStore,
     http: Option<&crate::http::Http>,
     file: &FileEntry,
     target: &Path,
-) -> Result<()> {
+) -> Result<Option<Vec<u8>>> {
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     if let (Some(url), Some(http)) = (&file.url, http) {
         let hash = crate::http::Hash::Sha256(file.sha256.clone());
         match http.download(url, target, Some(&hash), &|_, _| {}).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(None),
             Err(error) => {
                 // Gone from Modrinth? Use an uploaded copy if there is one.
                 if store.stat(&blob_path(&file.sha256, None)).await?.is_none() {
@@ -758,6 +932,7 @@ async fn fetch(
     let mut tmp = target.as_os_str().to_owned();
     tmp.push(".part");
     let tmp = PathBuf::from(tmp);
+    let mut synced = None;
     match file.encoding {
         None => store.download(&file.blob_path(), &tmp).await?,
         Some(Encoding::Region) => {
@@ -765,11 +940,35 @@ async fn fetch(
             packed.push(".packed.part");
             let packed = PathBuf::from(packed);
             store.download(&file.blob_path(), &packed).await?;
+            let mut patches = Vec::new();
+            for patch in &file.patches {
+                let path = patch_path(&patch.sha256);
+                let bytes = store
+                    .read(&path)
+                    .await?
+                    .with_context(|| format!("{path} is missing"))?;
+                if hex::encode(sha2::Sha256::digest(&bytes)) != patch.sha256 {
+                    bail!("{path} arrived damaged (hash mismatch)");
+                }
+                patches.push(bytes);
+            }
             let (from, to) = (packed.clone(), tmp.clone());
-            let unpacked =
-                tokio::task::spawn_blocking(move || region::unpack_file(&from, &to)).await?;
+            let unpacked = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                let bytes = std::fs::read(&from)?;
+                let mut region = region::Region::unpack(&bytes)?;
+                for patch in &patches {
+                    region.apply(patch)?;
+                }
+                std::fs::write(&to, region.write()?)?;
+                if patches.is_empty() {
+                    Ok(bytes)
+                } else {
+                    region.pack()
+                }
+            })
+            .await?;
             let _ = std::fs::remove_file(&packed);
-            unpacked?;
+            synced = Some(unpacked?);
         }
     }
     // A packed region comes back with the same chunks but maybe not the
@@ -783,7 +982,7 @@ async fn fetch(
         }
     }
     tokio::fs::rename(&tmp, target).await?;
-    Ok(())
+    Ok(synced)
 }
 
 /// Deletes old snapshots, keeping the newest `keep`, and blobs no remaining
@@ -811,7 +1010,9 @@ pub async fn prune(store: &SharedStore, keep: usize) -> Result<()> {
         };
         let manifest: Manifest = serde_json::from_slice(&bytes)?;
         for file in manifest.files.values() {
-            used.insert(file.blob_path().trim_start_matches("blobs/").to_string());
+            for path in file.blob_paths() {
+                used.insert(path.trim_start_matches("blobs/").to_string());
+            }
         }
     }
     let young = store.now() - jiff::SignedDuration::from_secs(3600);
@@ -905,7 +1106,7 @@ mod tests {
         let first = upload(&store, &lock, a.path(), &mut state, staged, None, &quiet)
             .await
             .unwrap();
-        assert_eq!(first.name(), "000001-00000001.json");
+        assert_eq!(first.manifest.name(), "000001-00000001.json");
         assert!(!changed_since(a.path(), &state));
 
         // Nothing changed: nothing new to upload.
@@ -981,5 +1182,87 @@ mod tests {
             std::fs::read_to_string(c.path().join("world/level.dat")).unwrap(),
             "level 2"
         );
+    }
+    #[tokio::test]
+    async fn a_changed_region_uploads_only_its_changed_chunks() {
+        use crate::region::{Region, tests::sample_changed};
+        let remote = tempfile::tempdir().unwrap();
+        let store: SharedStore = Arc::new(LocalStore::new(remote.path()));
+        let quiet = progress::silent();
+        let path = "world/region/r.0.0.mca";
+        let same = |dir: &Path, want: &[u8]| {
+            let have = std::fs::read(dir.join(path)).unwrap();
+            assert_eq!(Region::read(&have).unwrap(), Region::read(want).unwrap());
+        };
+
+        // A stores the region whole.
+        let a = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(a.path().join("world/region")).unwrap();
+        std::fs::write(a.path().join(path), crate::region::tests::sample()).unwrap();
+        let lock = host(&store, "a").await;
+        let mut state = LocalState::load(a.path());
+        let staged = stage(a.path(), &mut state).await.unwrap();
+        let first = upload(&store, &lock, a.path(), &mut state, staged, None, &quiet)
+            .await
+            .unwrap();
+        let whole = first.manifest.files[path].clone();
+        assert!(whole.patches.is_empty());
+        assert_eq!(whole.packed, Some(first.sent));
+        assert_eq!(first.manifest.format, 1);
+
+        // One chunk changes: only a patch goes up.
+        std::fs::write(a.path().join(path), sample_changed(1)).unwrap();
+        let staged = stage(a.path(), &mut state).await.unwrap();
+        let second = upload(&store, &lock, a.path(), &mut state, staged, None, &quiet)
+            .await
+            .unwrap();
+        let patched = &second.manifest.files[path];
+        assert_eq!(patched.base.as_ref(), Some(&whole.sha256));
+        assert_eq!(patched.patches.len(), 1);
+        assert!(
+            second.sent < first.sent,
+            "{} vs {}",
+            second.sent,
+            first.sent
+        );
+        assert_eq!(second.manifest.format, 2);
+        lock.release().await.unwrap();
+
+        // B gets the patched region, then patches it again.
+        let b = tempfile::tempdir().unwrap();
+        let lock = host(&store, "b").await;
+        pull(&store, b.path(), None, &quiet).await.unwrap();
+        same(b.path(), &sample_changed(1));
+        std::fs::write(b.path().join(path), sample_changed(2)).unwrap();
+        let mut state = LocalState::load(b.path());
+        let staged = stage(b.path(), &mut state).await.unwrap();
+        let third = upload(&store, &lock, b.path(), &mut state, staged, None, &quiet)
+            .await
+            .unwrap();
+        assert_eq!(third.manifest.files[path].patches.len(), 2);
+
+        // Pruning keeps the base and both patches.
+        prune(&store, 1).await.unwrap();
+        let c = tempfile::tempdir().unwrap();
+        pull(&store, c.path(), None, &quiet).await.unwrap();
+        same(c.path(), &sample_changed(2));
+
+        // Patches as big as the region itself: store it whole again.
+        let big = FileEntry {
+            packed: Some(0),
+            ..third.manifest.files[path].clone()
+        };
+        let old = Region::read(&sample_changed(2)).unwrap();
+        let copy = c.path().join(path);
+        assert!(matches!(
+            store_region(&copy, Some((big, old.clone()))).unwrap(),
+            RegionWork::Whole { .. }
+        ));
+        std::fs::write(&copy, sample_changed(3)).unwrap();
+        let small = third.manifest.files[path].clone();
+        assert!(matches!(
+            store_region(&copy, Some((small, old))).unwrap(),
+            RegionWork::Patch { .. }
+        ));
     }
 }

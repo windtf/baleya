@@ -223,7 +223,7 @@ pub async fn realm(launcher: &Launcher, action: RealmAction) -> Result<()> {
                             }
                             HostEvent::Tunnel(host) => eprintln!(">> friends can join through {host}"),
                             HostEvent::Saved { files, bytes } => {
-                                eprintln!(">> saved ({files} files, {} KB new)", bytes / 1000)
+                                eprintln!(">> saved ({files} files, {} KB sent)", bytes / 1000)
                             }
                             HostEvent::SaveFailed(error) => eprintln!(">> could not save: {error}"),
                             HostEvent::Lost(by) => eprintln!(">> {} took over hosting", by.name),
