@@ -4,7 +4,7 @@ Baleya runs Minecraft servers on your own computer and keeps each world in
 your OneDrive, so that any friend you invite can play in it, or run it when
 you can't. Nobody rents a server, and nobody has to leave their computer on.
 
-## The one idea to grasp: a realm
+## Realms
 
 A realm is a Minecraft world plus everything its server needs: the version,
 the mods, the settings. It lives in OneDrive, not on any one computer.
@@ -23,15 +23,16 @@ which is what keeps the world from splitting into two versions.
 
 ## Getting started
 
-1. **Install Java? No need.** Baleya downloads the right Java for each
-   Minecraft version by itself.
-2. **Open Baleya and sign in with Microsoft.** Use the same account you
+1. **Open Baleya and sign in with Microsoft.** Use the same account you
    play Minecraft with. Every Microsoft account comes with 5 GB of OneDrive
    storage, which holds many worlds.
-3. **Allow access to your OneDrive files.** Microsoft will ask whether
+2. **Allow access to your OneDrive files.** Microsoft will ask whether
    Baleya may read and write your files. Baleya needs this to open realms
    that friends share with you, which sit in *their* OneDrive. It touches
    only its own folder, `Apps/Baleya`, and the realms shared with you.
+
+You don't need to install Java: Baleya downloads the right version for
+each Minecraft version by itself.
 
 If your computer has no browser, click **No browser? Sign in with a code
 instead**. Baleya shows a short code; type it into
@@ -143,7 +144,7 @@ Click a realm card to open its server page. It has up to three tabs.
 While you host, the page also shows who is online, how long the server has
 been running, and how much of your computer it uses.
 
-## What takes up space in your OneDrive
+## Storage
 
 Each realm is a folder under `Apps/Baleya`. Baleya keeps it small in three
 ways:
@@ -158,7 +159,7 @@ ways:
 
 Baleya also keeps the last ten saves and deletes older ones.
 
-## When something goes wrong
+## Troubleshooting
 
 **Minecraft says "Nobody is hosting".** Nobody is running the realm right
 now. Click **Host** in Baleya.
@@ -181,7 +182,7 @@ loader and the same mods as the realm. The **Mods** tab lists them.
 **Saving fails.** Baleya tries again by itself. If it keeps failing, check
 your internet connection and that your OneDrive isn't full.
 
-## For people who like the command line
+## Command line
 
 Everything above also works from a terminal with `baleya-cli`. For example,
 `baleya-cli realm list` lists your realms and `baleya-cli realm host "My
