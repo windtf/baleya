@@ -285,16 +285,16 @@ impl AppState {
             None => RealmStatus::Unknown,
             Some(Holder::Nobody { .. }) => RealmStatus::Nobody,
             Some(Holder::Host { lock, heartbeat }) => {
-                let me = self.profile().map(|p| p.id.as_str());
-                let name = if me.is_some_and(|me| lock.account.eq_ignore_ascii_case(me)) {
+                let name = if self.profile().is_some_and(|me| me.id == lock.account) {
                     "You (on another computer)".to_string()
                 } else {
                     lock.name.clone()
                 };
-                match heartbeat.as_ref().map(|h| h.state) {
+                match heartbeat.as_ref().map(|h| &h.state) {
                     Some(HostState::Saving) => RealmStatus::Saving(name),
-                    Some(HostState::Running) => RealmStatus::Hosted(name),
-                    _ => RealmStatus::Starting(name),
+                    Some(HostState::Running { .. }) => RealmStatus::Hosted(name),
+                    Some(HostState::Released) => RealmStatus::Nobody,
+                    Some(HostState::Starting) | None => RealmStatus::Starting(name),
                 }
             }
         }
@@ -616,13 +616,11 @@ impl AppState {
         self.drive.as_ref()
     }
 
-    /// Deletes one of your realms from OneDrive. Its server folder here stays,
-    /// as a server on this computer only.
     /// Adds a friend's realm from the code they sent. `done` hears the
     /// error, if any, to show in the dialog.
     pub fn join_realm(
         &mut self,
-        code: String,
+        code: realm::RealmCode,
         cx: &mut Context<Self>,
         done: impl FnOnce(Option<SharedString>, &mut App) + 'static,
     ) {
@@ -639,7 +637,7 @@ impl AppState {
                         this.refresh_realms(cx);
                         None
                     }
-                    Err(error) => Some(format!("{error:#}").into()),
+                    Err(error) => Some(crate::format::sentence(&format!("{error:#}")).into()),
                 };
                 done(error, cx);
             });
@@ -647,6 +645,8 @@ impl AppState {
         .detach();
     }
 
+    /// Deletes one of your realms from OneDrive. Its server folder here stays,
+    /// as a server on this computer only.
     pub fn delete_realm(&mut self, key: &str, cx: &mut Context<Self>) {
         let (Some(drive), Some(view)) = (self.drive.clone(), self.realm(key).cloned()) else {
             return;

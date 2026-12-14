@@ -114,7 +114,9 @@ impl Render for MembersForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let busy = self.busy;
-        let code = realm::code(&self.realm).ok();
+        let code = realm::RealmCode::of(&self.realm)
+            .ok()
+            .map(|code| code.to_string());
         let list: AnyElement = match &self.members {
             None => div()
                 .text_sm()

@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// Compares version strings piece by piece, numbers as numbers.
 /// `1.21.10` sorts after `1.21.9`; `21.1.100` after `21.1.99`.
@@ -33,23 +33,61 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     if flip { ord.reverse() } else { ord }
 }
 
-/// Joins a relative path from untrusted input (a modpack, an archive) onto
-/// `base`, refusing absolute paths and `..` so nothing escapes `base`.
-pub fn safe_join(base: &Path, relative: &str) -> Option<PathBuf> {
-    let relative = Path::new(relative);
-    let mut out = base.to_path_buf();
-    let mut depth = 0;
-    for component in relative.components() {
-        match component {
-            Component::Normal(part) => {
-                out.push(part);
-                depth += 1;
+/// A path inside a folder, from input Baleya does not trust (a modpack, an
+/// archive, a realm someone else saved). It is relative, not empty, and has
+/// no `..`, drive letter or other way out, on any system; so a `RelPath`
+/// joined onto a folder always stays inside it. Kept with `/` separators.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
+pub struct RelPath(String);
+
+impl RelPath {
+    /// Checks `path`. `\` counts as a separator too, since Windows reads
+    /// it as one.
+    pub fn new(path: &str) -> Option<Self> {
+        let mut parts = Vec::new();
+        for part in path.split(['/', '\\']) {
+            match part {
+                "" | "." => {}
+                ".." => return None,
+                _ if part.contains(':') => return None,
+                _ => parts.push(part),
             }
-            Component::CurDir => {}
-            _ => return None,
         }
+        if parts.is_empty() || path.starts_with(['/', '\\']) {
+            return None;
+        }
+        Some(Self(parts.join("/")))
     }
-    (depth > 0).then_some(out)
+
+    /// Like [`RelPath::new`], with an error that names the path.
+    pub fn parse(path: &str) -> anyhow::Result<Self> {
+        Self::new(path).ok_or_else(|| anyhow::anyhow!("unsafe path: {path}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// This path inside `base`.
+    pub fn under(&self, base: &Path) -> PathBuf {
+        let mut out = base.to_path_buf();
+        out.extend(self.0.split('/'));
+        out
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RelPath {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let path = String::deserialize(deserializer)?;
+        Self::parse(&path).map_err(serde::de::Error::custom)
+    }
+}
+
+impl std::fmt::Display for RelPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Turns a display name into a folder name: lowercase ASCII, digits and dashes.
@@ -109,15 +147,24 @@ mod tests {
     }
 
     #[test]
-    fn safe_join_rejects_escapes() {
-        let base = Path::new("/srv");
-        assert_eq!(
-            safe_join(base, "mods/a.jar"),
-            Some(PathBuf::from("/srv/mods/a.jar"))
-        );
-        assert_eq!(safe_join(base, "../etc/passwd"), None);
-        assert_eq!(safe_join(base, "/etc/passwd"), None);
-        assert_eq!(safe_join(base, ""), None);
+    fn a_rel_path_cannot_leave_its_folder() {
+        let inside = |p: &str| RelPath::new(p).map(|r| r.as_str().to_string());
+        assert_eq!(inside("mods/a.jar").as_deref(), Some("mods/a.jar"));
+        assert_eq!(inside("./mods//a.jar").as_deref(), Some("mods/a.jar"));
+        assert_eq!(inside("config\\x.toml").as_deref(), Some("config/x.toml"));
+        for escape in [
+            "../etc/passwd",
+            "mods/../../x",
+            "..\\x",
+            "/etc/passwd",
+            "\\x",
+            "C:x",
+            "C:\\x",
+            "",
+            ".",
+        ] {
+            assert_eq!(inside(escape), None, "{escape}");
+        }
     }
 
     #[test]

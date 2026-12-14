@@ -7,7 +7,6 @@
 //! same contents under any name (browsers add " (1)" and the like).
 
 use crate::instance::ManualDownload;
-use crate::util::safe_join;
 use anyhow::{Context, Result};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
@@ -50,8 +49,7 @@ pub fn collect(
         let Some(found) = find(item, &files) else {
             continue;
         };
-        let dest = safe_join(server_dir, &item.path)
-            .with_context(|| format!("unsafe path {}", item.path))?;
+        let dest = item.path.under(server_dir);
         move_file(&found, &dest)
             .with_context(|| format!("could not move {} into the server", found.display()))?;
         tracing::info!("moved {} to {}", found.display(), dest.display());
@@ -162,7 +160,7 @@ mod tests {
             title: name.into(),
             file_name: name.into(),
             page_url: "https://example.com".into(),
-            path: format!("mods/{name}"),
+            path: crate::util::RelPath::parse(&format!("mods/{name}")).unwrap(),
             sha1: sha1.map(str::to_string),
         }
     }

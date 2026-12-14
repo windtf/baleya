@@ -18,6 +18,7 @@ pub mod host;
 pub mod hostlock;
 pub mod http;
 pub mod icons;
+pub mod ids;
 pub mod instance;
 pub mod java;
 pub mod join;

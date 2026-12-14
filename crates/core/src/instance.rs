@@ -78,8 +78,8 @@ pub struct ManualDownload {
     pub file_name: String,
     /// Where to download it.
     pub page_url: String,
-    /// Where it goes, relative to the server folder (`mods/x.jar`).
-    pub path: String,
+    /// Where it goes in the server folder (`mods/x.jar`).
+    pub path: crate::util::RelPath,
     /// Used to find the same file elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha1: Option<String>,
@@ -88,7 +88,7 @@ pub struct ManualDownload {
 impl ManualDownload {
     /// True once the file is in place (enabled or disabled).
     pub fn is_done(&self, server_dir: &std::path::Path) -> bool {
-        let path = server_dir.join(&self.path);
+        let path = self.path.under(server_dir);
         let mut disabled = path.clone().into_os_string();
         disabled.push(".disabled");
         path.exists() || std::path::Path::new(&disabled).exists()

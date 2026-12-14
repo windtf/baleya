@@ -38,7 +38,7 @@ const BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Profile {
     /// Microsoft's stable ID for the account.
-    pub id: String,
+    pub id: crate::ids::AccountId,
     pub name: String,
     pub email: Option<String>,
 }
@@ -283,7 +283,7 @@ async fn finish(dirs: &Dirs, http: reqwest::Client, tokens: Tokens) -> Result<Ac
                 .filter(|n| !n.trim().is_empty())
                 .or_else(|| email.clone())
                 .unwrap_or_else(|| "Player".into()),
-            id: me.id,
+            id: crate::ids::AccountId::new(&me.id),
             email,
         },
         tokens,
@@ -516,7 +516,7 @@ mod tests {
         let dirs = Dirs::new(dir.path());
         let saved = Saved {
             profile: Profile {
-                id: "1".into(),
+                id: crate::ids::AccountId::new("1"),
                 name: "Alex".into(),
                 email: None,
             },

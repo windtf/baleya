@@ -259,13 +259,11 @@ async fn realm_host(
         .map_err(|e| JoinError::Unexpected(format!("{e:#}")))?;
     match holder {
         Holder::Nobody { .. } => Err(JoinError::NobodyHosting(realm.to_string())),
-        Holder::Host { lock, heartbeat } => match heartbeat {
-            Some(beat) if beat.state == HostState::Saving => Err(JoinError::Saving(lock.name)),
-            Some(beat) => match beat.tunnel {
-                Some(tunnel) => Ok((tunnel, Some(lock.name))),
-                None => Err(JoinError::Starting(lock.name)),
-            },
-            None => Err(JoinError::Starting(lock.name)),
+        Holder::Host { lock, heartbeat } => match heartbeat.map(|beat| beat.state) {
+            Some(HostState::Running { tunnel }) => Ok((tunnel, Some(lock.name))),
+            Some(HostState::Saving) => Err(JoinError::Saving(lock.name)),
+            Some(HostState::Released) => Err(JoinError::NobodyHosting(realm.to_string())),
+            Some(HostState::Starting) | None => Err(JoinError::Starting(lock.name)),
         },
     }
 }
@@ -585,7 +583,7 @@ mod tests {
         assert!(first.starts_with("Nobody is hosting Island"), "{first}");
 
         let me = hostlock::Me {
-            account: "a".into(),
+            account: crate::ids::AccountId::new("a"),
             name: "Alex".into(),
             machine: "m".into(),
         };
@@ -596,9 +594,11 @@ mod tests {
             panic!("free");
         };
         assert!(message(realm_host("Island", &store).await).starts_with("Alex is starting"));
-        lock.set_tunnel(Some("big-red-fox.trycloudflare.com".into()))
-            .await
-            .unwrap();
+        lock.set_state(HostState::Running {
+            tunnel: "big-red-fox.trycloudflare.com".into(),
+        })
+        .await
+        .unwrap();
         assert_eq!(
             message(realm_host("Island", &store).await),
             "big-red-fox.trycloudflare.com"

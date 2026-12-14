@@ -314,8 +314,7 @@ async fn install_modrinth(
             })?;
 
         let message = format!("Downloading {}", project.title);
-        let dest = crate::util::safe_join(&mods_dir, &file.filename)
-            .with_context(|| format!("unsafe file name {}", file.filename))?;
+        let dest = crate::util::RelPath::parse(&file.filename)?.under(&mods_dir);
         launcher
             .http()
             .download(

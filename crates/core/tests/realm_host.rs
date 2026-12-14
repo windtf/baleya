@@ -14,7 +14,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 fn me(machine: &str) -> Me {
     Me {
-        account: machine.into(),
+        account: baleya_core::ids::AccountId::new(machine),
         name: machine.into(),
         machine: machine.into(),
     }

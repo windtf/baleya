@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use baleya_core::Launcher;
 use baleya_core::account::Account;
 use baleya_core::host::{self, HostEvent, HostOptions, Start};
-use baleya_core::hostlock::{self, Holder, Me, Timing};
+use baleya_core::hostlock::{self, Holder, HostState, Me, Timing};
 use baleya_core::join::{self, Destination, JoinTarget};
 use baleya_core::onedrive::Drive;
 use baleya_core::paths::Dirs;
@@ -75,7 +75,7 @@ pub enum RealmAction {
     /// Print a realm's code, for friends you invited (owner only).
     Code { realm: String },
     /// Add a friend's realm, with the code they sent you.
-    Join { code: String },
+    Join { code: realm::RealmCode },
     /// Who is in a realm (owner only).
     Members {
         realm: String,
@@ -275,14 +275,14 @@ pub async fn realm(launcher: &Launcher, action: RealmAction) -> Result<()> {
             let found = realm::find(&drive, &realm).await?;
             realm::invite(&drive, &found, &email).await?;
             println!("invited {email}; OneDrive emails them the realm's code");
-            println!("code: {}", realm::code(&found)?);
+            println!("code: {}", realm::RealmCode::of(&found)?);
         }
         RealmAction::Code { realm } => {
             let found = realm::find(&drive, &realm).await?;
             if !found.mine {
                 bail!("only the realm's owner hands out its code");
             }
-            println!("{}", realm::code(&found)?);
+            println!("{}", realm::RealmCode::of(&found)?);
         }
         RealmAction::Join { code } => {
             let joined = realm::join(&drive, &code).await?;
@@ -360,16 +360,16 @@ fn print_holder(holder: &Holder) {
             )
         }
         Holder::Host { lock, heartbeat } => {
-            let state = heartbeat.as_ref().map_or("starting".into(), |h| {
-                format!("{:?}", h.state).to_lowercase()
-            });
+            let state = match heartbeat.as_ref().map(|h| &h.state) {
+                Some(HostState::Running { tunnel }) => format!("running, tunnel {tunnel}"),
+                Some(HostState::Saving) => "saving".into(),
+                Some(HostState::Released) => "released".into(),
+                Some(HostState::Starting) | None => "starting".into(),
+            };
             println!(
                 "{} is hosting ({state}, lock {})",
                 lock.name, lock.generation
             );
-            if let Some(tunnel) = heartbeat.as_ref().and_then(|h| h.tunnel.as_ref()) {
-                println!("tunnel: {tunnel}");
-            }
         }
     }
 }

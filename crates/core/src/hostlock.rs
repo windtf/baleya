@@ -17,6 +17,7 @@
 //! been refreshed for two minutes. Age is measured on OneDrive's clock, not
 //! the players' computers' clocks.
 
+use crate::ids::{AccountId, Generation};
 use crate::store::{Entry, SharedStore};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -48,8 +49,7 @@ impl Default for Timing {
 /// Who is asking to host: the signed-in account and this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Me {
-    /// The Microsoft account's ID.
-    pub account: String,
+    pub account: AccountId,
     /// The name shown to other players.
     pub name: String,
     /// This Baleya install; see [`machine_id`].
@@ -59,9 +59,8 @@ pub struct Me {
 /// Who took a lock. Written once, when the lock is taken.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LockInfo {
-    pub generation: u64,
-    /// The Microsoft account's ID.
-    pub account: String,
+    pub generation: Generation,
+    pub account: AccountId,
     /// The name shown to other players.
     pub name: String,
     /// One per Baleya install, so a host that crashed can take its own lock
@@ -69,26 +68,78 @@ pub struct LockInfo {
     pub machine: String,
 }
 
-/// What the host is doing.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+/// What the host is doing. A realm is running only with a tunnel, since
+/// without one nobody else could join it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostState {
-    /// Downloading the realm and starting the server.
+    /// Downloading the realm, starting the server, or waiting for the
+    /// tunnel.
     Starting,
-    Running,
+    /// Friends join through `tunnel`.
+    Running { tunnel: String },
     /// Stopped; uploading the world before letting go.
     Saving,
+    /// Done; anyone may host now.
+    Released,
 }
 
 /// Written by the host every few seconds.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "WireHeartbeat", from = "WireHeartbeat")]
 pub struct Heartbeat {
-    pub generation: u64,
+    pub generation: Generation,
     pub state: HostState,
-    /// The Cloudflare tunnel players join through, once it is up.
-    pub tunnel: Option<String>,
-    /// The host is done; anyone may host now.
-    pub released: bool,
+}
+
+/// A heartbeat as stored, the same since Baleya 0.2.0. Its four fields
+/// allow mixes that mean nothing ("running" with no tunnel, "released" yet
+/// running); reading one turns it into the closest [`HostState`].
+#[derive(Serialize, Deserialize)]
+struct WireHeartbeat {
+    generation: Generation,
+    state: WireState,
+    tunnel: Option<String>,
+    released: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WireState {
+    Starting,
+    Running,
+    Saving,
+}
+
+impl From<Heartbeat> for WireHeartbeat {
+    fn from(beat: Heartbeat) -> Self {
+        let (state, tunnel, released) = match beat.state {
+            HostState::Starting => (WireState::Starting, None, false),
+            HostState::Running { tunnel } => (WireState::Running, Some(tunnel), false),
+            HostState::Saving => (WireState::Saving, None, false),
+            HostState::Released => (WireState::Saving, None, true),
+        };
+        Self {
+            generation: beat.generation,
+            state,
+            tunnel,
+            released,
+        }
+    }
+}
+
+impl From<WireHeartbeat> for Heartbeat {
+    fn from(wire: WireHeartbeat) -> Self {
+        let state = match (wire.released, wire.state, wire.tunnel) {
+            (true, ..) => HostState::Released,
+            (false, WireState::Running, Some(tunnel)) => HostState::Running { tunnel },
+            (false, WireState::Saving, _) => HostState::Saving,
+            (false, _, _) => HostState::Starting,
+        };
+        Self {
+            generation: wire.generation,
+            state,
+        }
+    }
 }
 
 /// Who holds a realm's lock right now.
@@ -126,12 +177,12 @@ pub async fn take(store: &SharedStore, me: &Me, timing: Timing) -> Result<Take> 
         let (holder, highest) = read_holder(store, timing).await?;
         if let Holder::Host { lock, heartbeat } = holder {
             // Our own lock from before a crash: take it back at once.
-            let ours = lock.machine == me.machine && lock.account.eq_ignore_ascii_case(&me.account);
+            let ours = lock.machine == me.machine && lock.account == me.account;
             if !ours {
                 return Ok(Take::Held { lock, heartbeat });
             }
         }
-        let generation = highest + 1;
+        let generation = highest.next();
         let info = LockInfo {
             generation,
             account: me.account.clone(),
@@ -155,8 +206,6 @@ pub async fn take(store: &SharedStore, me: &Me, timing: Timing) -> Result<Take> 
             heartbeat: Mutex::new(Heartbeat {
                 generation,
                 state: HostState::Starting,
-                tunnel: None,
-                released: false,
             }),
         });
         lock.write_heartbeat().await?;
@@ -189,7 +238,7 @@ impl HostLock {
         &self.info
     }
 
-    pub fn generation(&self) -> u64 {
+    pub fn generation(&self) -> Generation {
         self.info.generation
     }
 
@@ -214,15 +263,10 @@ impl HostLock {
         })
     }
 
-    /// Says what the host is doing, at once.
+    /// Says what the host is doing, at once. To let go, use
+    /// [`HostLock::release`].
     pub async fn set_state(&self, state: HostState) -> Result<()> {
         self.heartbeat.lock().await.state = state;
-        self.write_heartbeat().await
-    }
-
-    /// Tells players which tunnel to join through, at once.
-    pub async fn set_tunnel(&self, tunnel: Option<String>) -> Result<()> {
-        self.heartbeat.lock().await.tunnel = tunnel;
         self.write_heartbeat().await
     }
 
@@ -231,12 +275,7 @@ impl HostLock {
         if self.newer_lock().await?.is_some() {
             return Ok(());
         }
-        {
-            let mut heartbeat = self.heartbeat.lock().await;
-            heartbeat.released = true;
-            heartbeat.tunnel = None;
-        }
-        self.write_heartbeat().await
+        self.set_state(HostState::Released).await
     }
 
     /// Beats every `beat_every` until the lock is lost or `stop` fires.
@@ -294,7 +333,9 @@ impl HostLock {
                     continue;
                 };
                 for item in items {
-                    if generation_of(&item.name).is_some_and(|g| g < this.info.generation) {
+                    if Generation::from_file_name(&item.name)
+                        .is_some_and(|g| g < this.info.generation)
+                    {
                         let _ = this.store.delete(&format!("{folder}/{}", item.name)).await;
                     }
                 }
@@ -303,18 +344,18 @@ impl HostLock {
     }
 }
 
-/// Who holds the lock, and the highest lock number (0 for none).
-async fn read_holder(store: &SharedStore, timing: Timing) -> Result<(Holder, u64)> {
+/// Who holds the lock, and the highest lock number.
+async fn read_holder(store: &SharedStore, timing: Timing) -> Result<(Holder, Generation)> {
     let locks = store.list(LOCKS).await?;
     let Some((generation, lock_entry)) = highest(&locks) else {
-        return Ok((Holder::Nobody { last: None }, 0));
+        return Ok((Holder::Nobody { last: None }, Generation::NONE));
     };
     let mut lock: LockInfo = read_json(store, &lock_path(LOCKS, generation)).await?;
     // The lock file says who the host is, but any member could write any
     // name there. Where the store records who created the file, believe
     // that instead.
     if let Some(author) = &lock_entry.author {
-        lock.account = author.id.to_lowercase();
+        lock.account = AccountId::new(&author.id);
         if !author.name.is_empty() {
             lock.name = author.name.clone();
         }
@@ -336,7 +377,9 @@ async fn read_holder(store: &SharedStore, timing: Timing) -> Result<(Holder, u64
     };
     let age = store.now().duration_since(refreshed);
     let stale = age > jiff::SignedDuration::try_from(timing.stale_after).unwrap_or_default();
-    let released = heartbeat.as_ref().is_some_and(|h| h.released);
+    let released = heartbeat
+        .as_ref()
+        .is_some_and(|h| h.state == HostState::Released);
     let holder = if stale || released {
         Holder::Nobody { last: Some(lock) }
     } else {
@@ -353,22 +396,14 @@ async fn read_json<T: serde::de::DeserializeOwned>(store: &SharedStore, path: &s
     serde_json::from_slice(&bytes).with_context(|| format!("{path} is damaged"))
 }
 
-fn lock_name(generation: u64) -> String {
-    format!("{generation:06}.json")
+fn lock_path(folder: &str, generation: Generation) -> String {
+    format!("{folder}/{}", generation.file_name())
 }
 
-fn lock_path(folder: &str, generation: u64) -> String {
-    format!("{folder}/{}", lock_name(generation))
-}
-
-fn generation_of(name: &str) -> Option<u64> {
-    name.strip_suffix(".json")?.parse().ok()
-}
-
-fn highest(entries: &[Entry]) -> Option<(u64, Entry)> {
+fn highest(entries: &[Entry]) -> Option<(Generation, Entry)> {
     entries
         .iter()
-        .filter_map(|entry| Some((generation_of(&entry.name)?, entry)))
+        .filter_map(|entry| Some((Generation::from_file_name(&entry.name)?, entry)))
         .max_by_key(|(generation, _)| *generation)
         .map(|(generation, entry)| (generation, entry.clone()))
 }
@@ -395,31 +430,6 @@ pub fn machine_id(dirs: &crate::paths::Dirs) -> Result<String> {
 mod tests {
     use super::*;
 
-    fn item(name: &str) -> Entry {
-        Entry {
-            name: name.into(),
-            size: 1,
-            modified: jiff::Timestamp::UNIX_EPOCH,
-            folder: false,
-            author: None,
-        }
-    }
-
-    #[test]
-    fn the_highest_number_is_the_lock() {
-        assert_eq!(lock_name(43), "000043.json");
-        assert_eq!(generation_of("000043.json"), Some(43));
-        assert_eq!(generation_of("notes.txt"), None);
-        let items = [
-            item("000002.json"),
-            item("000010.json"),
-            item("desktop.ini"),
-            item("000009.json"),
-        ];
-        assert_eq!(highest(&items).map(|(g, _)| g), Some(10));
-        assert!(highest(&[item("desktop.ini")]).is_none());
-    }
-
     #[test]
     fn machine_id_is_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -429,22 +439,33 @@ mod tests {
         assert_eq!(machine_id(&dirs).unwrap(), id);
     }
 
+    /// Heartbeats on OneDrive must read the same in every Baleya version.
     #[test]
-    fn heartbeat_format() {
+    fn heartbeats_read_as_baleya_0_2_0_wrote_them() {
+        let read = |text: &str| serde_json::from_str::<Heartbeat>(text).unwrap().state;
+        let running =
+            r#"{"generation":3,"state":"running","tunnel":"a.trycloudflare.com","released":false}"#;
+        assert_eq!(
+            read(running),
+            HostState::Running {
+                tunnel: "a.trycloudflare.com".into()
+            }
+        );
         let beat = Heartbeat {
-            generation: 3,
-            state: HostState::Running,
-            tunnel: Some("a.trycloudflare.com".into()),
-            released: false,
+            generation: 3.into(),
+            state: read(running),
         };
-        let text = serde_json::to_string(&beat).unwrap();
-        assert!(text.contains("\"state\":\"running\""), "{text}");
-        assert_eq!(serde_json::from_str::<Heartbeat>(&text).unwrap(), beat);
+        assert_eq!(serde_json::to_string(&beat).unwrap(), running);
+        // Mixes the old format allowed, read as what they mean.
+        let no_tunnel = r#"{"generation":3,"state":"running","tunnel":null,"released":false}"#;
+        assert_eq!(read(no_tunnel), HostState::Starting);
+        let let_go = r#"{"generation":3,"state":"running","tunnel":null,"released":true}"#;
+        assert_eq!(read(let_go), HostState::Released);
     }
 
     fn me(machine: &str) -> Me {
         Me {
-            account: "acct".into(),
+            account: AccountId::new("acct"),
             name: "Alex".into(),
             machine: machine.into(),
         }
@@ -498,7 +519,7 @@ mod tests {
         let store: SharedStore = Arc::new(Signed(crate::store::LocalStore::new(dir.path())));
         let timing = Timing::default();
         let liar = Me {
-            account: "b0b".into(),
+            account: AccountId::new("b0b"),
             name: "Bob".into(),
             machine: "m1".into(),
         };
@@ -509,7 +530,7 @@ mod tests {
             panic!("someone hosts");
         };
         assert_eq!(lock.name, "Reyne");
-        assert_eq!(lock.account, "a38ce7a03ff8bcc4");
+        assert_eq!(lock.account, AccountId::new("A38CE7A03FF8BCC4"));
     }
 
     #[tokio::test]

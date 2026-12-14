@@ -14,11 +14,10 @@ use crate::loader::Loader;
 use crate::modpack::{PackPlan, PlanFile, ServerSide};
 use crate::progress::{self, Reporter};
 use crate::source::{PackVersion, ProjectHit, SearchPage, SearchQuery, SortBy, Source};
-use crate::util::safe_join;
-use anyhow::{Context, Result, bail};
+use crate::util::RelPath;
+use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::Deserialize;
-use std::path::Path;
 
 const API: &str = "https://api.feed-the-beast.com/v1/modpacks/public/modpack";
 /// More than FTB has public packs, so one list holds them all.
@@ -400,9 +399,8 @@ fn plan_files(files: &[File]) -> Result<(Vec<PlanFile>, Vec<ManualDownload>)> {
             continue;
         }
         let path = file.relative_path();
-        if safe_join(Path::new("/"), &path).is_none() {
-            bail!("the FTB pack has an unsafe path: {path}");
-        }
+        let path = RelPath::new(&path)
+            .with_context(|| format!("the FTB pack has an unsafe path: {path}"))?;
         let urls: Vec<String> = std::iter::once(file.url.clone())
             .chain(file.mirrors.iter().cloned())
             .filter(|u| !u.is_empty())

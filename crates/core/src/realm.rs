@@ -138,40 +138,54 @@ async fn joined_file(drive: &Drive, app_at: &ItemRef) -> Result<(String, JoinedF
     Ok((JOINED_FILE.to_string(), file))
 }
 
-/// The code that lets an invited friend add the realm to their Baleya. It
+/// The code that lets an invited friend add a realm to their Baleya:
+/// `baleya-realm:` and the folder's drive and item IDs in base64url. It
 /// only names the realm's folder: without the invite, it opens nothing.
-pub fn code(realm: &Realm) -> Result<String> {
-    use base64::Engine as _;
-    let at = realm.at.as_ref().context("not a OneDrive realm")?;
-    let text = format!("{}\n{}", at.drive, at.item);
-    Ok(format!(
-        "{CODE_PREFIX}{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
-    ))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RealmCode(ItemRef);
+
+impl RealmCode {
+    /// The code of a OneDrive realm; a realm in a local folder has none.
+    pub fn of(realm: &Realm) -> Result<Self> {
+        Ok(Self(realm.at.clone().context("not a OneDrive realm")?))
+    }
 }
 
-/// Reads a realm code back into the folder it names.
-fn parse_code(code: &str) -> Result<ItemRef> {
-    use base64::Engine as _;
-    let bad = || anyhow::anyhow!("that is not a realm code; ask for the code again");
-    let body = code.trim().strip_prefix(CODE_PREFIX).ok_or_else(bad)?;
-    let text = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(body)
-        .map_err(|_| bad())?;
-    let text = String::from_utf8(text).map_err(|_| bad())?;
-    let (drive, item) = text.split_once('\n').ok_or_else(bad)?;
-    if drive.is_empty() || item.is_empty() {
-        return Err(bad());
+impl std::fmt::Display for RealmCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use base64::Engine as _;
+        let text = format!("{}\n{}", self.0.drive, self.0.item);
+        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
+        write!(f, "{CODE_PREFIX}{body}")
     }
-    Ok(ItemRef {
-        drive: drive.to_string(),
-        item: item.to_string(),
-    })
+}
+
+impl std::str::FromStr for RealmCode {
+    type Err = anyhow::Error;
+
+    /// Reads a code as pasted: spaces around it are fine.
+    fn from_str(code: &str) -> Result<Self> {
+        use base64::Engine as _;
+        let bad = || anyhow::anyhow!("that is not a realm code; ask for the code again");
+        let body = code.trim().strip_prefix(CODE_PREFIX).ok_or_else(bad)?;
+        let text = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(body)
+            .map_err(|_| bad())?;
+        let text = String::from_utf8(text).map_err(|_| bad())?;
+        let (drive, item) = text.split_once('\n').ok_or_else(bad)?;
+        if drive.is_empty() || item.is_empty() {
+            return Err(bad());
+        }
+        Ok(Self(ItemRef {
+            drive: drive.to_string(),
+            item: item.to_string(),
+        }))
+    }
 }
 
 /// Adds a friend's realm from its code. Fails if you were not invited.
-pub async fn join(drive: &Drive, code: &str) -> Result<Realm> {
-    let at = parse_code(code)?;
+pub async fn join(drive: &Drive, code: &RealmCode) -> Result<Realm> {
+    let RealmCode(at) = code.clone();
     let item = drive.item_if_reachable(&at).await?.context(
         "this realm is not shared with you. Ask its owner to invite the Microsoft \
          account you signed in with",
@@ -377,7 +391,7 @@ pub async fn invite(drive: &Drive, realm: &Realm, email: &str) -> Result<()> {
         "Join my Minecraft realm \"{}\" in Baleya. Sign in to Baleya with this \
          Microsoft account, click Join a realm, and paste this code: {}",
         realm.name,
-        code(realm)?
+        RealmCode::of(realm)?
     );
     // One invite can make more than one permission (on a personal OneDrive,
     // a grant and a link), and OneDrive's answer names only some. Keep every
@@ -461,10 +475,11 @@ mod code_tests {
             at: Some(at.clone()),
             store: Arc::new(crate::store::LocalStore::new("/nowhere")),
         };
-        let code = code(&realm).unwrap();
+        let code = RealmCode::of(&realm).unwrap().to_string();
         assert!(code.starts_with(CODE_PREFIX));
-        assert_eq!(parse_code(&format!("  {code}\n")).unwrap(), at);
-        assert!(parse_code("hello").is_err());
-        assert!(parse_code("baleya-realm:!!!").is_err());
+        let read: RealmCode = format!("  {code}\n").parse().unwrap();
+        assert_eq!(read, RealmCode(at));
+        assert!("hello".parse::<RealmCode>().is_err());
+        assert!("baleya-realm:!!!".parse::<RealmCode>().is_err());
     }
 }

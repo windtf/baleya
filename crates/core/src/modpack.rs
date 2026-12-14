@@ -16,7 +16,7 @@ use crate::instance::{self, ManualDownload, ModMeta, ModpackLink, NewServer, Ser
 use crate::loader::{self, LaunchTarget, Loader};
 use crate::progress::{self, Reporter};
 use crate::source::Source;
-use crate::util::safe_join;
+use crate::util::RelPath;
 use crate::{Launcher, atlauncher, curseforge, ftb, modrinth, mods, mojang, technic};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
@@ -45,8 +45,8 @@ pub enum ServerSide {
 
 #[derive(Clone, Debug)]
 pub struct PlanFile {
-    /// Relative to the server folder, with `/` separators.
-    pub path: String,
+    /// Where it goes in the server folder.
+    pub path: RelPath,
     /// Mirrors, tried in order.
     pub urls: Vec<String>,
     pub hash: Option<Hash>,
@@ -102,7 +102,7 @@ pub struct PackPlan {
     /// For packs older than Forge's installer: files to lay over the vanilla
     /// server jar, in order (Forge first, usually). Each is also in `files`,
     /// so it is downloaded with them. Paths are relative to the server.
-    pub jar_mods: Vec<String>,
+    pub jar_mods: Vec<RelPath>,
 }
 
 /// The server jar Baleya builds from the vanilla jar and a pack's jar mods.
@@ -180,7 +180,7 @@ pub async fn install(
             let detail = mojang::version_detail(launcher, &plan.game_version).await?;
             let vanilla = dir.join(format!("minecraft_server.{}.jar", plan.game_version));
             mojang::download_server_jar(launcher, &detail, &vanilla, reporter).await?;
-            let mods: Vec<PathBuf> = plan.jar_mods.iter().map(|p| dir.join(p)).collect();
+            let mods: Vec<PathBuf> = plan.jar_mods.iter().map(|p| p.under(&dir)).collect();
             let out = dir.join(MERGED_JAR);
             tokio::task::spawn_blocking(move || loader::merge_jar_mods(&vanilla, &mods, &out))
                 .await??;
@@ -193,7 +193,9 @@ pub async fn install(
                 .await?;
         }
         for file in kept {
-            if let (Some(name), Some(mut meta)) = (file.path.strip_prefix("mods/"), file.meta) {
+            if let (Some(name), Some(mut meta)) =
+                (file.path.as_str().strip_prefix("mods/"), file.meta)
+            {
                 meta.from_modpack = true;
                 config.mods.insert(name.to_string(), meta);
             }
@@ -303,7 +305,7 @@ async fn download_files(
 ) -> Result<Vec<PlanFile>> {
     let files: Vec<PlanFile> = files
         .iter()
-        .filter(|f| f.server != ServerSide::Unsupported && !is_client_path(&f.path))
+        .filter(|f| f.server != ServerSide::Unsupported && !is_client_path(f.path.as_str()))
         .cloned()
         .collect();
     let files = drop_client_only(launcher, files).await;
@@ -415,8 +417,7 @@ async fn client_only_hashes(launcher: &Launcher, hashes: Vec<String>) -> Result<
 
 /// Downloads one file, trying each of its mirrors in turn.
 async fn download_one(launcher: &Launcher, file: &PlanFile, dir: &Path) -> Result<()> {
-    let dest = safe_join(dir, &file.path)
-        .with_context(|| format!("the modpack has an unsafe path: {}", file.path))?;
+    let dest = file.path.under(dir);
     if file.urls.is_empty() {
         bail!("{} has no download links", file.path);
     }
@@ -453,8 +454,9 @@ fn extract(overrides: &Overrides, dir: &Path) -> Result<()> {
             {
                 continue;
             }
-            let dest = safe_join(dir, &relative)
-                .with_context(|| format!("the modpack has an unsafe path: {name}"))?;
+            let dest = RelPath::new(&relative)
+                .with_context(|| format!("the modpack has an unsafe path: {name}"))?
+                .under(dir);
             if entry.is_dir() {
                 std::fs::create_dir_all(&dest)?;
                 continue;
@@ -532,7 +534,7 @@ pub struct PackIndex {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackFile {
-    pub path: String,
+    pub path: RelPath,
     pub hashes: HashMap<String, String>,
     #[serde(default)]
     pub env: Option<HashMap<String, String>>,
@@ -680,7 +682,7 @@ mod tests {
 
     fn file(env: Option<(&str, &str)>) -> PackFile {
         PackFile {
-            path: "mods/a.jar".into(),
+            path: RelPath::parse("mods/a.jar").unwrap(),
             hashes: HashMap::new(),
             env: env.map(|(c, s)| {
                 HashMap::from([("client".into(), c.into()), ("server".into(), s.into())])

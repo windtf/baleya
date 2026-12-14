@@ -35,10 +35,18 @@ impl JoinForm {
     }
 
     fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let code = self.code.read(cx).value().trim().to_string();
-        if code.is_empty() || self.busy {
+        let text = self.code.read(cx).value().trim().to_string();
+        if text.is_empty() || self.busy {
             return;
         }
+        let code = match text.parse::<baleya_core::realm::RealmCode>() {
+            Ok(code) => code,
+            Err(error) => {
+                self.error = Some(crate::format::sentence(&error.to_string()).into());
+                cx.notify();
+                return;
+            }
+        };
         self.busy = true;
         self.error = None;
         cx.notify();

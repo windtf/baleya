@@ -17,8 +17,8 @@ use crate::loader::Loader;
 use crate::modpack::{Overrides, PackPlan, PlanFile, ServerSide};
 use crate::progress::{self, Reporter};
 use crate::source::{PackVersion, ProjectHit, SearchPage, SearchQuery, SortBy, Source};
-use crate::util::safe_join;
-use anyhow::{Context, Result, bail};
+use crate::util::RelPath;
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -398,7 +398,7 @@ impl Mod {
 struct ModPlan<'a> {
     files: Vec<PlanFile>,
     /// Paths of jar mods (Forge before 1.5.2 among them), in order.
-    jar_mods: Vec<String>,
+    jar_mods: Vec<RelPath>,
     extracts: Vec<&'a Mod>,
     manual: Vec<ManualDownload>,
 }
@@ -426,9 +426,8 @@ fn plan_mods(config: &Config) -> Result<ModPlan<'_>> {
             }
         };
         let path = format!("{}{}", folder.as_deref().unwrap_or(""), m.file);
-        if safe_join(Path::new("/"), &path).is_none() {
-            bail!("the ATLauncher pack has an unsafe path: {path}");
-        }
+        let path = RelPath::new(&path)
+            .with_context(|| format!("the ATLauncher pack has an unsafe path: {path}"))?;
         if m.download == "browser" {
             plan.manual.push(ManualDownload {
                 title: m.name.clone(),

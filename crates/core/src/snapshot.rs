@@ -30,6 +30,7 @@
 
 use crate::Launcher;
 use crate::hostlock::{Beat, HostLock};
+use crate::ids::{Generation, ManifestId};
 use crate::progress::{self, Reporter};
 use crate::region;
 use crate::store::SharedStore;
@@ -62,7 +63,7 @@ const PARALLEL: usize = 6;
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Manifest {
     pub format: u32,
-    pub generation: u64,
+    pub generation: Generation,
     pub seq: u64,
     /// Who made it.
     pub by: String,
@@ -169,8 +170,11 @@ fn blob_path(sha256: &str, encoding: Option<Encoding>) -> String {
 }
 
 impl Manifest {
-    pub fn name(&self) -> String {
-        manifest_name(self.generation, self.seq)
+    pub fn id(&self) -> ManifestId {
+        ManifestId {
+            generation: self.generation,
+            seq: self.seq,
+        }
     }
 
     pub fn total_size(&self) -> u64 {
@@ -178,13 +182,20 @@ impl Manifest {
     }
 }
 
-fn manifest_name(generation: u64, seq: u64) -> String {
-    format!("{generation:06}-{seq:08}.json")
+/// The snapshots in the store, oldest first.
+async fn manifest_ids(store: &SharedStore) -> Result<Vec<ManifestId>> {
+    let mut ids: Vec<ManifestId> = store
+        .list(MANIFESTS)
+        .await?
+        .iter()
+        .filter_map(|e| ManifestId::from_file_name(&e.name))
+        .collect();
+    ids.sort();
+    Ok(ids)
 }
 
-fn parse_manifest_name(name: &str) -> Option<(u64, u64)> {
-    let (generation, seq) = name.strip_suffix(".json")?.split_once('-')?;
-    Some((generation.parse().ok()?, seq.parse().ok()?))
+fn manifest_path(id: ManifestId) -> String {
+    format!("{MANIFESTS}/{}", id.file_name())
 }
 
 /// Paths that are never synced.
@@ -325,7 +336,9 @@ pub fn changed_since(dir: &Path, state: &LocalState) -> bool {
 }
 
 fn local_path(dir: &Path, path: &str) -> Result<PathBuf> {
-    crate::util::safe_join(dir, path).with_context(|| format!("unsafe path in the realm: {path}"))
+    let path = crate::util::RelPath::new(path)
+        .with_context(|| format!("unsafe path in the realm: {path}"))?;
+    Ok(path.under(dir))
 }
 
 /// Hashes of a file: sha256 always, sha1 for jars (Modrinth looks them up by it).
@@ -496,21 +509,12 @@ fn stage_blocking(dir: &Path, state: &mut LocalState) -> Result<Staged> {
 
 /// The newest manifest in the store, if any.
 pub async fn latest(store: &SharedStore) -> Result<Option<Manifest>> {
-    let mut names: Vec<(u64, u64, String)> = store
-        .list(MANIFESTS)
-        .await?
-        .into_iter()
-        .filter_map(|e| {
-            let (g, s) = parse_manifest_name(&e.name)?;
-            Some((g, s, e.name))
-        })
-        .collect();
-    names.sort();
-    let Some((_, _, name)) = names.pop() else {
+    let Some(id) = manifest_ids(store).await?.pop() else {
         return Ok(None);
     };
+    let name = id.file_name();
     let bytes = store
-        .read(&format!("{MANIFESTS}/{name}"))
+        .read(&manifest_path(id))
         .await?
         .with_context(|| format!("{name} disappeared"))?;
     let manifest: Manifest =
@@ -699,13 +703,11 @@ pub async fn upload(
         );
     }
     let generation = lock.generation();
-    let mut seq = store
-        .list(MANIFESTS)
+    let mut seq = manifest_ids(store)
         .await?
         .iter()
-        .filter_map(|e| parse_manifest_name(&e.name))
-        .filter(|(g, _)| *g == generation)
-        .map(|(_, s)| s)
+        .filter(|id| id.generation == generation)
+        .map(|id| id.seq)
         .max()
         .unwrap_or(0);
     let manifest = loop {
@@ -722,7 +724,7 @@ pub async fn upload(
             at: Some(store.now()),
             files: files.clone(),
         };
-        let path = format!("{MANIFESTS}/{}", manifest.name());
+        let path = manifest_path(manifest.id());
         if store
             .create_new(&path, serde_json::to_vec(&manifest)?)
             .await?
@@ -812,7 +814,7 @@ pub async fn pull(
     if state
         .remote
         .as_ref()
-        .is_some_and(|r| r.name() == manifest.name())
+        .is_some_and(|r| r.id() == manifest.id())
     {
         return Ok(Some(manifest));
     }
@@ -989,23 +991,14 @@ async fn fetch(
 /// snapshot uses. Blobs younger than an hour stay: a host may be uploading
 /// them for a snapshot it has not published yet.
 pub async fn prune(store: &SharedStore, keep: usize) -> Result<()> {
-    let mut manifests: Vec<(u64, u64, String)> = store
-        .list(MANIFESTS)
-        .await?
-        .into_iter()
-        .filter_map(|e| {
-            let (g, s) = parse_manifest_name(&e.name)?;
-            Some((g, s, e.name))
-        })
-        .collect();
-    manifests.sort();
+    let manifests = manifest_ids(store).await?;
     let cut = manifests.len().saturating_sub(keep);
-    for (_, _, name) in &manifests[..cut] {
-        store.delete(&format!("{MANIFESTS}/{name}")).await?;
+    for &id in &manifests[..cut] {
+        store.delete(&manifest_path(id)).await?;
     }
     let mut used = HashSet::new();
-    for (_, _, name) in &manifests[cut..] {
-        let Some(bytes) = store.read(&format!("{MANIFESTS}/{name}")).await? else {
+    for &id in &manifests[cut..] {
+        let Some(bytes) = store.read(&manifest_path(id)).await? else {
             continue;
         };
         let manifest: Manifest = serde_json::from_slice(&bytes)?;
@@ -1057,16 +1050,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn manifest_names_sort_by_generation_then_seq() {
-        assert_eq!(manifest_name(43, 7), "000043-00000007.json");
-        assert_eq!(parse_manifest_name("000043-00000007.json"), Some((43, 7)));
-        assert_eq!(parse_manifest_name("notes.json"), None);
-    }
-
     async fn host(store: &SharedStore, machine: &str) -> Arc<HostLock> {
         let me = Me {
-            account: machine.into(),
+            account: crate::ids::AccountId::new(machine),
             name: machine.into(),
             machine: machine.into(),
         };
@@ -1106,7 +1092,7 @@ mod tests {
         let first = upload(&store, &lock, a.path(), &mut state, staged, None, &quiet)
             .await
             .unwrap();
-        assert_eq!(first.manifest.name(), "000001-00000001.json");
+        assert_eq!(first.manifest.id().file_name(), "000001-00000001.json");
         assert!(!changed_since(a.path(), &state));
 
         // Nothing changed: nothing new to upload.
@@ -1130,7 +1116,7 @@ mod tests {
         write(b.path(), "eula.txt", "eula=true");
         let lock_b = host(&store, "b").await;
         let pulled = pull(&store, b.path(), None, &quiet).await.unwrap().unwrap();
-        assert_eq!(pulled.generation, 1);
+        assert_eq!(pulled.generation, 1.into());
         assert_eq!(
             std::fs::read_to_string(b.path().join("world/level.dat")).unwrap(),
             "level 2"
@@ -1171,7 +1157,7 @@ mod tests {
         let staged = stage(a.path(), &mut state).await.unwrap();
         let refused = upload(&store, &lock, a.path(), &mut state, staged, None, &quiet).await;
         assert!(refused.is_err());
-        assert_eq!(latest(&store).await.unwrap().unwrap().generation, 1);
+        assert_eq!(latest(&store).await.unwrap().unwrap().generation, 1.into());
         let _ = lock_b;
 
         // Pruning keeps what the newest snapshot needs.

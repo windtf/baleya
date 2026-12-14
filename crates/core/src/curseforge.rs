@@ -19,6 +19,7 @@ use crate::progress::{self, Reporter};
 use crate::source::{
     PackVersion, ProjectHit, ProjectKind, SearchPage, SearchQuery, SortBy, Source,
 };
+use crate::util::RelPath;
 use crate::{Launcher, mods};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -612,7 +613,10 @@ fn plan_files(
         if server == ServerSide::Unsupported {
             continue;
         }
-        let path = format!("mods/{}", file.file_name);
+        let Some(path) = RelPath::new(&format!("mods/{}", file.file_name)) else {
+            tracing::warn!("skipping {}: unsafe file name", file.file_name);
+            continue;
+        };
         let title = project.map_or_else(|| file.display_name.clone(), |p| p.name.clone());
         let Some(url) = file.download_url.clone() else {
             manual.push(ManualDownload {
@@ -729,8 +733,7 @@ pub async fn install_mod(
                 )
             })?,
         };
-        let dest = crate::util::safe_join(&mods_dir, &file.file_name)
-            .with_context(|| format!("unsafe file name {}", file.file_name))?;
+        let dest = RelPath::parse(&file.file_name)?.under(&mods_dir);
         let message = format!("Downloading {}", project.name);
         let hash = file.sha1().map(Hash::Sha1);
         launcher
@@ -878,7 +881,7 @@ mod tests {
         ]);
         let (planned, manual) = plan_files(&wanted, &files, &mods);
         assert_eq!(planned.len(), 1);
-        assert_eq!(planned[0].path, "mods/mod-1.0.jar");
+        assert_eq!(planned[0].path.as_str(), "mods/mod-1.0.jar");
         assert_eq!(planned[0].sha1.as_deref(), Some("abc"));
         assert_eq!(manual.len(), 1);
         assert_eq!(

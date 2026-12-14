@@ -119,7 +119,7 @@ impl Hosting {
         self.server.borrow().as_ref().and_then(|s| s.pid())
     }
 
-    pub fn generation(&self) -> u64 {
+    pub fn generation(&self) -> crate::ids::Generation {
         self.lock.generation()
     }
 
@@ -346,9 +346,9 @@ impl Session {
                                     tunnel_retry = Some(Box::pin(tokio::time::sleep(TUNNEL_RETRY)));
                                 }
                             }
-                        } else {
-                            let _ = self.lock.set_state(HostState::Running).await;
                         }
+                        // Without a tunnel the realm stays "starting" for
+                        // others: nobody else could join it.
                     }
                     Some(ServerEvent::Exited(code)) => {
                         exited = true;
@@ -370,14 +370,12 @@ impl Session {
                     tunnel::TunnelEvent::Connected => {
                         if let Some(host) = tunnel.as_ref().map(|t| t.tunnel_host.clone()) {
                             tunnel_tries = 0;
-                            let _ = self.lock.set_tunnel(Some(host.clone())).await;
-                            let _ = self.lock.set_state(HostState::Running).await;
+                            let _ = self.lock.set_state(HostState::Running { tunnel: host.clone() }).await;
                             self.say(HostEvent::Tunnel(host));
                         }
                     }
                     tunnel::TunnelEvent::Failed(error) => {
                         // Nobody can join until it is back.
-                        let _ = self.lock.set_tunnel(None).await;
                         let _ = self.lock.set_state(HostState::Starting).await;
                         if let Some(t) = tunnel.take() {
                             t.close().await;
@@ -449,7 +447,6 @@ impl Session {
         if let Some(t) = tunnel.take() {
             t.close().await;
         }
-        let _ = self.lock.set_tunnel(None).await;
         let _ = self.lock.set_state(HostState::Saving).await;
         self.status("Saving the world");
         let saved = self.save_stopped(&mut state).await;
