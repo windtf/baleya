@@ -37,6 +37,14 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> im
             .label("New realm")
             .on_click(move |_, window, cx| servers::open_create_dialog(&state, window, cx))
     };
+    let join_button = {
+        let state = state.clone();
+        Button::new("join-realm")
+            .outline()
+            .icon(Icon::new(Lucide::Users))
+            .label("Join a realm")
+            .on_click(move |_, window, cx| crate::pages::join::open(&state, window, cx))
+    };
     let section = |title: &'static str, cards: Vec<AnyElement>, empty: &'static str| {
         v_flex()
             .gap_3()
@@ -84,7 +92,7 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> im
         .child(widgets::page_header(
             "Realms",
             Some(format!("Play them at localhost:{}", baleya_core::join::PROXY_PORT).into()),
-            new_button,
+            h_flex().gap_2().child(join_button).child(new_button),
             cx,
         ))
         .when_some(error, |this, error| {
@@ -112,7 +120,7 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> im
             .child(section(
                 "Shared with me",
                 shared_cards,
-                "When a friend invites you, their realm shows up here.",
+                "When a friend invites you, paste the code they send you into Join a realm.",
             ))
         })
         .when(!local_cards.is_empty(), |this| {

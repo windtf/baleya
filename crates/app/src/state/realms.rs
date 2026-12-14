@@ -607,6 +607,35 @@ impl AppState {
 
     /// Deletes one of your realms from OneDrive. Its server folder here stays,
     /// as a server on this computer only.
+    /// Adds a friend's realm from the code they sent. `done` hears the
+    /// error, if any, to show in the dialog.
+    pub fn join_realm(
+        &mut self,
+        code: String,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(Option<SharedString>, &mut App) + 'static,
+    ) {
+        let Some(drive) = self.drive.clone() else {
+            return;
+        };
+        let joined = runtime::run(async move { realm::join(&drive, &code).await });
+        cx.spawn(async move |this, cx| {
+            let result = joined.await;
+            let _ = this.update(cx, |this, cx| {
+                let error = match result {
+                    Ok(realm) => {
+                        this.notify_info(format!("Joined {}", realm.name));
+                        this.refresh_realms(cx);
+                        None
+                    }
+                    Err(error) => Some(format!("{error:#}").into()),
+                };
+                done(error, cx);
+            });
+        })
+        .detach();
+    }
+
     pub fn delete_realm(&mut self, key: &str, cx: &mut Context<Self>) {
         let (Some(drive), Some(view)) = (self.drive.clone(), self.realm(key).cloned()) else {
             return;

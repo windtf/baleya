@@ -114,6 +114,7 @@ impl Render for MembersForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let busy = self.busy;
+        let code = realm::code(&self.realm).ok();
         let list: AnyElement = match &self.members {
             None => div()
                 .text_sm()
@@ -194,9 +195,40 @@ impl Render for MembersForm {
         v_flex()
             .gap_4()
             .child(div().text_sm().text_color(theme.muted_foreground).child(
-                "Members can play this realm and host it when nobody else is. OneDrive emails \
-                 them an invite; the realm then appears in their Baleya.",
+                "Members can play this realm and host it when nobody else is. OneDrive \
+                 emails them an invite with the realm's code, which they paste into Join a \
+                 realm in Baleya.",
             ))
+            .when_some(code, |this, code| {
+                let copy = code.clone();
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .p_2()
+                        .rounded(theme.radius)
+                        .bg(theme.secondary)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_family(theme.mono_font_family.clone())
+                                .truncate()
+                                .child(code),
+                        )
+                        .child(
+                            Button::new("copy-code")
+                                .small()
+                                .ghost()
+                                .icon(Icon::new(Lucide::Copy))
+                                .label("Copy code")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                                }),
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .gap_2()

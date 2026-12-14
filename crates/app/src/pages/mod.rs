@@ -1,6 +1,7 @@
 pub mod create;
 pub mod discover;
 pub mod guide;
+pub mod join;
 pub mod members;
 pub mod realms;
 pub mod server;

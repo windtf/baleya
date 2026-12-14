@@ -379,8 +379,22 @@ pub async fn invite(drive: &Drive, realm: &Realm, email: &str) -> Result<()> {
         realm.name,
         code(realm)?
     );
+    // One invite can make more than one permission (on a personal OneDrive,
+    // a grant and a link), and OneDrive's answer names only some. Keep every
+    // permission that appeared, so none of them looks like outside sharing.
+    let before: std::collections::HashSet<String> = drive
+        .permissions(at)
+        .await?
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
     let made = drive.invite(at, email, &message).await?;
-    let ids: Vec<String> = made.into_iter().map(|p| p.id).collect();
+    let mut ids: Vec<String> = made.into_iter().map(|p| p.id).collect();
+    for permission in drive.permissions(at).await? {
+        if !before.contains(&permission.id) && !ids.contains(&permission.id) {
+            ids.push(permission.id);
+        }
+    }
     match file
         .members
         .iter_mut()
