@@ -200,12 +200,14 @@ pub async fn start(
     Ok((handle, rx))
 }
 
-/// Gives the server a port of its own and saves it in `server.properties`.
+/// Gives the server a random port of its own and saves it in
+/// `server.properties`.
 ///
-/// Port 25565 belongs to the [join proxy](crate::join), so a server on it,
-/// or on a port something else holds, moves to a free port. The port then
-/// stays the same from one start to the next, so players on the local network
-/// keep the same address.
+/// Minecraft's default port, 25565, is the one every other server and LAN
+/// game reaches for first, so a server on it moves to a free port the system
+/// picks. So does a server on the [join proxy's](crate::join) port, or on a
+/// port something else holds. After that the port stays the same from one
+/// start to the next, so players on the local network keep the same address.
 pub fn choose_port(dir: &std::path::Path) -> Result<u16> {
     let mut props = ServerProperties::load(dir).unwrap_or_default();
     let ip = props
@@ -213,7 +215,8 @@ pub fn choose_port(dir: &std::path::Path) -> Result<u16> {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
     let current = network::port(dir);
-    if current != join::PROXY_PORT && std::net::TcpListener::bind((ip, current)).is_ok() {
+    let reserved = [network::DEFAULT_PORT, join::PROXY_PORT];
+    if !reserved.contains(&current) && std::net::TcpListener::bind((ip, current)).is_ok() {
         return Ok(current);
     }
     // Port 0 asks the system for any free port.
@@ -224,6 +227,30 @@ pub fn choose_port(dir: &std::path::Path) -> Result<u16> {
     props.set("server-port", &port.to_string());
     props.save(dir)?;
     Ok(port)
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    #[test]
+    fn a_server_leaves_the_default_port_and_keeps_its_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("server.properties"), "server-port=25565\n").unwrap();
+        let port = choose_port(dir.path()).unwrap();
+        assert_ne!(port, network::DEFAULT_PORT);
+        assert_eq!(network::port(dir.path()), port);
+        // The next start keeps it.
+        assert_eq!(choose_port(dir.path()).unwrap(), port);
+    }
+
+    #[test]
+    fn a_new_server_gets_a_random_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = choose_port(dir.path()).unwrap();
+        assert_ne!(port, network::DEFAULT_PORT);
+        assert_ne!(port, join::PROXY_PORT);
+    }
 }
 
 async fn forward(
