@@ -1,5 +1,9 @@
 //! Baleya: a desktop launcher for modded Minecraft servers.
 
+// On Windows, open no console window next to the app's own (debug builds
+// keep it, for logs).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod appearance;
 mod assets;
 mod format;

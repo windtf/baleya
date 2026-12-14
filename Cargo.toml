@@ -25,3 +25,5 @@ opt-level = 1
 [profile.release]
 lto = "thin"
 codegen-units = 4
+# Smaller downloads; panics still print their messages.
+strip = true

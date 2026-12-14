@@ -173,8 +173,30 @@ window icon on Linux. Inside the app, the logo is drawn from
 `logo-lines.svg` and `logo-accent.svg`, one per color, so it stays sharp at
 any size and its lines follow the theme.
 
-CI builds the app for macOS, Windows and Linux on every push; download the
-`baleya-<OS>` artifact from the Actions tab to try it without building.
+CI builds the app for macOS, Windows and Linux on every push to main;
+download the `baleya-<OS>` artifact from the Actions tab to try it without
+building.
+
+### Installers
+
+[cargo-packager](https://github.com/crabnebula-dev/cargo-packager) makes
+them, configured in `crates/app/Cargo.toml`:
+
+```sh
+cargo install cargo-packager --locked
+cargo packager -p baleya --release -f nsis       # Windows: an installer .exe
+cargo packager -p baleya --release -f app,dmg    # macOS: Baleya.app in a .dmg
+cargo packager -p baleya --release -f deb,appimage   # Linux
+```
+
+They land in `target/packages`. Each is made on its own OS: a Windows
+release build needs Windows, since GPUI compiles its shaders with
+`fxc.exe`. The Windows installer installs for the current user (into
+`%LOCALAPPDATA%\Baleya`), so it needs no administrator, and adds a Start
+menu entry; uninstalling keeps servers and worlds. Release builds in CI
+(pushes to main) upload the installers as `baleya-installer-<OS>`. They are not signed yet,
+so Windows SmartScreen and macOS Gatekeeper warn about them; the guide
+tells users how to get past the warning.
 
 ### Where files go
 

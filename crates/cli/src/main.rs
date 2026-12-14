@@ -16,7 +16,11 @@ use tokio::io::AsyncBufReadExt;
 mod realms;
 
 #[derive(Parser)]
-#[command(name = "baleya-cli", about = "Create and run modded Minecraft servers")]
+#[command(
+    name = "baleya-cli",
+    version,
+    about = "Create and run modded Minecraft servers"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

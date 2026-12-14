@@ -20,3 +20,27 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
 embed-resource = "3"
+
+# Installers, made with cargo-packager (see README, "Installers").
+[package.metadata.packager]
+product-name = "Baleya"
+identifier = "com.windtf.baleya"
+publisher = "windtf"
+authors = ["windtf"]
+category = "Game"
+before-packaging-command = "cargo build --release -p baleya -p baleya-cli"
+out-dir = "../../target/packages"
+binaries = [{ path = "baleya", main = true }, { path = "baleya-cli" }]
+icons = ["assets/icon.png", "assets/icon.icns", "assets/icon.ico"]
+resources = [{ src = "../../GUIDE.md", target = "GUIDE.md" }]
+
+[package.metadata.packager.nsis]
+# Installs for the current user only: no administrator needed.
+installer-mode = "currentUser"
+installer-icon = "assets/icon.ico"
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+
+[package.metadata.packager.deb]
+depends = ["libxkbcommon0", "libxkbcommon-x11-0", "libvulkan1"]

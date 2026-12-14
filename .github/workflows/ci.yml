@@ -68,6 +68,51 @@ jobs:
           BALEYA_CURSEFORGE_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
         run: cargo build --release -p baleya -p baleya-cli
 
+      - name: Install cargo-packager
+        if: env.RELEASE == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager
+
+      - name: Fetch the AppImage tools
+        if: env.RELEASE == 'true' && runner.os == 'Linux'
+        # cargo-packager would download these itself, but saves them as 764,
+        # and appimagetool refuses an AppRun that not everyone can run.
+        run: |
+          dir=~/.cache/.cargo-packager/AppImage
+          mkdir -p "$dir" && cd "$dir"
+          curl -fsSLo AppRun-x86_64 https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          curl -fsSLo linuxdeploy-x86_64.AppImage https://github.com/tauri-apps/binary-releases/releases/download/linuxdeploy/linuxdeploy-x86_64.AppImage
+          curl -fsSLo linuxdeploy-plugin-appimage.AppImage https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage
+          chmod 755 ./*
+
+      - name: Make installers
+        if: env.RELEASE == 'true'
+        env:
+          BALEYA_CURSEFORGE_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+          # The AppImage tools are AppImages themselves; runners lack FUSE.
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        shell: bash
+        run: |
+          case "${{ runner.os }}" in
+            Windows) formats=nsis ;;
+            macOS) formats=app,dmg ;;
+            Linux) formats=deb,appimage ;;
+          esac
+          cargo packager -p baleya --release -f "$formats"
+
+      - name: Upload installers
+        if: env.RELEASE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: baleya-installer-${{ runner.os }}
+          path: |
+            target/packages/*.exe
+            target/packages/*.dmg
+            target/packages/*.deb
+            target/packages/*.AppImage
+          if-no-files-found: error
+
       - name: Upload app
         if: env.RELEASE == 'true'
         uses: actions/upload-artifact@v4

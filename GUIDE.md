@@ -21,6 +21,24 @@ host stops, Baleya saves the world to OneDrive and hands the realm back, so
 anyone else can host it next. Only one person can host a realm at a time,
 which is what keeps the world from splitting into two versions.
 
+## Installing
+
+- **Windows:** run the `Baleya_…_x64-setup.exe` installer. It installs
+  Baleya for you alone, so it needs no administrator password, and adds it
+  to the Start menu.
+- **macOS:** open the `.dmg` and drag Baleya into Applications.
+- **Linux:** install the `.deb` package, or make the `.AppImage` executable
+  and run it.
+
+Baleya's installers are not signed yet, so Windows and macOS warn you
+about them. On Windows, a blue box says "Windows protected your PC": click
+**More info**, then **Run anyway**. On macOS, opening Baleya the first time
+fails: open **System Settings**, go to **Privacy & Security**, and click
+**Open Anyway** next to the message about Baleya.
+
+You don't need to install Java: Baleya downloads the right version for
+each Minecraft version by itself.
+
 ## Getting started
 
 1. **Open Baleya and sign in with Microsoft.** Use the same account you
@@ -30,9 +48,6 @@ which is what keeps the world from splitting into two versions.
    Baleya may read and write your files. Baleya needs this to open realms
    that friends share with you, which sit in *their* OneDrive. It touches
    only its own folder, `Apps/Baleya`, and the realms shared with you.
-
-You don't need to install Java: Baleya downloads the right version for
-each Minecraft version by itself.
 
 If your computer has no browser, click **No browser? Sign in with a code
 instead**. Baleya shows a short code; type it into
