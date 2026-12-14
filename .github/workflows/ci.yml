@@ -106,7 +106,7 @@ jobs:
           # The AppImage tools are AppImages themselves; runners lack FUSE.
           APPIMAGE_EXTRACT_AND_RUN: 1
           # Releases are signed so installed copies trust their updates.
-          # The key is a repository secret; see README.md, "Updates".
+          # The key is a repository secret; see docs/DEVELOPING.md, "Updates".
           SIGN_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
           SIGN_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
         shell: bash

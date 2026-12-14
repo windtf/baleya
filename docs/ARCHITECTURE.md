@@ -1,0 +1,165 @@
+# How Baleya is built
+
+Baleya is written from scratch in Rust, with [GPUI](https://gpui.rs) and
+[GPUI Kit](https://gpui-kit.com) for the interface. No code is copied from
+GPL-licensed launchers such as the Modrinth App. It is a workspace of
+three crates:
+
+```text
+crates/core   baleya-core: everything except the UI (async, Tokio)
+crates/cli    baleya-cli: a thin command-line front end
+crates/app    baleya: the GPUI desktop app
+```
+
+**`baleya-core`** has one module per job:
+
+- `mojang`: Minecraft versions and vanilla server jars.
+- `java`: downloads Temurin from the Adoptium API, one runtime per Java major
+  version. On Apple Silicon it falls back to an Intel build for Java 8, which
+  has no ARM build.
+- `loader`: one `Loader` enum for all five loaders. Each lists its versions and
+  installs into a server folder, and all of them produce the same
+  `LaunchTarget` (the Java arguments that start the server). Fabric downloads a
+  ready-made launcher jar; Quilt, Forge and NeoForge run their official
+  installers. For Forge and NeoForge, Baleya reads the `run.sh` / `run.bat` the
+  installer writes rather than guessing file paths, so new installer layouts
+  keep working. Forge for 1.5.2 and older downloads helper libraries at first
+  start from an address Forge has since removed; Baleya fetches them first
+  from Prism Launcher's mirror (`files.prismlauncher.org/fmllibs`), reading
+  the names from Forge's own jar. Before 1.5.2 Forge had no installer and was
+  copied into the game jar; for such packs Baleya merges the "jar mods" into
+  the vanilla server jar (`minecraft_server_modded.jar`), keeping vanilla's
+  manifest.
+- `source`: the five sources (`Source::Modrinth`, `CurseForge`, `Ftb`,
+  `AtLauncher`, `Technic`) behind one set of types, the way `loader` treats
+  loaders. `modrinth` uses the [`ferinth`](https://crates.io/crates/ferinth)
+  client; the others are small clients for the few endpoints Baleya needs
+  (`furse`, the CurseForge crate, lacks search and pins an older `reqwest`).
+  - `atlauncher` reads each pack version's `Configs.json` (mods with folder
+    types, links, md5 and server flags) and its `Configs.zip`. Only mods the
+    server needs and the pack selects by default are installed, plus the mods
+    linked to them and their dependencies.
+  - `technic` builds servers from a pack's own server download: it copies the
+    mods and configs, skips the jars, scripts and `libraries/` that start a
+    server, and reads the Minecraft and loader versions from those files
+    (Technic's own Minecraft version is often stale). Forge has no installer
+    before Minecraft 1.5.2, so for older packs Baleya keeps the whole download
+    and starts the server jar the pack's start script names. Technic's search
+    API has no "popular" list, so an empty search shows a fixed list of
+    well-known packs.
+- `handoff`: watches the Downloads folder for hand downloads.
+- `modpack`: every source turns its pack format into one `PackPlan` (game,
+  loader, files, folders to copy, manual downloads), and one installer builds
+  the server from it. `.mrpack` support follows the
+  [public format spec](https://support.modrinth.com/en/articles/8802351-modrinth-modpack-format-mrpack).
+  Files a pack leaves unlabeled are checked against Modrinth's server-support
+  data; FTB labels every file, so its labels are trusted as they are.
+- `mods`: the mods folder, and installs with dependencies from either source.
+  Every download is checked against its hash.
+- `network`: the server's port and the address players on the same network
+  join with, taken from the operating system (no network traffic).
+- `tunnel`: shares a running server through a Cloudflare quick tunnel, using
+  [libcfd](https://crates.io/crates/libcfd) over HTTP/2. Each player arrives
+  as a WebSocket upgrade; Baleya answers 101 and then copies raw bytes to the
+  server, without WebSocket framing, which Cloudflare does not check. The
+  tunnel itself is requested with cloudflared's user agent, because
+  Cloudflare refuses others with a 429.
+- `join`: the friend's side. A proxy on `localhost:35565` reads the
+  Minecraft handshake, opens the tunnel over TLS with the same upgrade, and
+  then copies bytes both ways. If it cannot, it answers in the client's own
+  protocol, so Minecraft shows why.
+  Tested end to end on CI (`.github/workflows/tunnel.yml`): bytes through
+  a real tunnel on macOS, Linux and Windows, and real headless clients
+  ([mineflayer](https://github.com/PrismarineJS/mineflayer) for 1.8 and
+  later, [Minecraft Console Client](https://github.com/MCCTeam/Minecraft-Console-Client)
+  for 1.4 to 1.6) joining and chatting through a share code
+  (`tests/clients/tunnel_e2e.sh`). The proxy can also lead to a realm: on
+  each join it reads who hosts the realm from its lock, so players follow
+  the realm from host to host.
+- `account`: Microsoft sign-in for realms. The browser flow
+  with PKCE and a one-off `localhost` redirect, or a device code; tokens are
+  kept in `account.json`, readable only by the user. It asks for
+  `Files.ReadWrite.All`, because a realm someone shared with you lives in
+  their OneDrive, which the narrower app-folder permission cannot reach.
+- `onedrive`: the few Microsoft Graph calls realms need, including large
+  uploads in pieces and sharing.
+- `store`: where a realm's files live, behind one small interface, with one
+  version for OneDrive and one for a folder on disk (used by tests). Moving
+  realms to other storage later means adding one more.
+- `realm`: listing, creating and deleting realms, inviting members, and
+  finding sharing Baleya did not make (OneDrive lets members share onward).
+  Baleya keeps the IDs of the invites it made, in the owner's app folder.
+- `snapshot`: a realm's copy in its store. Files are stored as blobs named
+  by their hash, and each snapshot is a numbered manifest listing every
+  file. New blobs upload first and the manifest last, so readers always see
+  a complete server. Manifest names start with the host lock's number, so a
+  host that lost the lock cannot publish over the new one. Logs, caches and
+  `eula.txt` are not synced.
+- `region`: packs region files for storage, like the Linear format: every
+  chunk is unpacked and the whole file compressed with zstd. A packed
+  region turns back into a normal region file on download. A changed region
+  uploads as a patch: each changed chunk is compressed with its last version
+  as the zstd dictionary, so it costs only what changed. The uploader keeps
+  a packed copy of each region as last synced (`.baleya/synced`); readers
+  apply the patches in order. Once a region's patches add up to its own
+  size, the next save stores it whole again.
+- `host`: hosting a realm: takes the lock, downloads what changed, runs the
+  server, opens the tunnel, saves while running (`save-off`,
+  `save-all flush`, copy, `save-on`, upload), and hands the realm back on
+  stop. Tested end to end with a real server and two "computers"
+  (`tests/realm_host.rs`).
+- `hostlock`: one host per realm. OneDrive's only reliable "exactly one of
+  you wins" operation is creating a file that must not exist yet; overwriting
+  with `If-Match` let two writers win in tests. So hosts create numbered lock
+  files (`locks/000043.json`), the highest number holds the lock, and the
+  holder refreshes a heartbeat file that only it writes. A lock whose
+  heartbeat is two minutes old, judged on OneDrive's clock, may be taken
+  over, and the old host learns so on its next heartbeat. Tested live:
+  `tests/hostlock_live.rs`.
+- `handshake`: reads the first packet of every Minecraft protocol: 1.7 and
+  later, 1.3 to 1.6, 1.2.5 and the old server-list pings.
+- `stats`: CPU and memory of the server process, via
+  [`sysinfo`](https://crates.io/crates/sysinfo), and players joining and
+  leaving, read from the console.
+- `guard`: stops servers if Baleya dies. On macOS and Linux a watchdog (Baleya's
+  own executable, run with `--baleya-watchdog`) sends the server SIGTERM, so
+  Java's shutdown hooks save the world. On Windows the server joins a job
+  object that Windows ends with Baleya.
+- `runner`: starts the server, streams its console, sends commands, and stops
+  it (sends `stop`, then kills it if it has not exited after 60 seconds).
+- `instance`, `properties`, `eula`: server folders and their files.
+
+**`baleya`** (the app) runs the core on a small background Tokio runtime and
+awaits its results from GPUI tasks (`runtime.rs`). `state/` holds the shared
+state: the servers, running consoles and installs in progress, so they survive
+moving between pages; `state/realms.rs` adds signing in, realms, hosting and
+playing. Each page is a file in `pages/`. Widgets come from GPUI
+Kit; icons are Lucide, and only the ones used are embedded (`assets.rs`).
+
+## Known limits
+
+- On Windows, if Baleya is force-quit, its servers end at once and lose
+  changes since the last autosave (Minecraft autosaves every five minutes).
+  Windows has no way to ask them to save first. On macOS and Linux they
+  save.
+- For Forge 1.16 and older, Baleya downloads the vanilla server itself,
+  because old installers use retired Mojang URLs.
+- Plain Forge servers can only be made for Minecraft 1.5.2 and later, the
+  first version with a Forge installer. Modrinth draws the same line.
+- New Java 8 updates treat mods signed with SHA-1 and no timestamp, which
+  is how mods were signed around 2013, as unsigned. Some (Railcraft) then
+  stop the server with "Tampering Detected". On Java 8 Baleya starts the
+  server with a small security file (`baleya-java8.security`) that allows
+  those signatures again; Java's other limits stay on.
+- Technic packs without a server download are refused.
+- ATLauncher and Technic have no download counts or dates, so "Downloads"
+  and "Updated" sorting do nothing for them.
+- A mod Modrinth calls client-only is skipped from CurseForge and Modrinth
+  packs that do not label it. Modrinth is almost always right, but a pack's
+  world generation can depend on such a mod.
+
+## Third-party code
+
+GPUI and GPUI Kit are Apache-2.0. The bundled Lucide icons are ISC.
+Installers and updates use cargo-packager and cargo-packager-updater
+(Apache-2.0 or MIT).

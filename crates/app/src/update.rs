@@ -134,7 +134,7 @@ mod tests {
 
     /// Installs a real signed release over a stand-in AppImage. Needs a
     /// folder with `latest.json` served at BALEYA_TEST_ENDPOINT, naming a
-    /// file signed with Baleya's key; see README.md, "Updates".
+    /// file signed with Baleya's key; see docs/DEVELOPING.md, "Updates".
     #[test]
     #[ignore]
     fn installs_a_signed_release() {

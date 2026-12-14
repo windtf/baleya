@@ -1,0 +1,160 @@
+# Developing Baleya
+
+## Running it
+
+You need Rust 1.100 or newer.
+
+```sh
+cargo run --release            # the app
+cargo run -p baleya-cli -- --help   # the same features from a terminal
+```
+
+On Linux you also need `libxkbcommon-dev`, `libxkbcommon-x11-dev` and Vulkan.
+
+CI builds Baleya on macOS, Windows and Linux on every push to main. Each
+run's `baleya-<OS>` and `baleya-installer-<OS>` artifacts, on the Actions
+tab, let you try a build without making one.
+
+## The CurseForge API key
+
+CurseForge only answers apps that send an API key, and each app needs its own
+(apply at [console.curseforge.com](https://console.curseforge.com/)). The key
+is **built into release builds**: set `BALEYA_CURSEFORGE_KEY` when compiling.
+CI does this from the repository secret `CURSEFORGE_API_KEY`. Builds without a
+key work, with CurseForge switched off. For development, setting
+`BALEYA_CURSEFORGE_KEY` at run time overrides the built-in key. Never commit
+the key.
+
+## The icon
+
+`crates/app/assets/logo.svg` is the logo. `icon.svg` puts it on a white
+rounded square, so it shows on any background; the platform icons are
+rendered from it: `icon.ico` is built into the Windows executables,
+`icon.icns` is for a macOS app bundle, and `icon.png` (256 pixels) is the
+window icon on Linux. Inside the app, the logo is drawn from
+`logo-lines.svg` and `logo-accent.svg`, one per color, so it stays sharp at
+any size and its lines follow the theme.
+
+## Installers
+
+[cargo-packager](https://github.com/crabnebula-dev/cargo-packager) makes
+them, configured in `crates/app/Cargo.toml`:
+
+```sh
+cargo install cargo-packager --locked
+cargo packager -p baleya --release -f nsis       # Windows: an installer .exe
+cargo packager -p baleya --release -f app,dmg    # macOS: Baleya.app in a .dmg
+cargo packager -p baleya --release -f deb,appimage   # Linux
+```
+
+They land in `target/packages`. Each is made on its own OS: a Windows
+release build needs Windows, since GPUI compiles its shaders with
+`fxc.exe`. The Windows installer installs for the current user (into
+`%LOCALAPPDATA%\Baleya`), so it needs no administrator, and adds a Start
+menu entry; uninstalling keeps servers and worlds. The installers are not
+code-signed yet, so Windows SmartScreen and macOS Gatekeeper warn about
+them; the guide tells users how to get past the warning.
+
+## Updates
+
+Installed copies of Baleya update themselves. At launch, Baleya fetches
+`latest.json` from the newest GitHub release. If that names a newer version,
+a card in the sidebar offers **Update and restart**. Baleya downloads the
+update, stops any running servers (they save first), installs it and starts
+again. The code is in `crates/app/src/update.rs`; it uses
+[cargo-packager-updater](https://crates.io/crates/cargo-packager-updater).
+
+Only the copies that installers put in place update: the Windows installer's
+copy, Baleya.app on macOS, and the AppImage on Linux. The `.deb` does not,
+and neither does a build you run from `target`.
+
+Every update is signed. The public key is built into Baleya
+(`crates/app/assets/update-key.pub`), and Baleya refuses an update whose
+signature does not match. The private key and its password are repository
+secrets, `CARGO_PACKAGER_SIGN_PRIVATE_KEY` and
+`CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD`. Keep a copy of both somewhere
+safe: lose them, and copies already installed can never update again.
+
+To release a version:
+
+1. Raise `version` in the workspace `Cargo.toml`, and commit.
+2. Tag the commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+
+CI then builds and signs the installers on all three systems, writes
+`latest.json` (`scripts/latest-json.sh`) and publishes them as a GitHub
+release. From then on, installed copies offer the update. The macOS update
+is built for Apple silicon only.
+
+To test the updater without a release, serve a folder holding a signed file
+and a `latest.json` that names it, and run Baleya with
+`BALEYA_UPDATE_ENDPOINT=<url of latest.json>`. The ignored tests in
+`update.rs` do the same.
+
+## Where files go
+
+| OS | Folder |
+| --- | --- |
+| macOS | `~/Library/Application Support/Baleya` |
+| Windows | `%APPDATA%\Baleya` |
+| Linux | `~/.local/share/baleya` |
+
+Set `BALEYA_HOME` to use another folder. Inside it, `servers/<name>/` holds each
+server (it runs there, so worlds, mods and configs are ordinary files you can
+edit), `java/<major>/` holds Java runtimes, `cache/` holds downloads, and
+`app.json` holds the theme choice.
+
+## The CLI
+
+`baleya-cli` exposes the core without the GUI. It is handy for scripts and for
+testing installs:
+
+```sh
+baleya-cli create "My server" --mc 1.21.1 --loader fabric --accept-eula
+baleya-cli add-mod my-server lithium
+baleya-cli search "create" --modpacks --mc 1.21.1
+baleya-cli modpack --project 5FFgwNNP --version YQpPe5Iu --accept-eula
+baleya-cli pack-versions tekkit-2 --source technic
+baleya-cli modpack --source atlauncher --project 581 --version 1.0.5 --accept-eula
+baleya-cli run my-server
+baleya-cli account login                          # Microsoft sign-in
+baleya-cli realm create "Survival" --from my-server # upload a server as a realm
+baleya-cli realm invite "Survival" friend@example.com
+baleya-cli realm host "Survival" --accept-eula    # host until Ctrl+C, then hand back
+baleya-cli realm play "Survival"                  # then join localhost:35565
+baleya-cli realm list | status | members | remove | delete
+```
+
+## What has been tested
+
+These were tested on Linux by installing and booting a real server until
+it printed `Done`:
+
+| Loader | Minecraft versions booted |
+| --- | --- |
+| Vanilla | 1.21.1, 26.4 |
+| Fabric | 1.21.1, 26.4 |
+| Quilt | 1.21.1 |
+| Forge | 1.5.2, 1.6.4, 1.7.10, 1.12.2, 1.20.1, 1.21.1, 26.4 |
+| NeoForge | 1.21.1, 26.4 |
+
+Also booted these modpacks, each installed and run until `Done`:
+
+| Modpack | Source | Server |
+| --- | --- | --- |
+| Cobblemon Official Modpack | Modrinth | Fabric 1.21.1, 34 mods |
+| Create+ | Modrinth | NeoForge 1.21.1, 105 mods |
+| Nomifactory CEu 1.7.7 | CurseForge (API, and the `.zip` imported from disk) | Forge 1.12.2, 139 mods |
+| FTB StoneBlock 4 1.25.0 | FTB | NeoForge 1.21.1, 388 mods |
+| SkyFactory One 1.0.5 | ATLauncher | Forge 1.16.5, 109 mods |
+| Tekkit 2 1.2.6 | Technic (server download) | Forge 1.12.2, 121 mods |
+| Tekkit | Technic | Forge 1.6.4 |
+| Hexxit, Voltz | Technic | Forge 1.5.2 |
+| Tekkit Classic | Technic (the pack's own server jar) | Minecraft 1.4.7 or older |
+| DNS Techpack 3.0.9 | ATLauncher (Forge merged into the game jar) | Forge 1.4.7, 36 mods |
+
+Also tested: adding mods with dependencies from Modrinth and CurseForge and
+booting with them, including the same dependency from both; every screen of the
+app, driven on a virtual display.
+
+Not yet tested by hand on macOS or Windows, though CI builds and tests on
+both.
