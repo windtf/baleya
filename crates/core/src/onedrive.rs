@@ -375,14 +375,265 @@ impl Drive {
             s => bail!("{}", graph_error(s, response).await),
         }
     }
+
+    // Paths under a folder, such as `locks/000001.json`: what realm storage
+    // uses. OneDrive makes missing parent folders when a file is written.
+
+    /// The item at `path` under `root`, if there is one.
+    pub async fn at_path(&self, root: &ItemRef, path: &str) -> Result<Option<Item>> {
+        if path.is_empty() {
+            return Ok(Some(self.item(root).await?));
+        }
+        let response = self
+            .send(Method::GET, &child_path(root, path, ""), None)
+            .await?;
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(None),
+            s if s.is_success() => Ok(Some(response.json().await?)),
+            s => bail!("{}", graph_error(s, response).await),
+        }
+    }
+
+    /// Everything in the folder `path` under `root`; nothing if it is missing.
+    pub async fn list_path(&self, root: &ItemRef, path: &str) -> Result<Vec<Item>> {
+        if path.is_empty() {
+            return self.list(root).await;
+        }
+        let first = format!(
+            "{}:/children?$top=1000",
+            child_path(root, path, "").trim_end_matches(':')
+        );
+        let response = self.send(Method::GET, &first, None).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            bail!("{}", graph_error(status, response).await);
+        }
+        #[derive(Deserialize)]
+        struct Page {
+            value: Vec<Item>,
+            #[serde(rename = "@odata.nextLink")]
+            next: Option<String>,
+        }
+        let page: Page = response
+            .json()
+            .await
+            .context("unexpected answer from OneDrive")?;
+        let mut items = page.value;
+        if let Some(next) = page.next {
+            items.extend(self.list_url(&next).await?);
+        }
+        Ok(items)
+    }
+
+    /// [`Drive::create_new`] for a path under `root`.
+    pub async fn create_new_at(
+        &self,
+        root: &ItemRef,
+        path: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Option<Item>> {
+        let path = child_path(
+            root,
+            path,
+            ":/content?@microsoft.graph.conflictBehavior=fail",
+        );
+        let response = self
+            .send(
+                Method::PUT,
+                &path,
+                Some(("application/octet-stream", bytes)),
+            )
+            .await?;
+        match response.status() {
+            s if s.is_success() => Ok(Some(response.json().await?)),
+            StatusCode::CONFLICT => Ok(None),
+            s => bail!("{}", graph_error(s, response).await),
+        }
+    }
+
+    /// [`Drive::put`] for a path under `root`.
+    pub async fn put_at(&self, root: &ItemRef, path: &str, bytes: Vec<u8>) -> Result<Item> {
+        let path = child_path(
+            root,
+            path,
+            ":/content?@microsoft.graph.conflictBehavior=replace",
+        );
+        self.json(
+            Method::PUT,
+            &path,
+            Some(("application/octet-stream", bytes)),
+        )
+        .await
+    }
+
+    /// Uploads a file of any size to `path` under `root`, unless something
+    /// is already there (then false). Large files go up in pieces through an
+    /// upload session; OneDrive shows the file only once it is complete.
+    pub async fn upload_new_at(
+        &self,
+        root: &ItemRef,
+        path: &str,
+        file: &std::path::Path,
+    ) -> Result<bool> {
+        let size = std::fs::metadata(file)
+            .with_context(|| format!("could not read {}", file.display()))?
+            .len();
+        if size <= SIMPLE_UPLOAD_LIMIT {
+            let bytes = std::fs::read(file)
+                .with_context(|| format!("could not read {}", file.display()))?;
+            return Ok(self.create_new_at(root, path, bytes).await?.is_some());
+        }
+        if self.at_path(root, path).await?.is_some() {
+            return Ok(false);
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Session {
+            upload_url: String,
+        }
+        let body = serde_json::json!({
+            "item": { "@microsoft.graph.conflictBehavior": "fail" }
+        });
+        let response = self
+            .send(
+                Method::POST,
+                &child_path(root, path, ":/createUploadSession"),
+                Some(("application/json", serde_json::to_vec(&body)?)),
+            )
+            .await?;
+        match response.status() {
+            StatusCode::CONFLICT => return Ok(false),
+            s if !s.is_success() => bail!("{}", graph_error(s, response).await),
+            _ => {}
+        }
+        let session: Session = response
+            .json()
+            .await
+            .context("unexpected answer from OneDrive")?;
+        use std::io::{Read, Seek, SeekFrom};
+        let mut reader = std::fs::File::open(file)?;
+        let mut offset = 0u64;
+        while offset < size {
+            let len = (size - offset).min(UPLOAD_CHUNK);
+            let mut chunk = vec![0u8; len as usize];
+            reader.seek(SeekFrom::Start(offset))?;
+            reader.read_exact(&mut chunk)?;
+            let mut attempt = 0;
+            let response = loop {
+                // The upload link is pre-signed: no token.
+                let sent = self
+                    .http
+                    .put(&session.upload_url)
+                    .header(
+                        reqwest::header::CONTENT_RANGE,
+                        format!("bytes {}-{}/{}", offset, offset + len - 1, size),
+                    )
+                    .body(chunk.clone())
+                    .send()
+                    .await;
+                match sent {
+                    Ok(r)
+                        if !(r.status().is_server_error()
+                            || r.status() == StatusCode::TOO_MANY_REQUESTS) =>
+                    {
+                        break r;
+                    }
+                    _ if attempt < RETRIES => {
+                        tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                        attempt += 1;
+                    }
+                    Ok(r) => break r,
+                    Err(e) => return Err(e).context("could not reach OneDrive"),
+                }
+            };
+            match response.status() {
+                StatusCode::CONFLICT => return Ok(false),
+                s if !s.is_success() => bail!("could not upload {path}: {s}"),
+                _ => {}
+            }
+            offset += len;
+        }
+        Ok(true)
+    }
+
+    /// Downloads a file of any size to `to`, through a temporary file.
+    pub async fn download_to(&self, file: &Item, to: &std::path::Path) -> Result<()> {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let url = match &file.download_url {
+            Some(url) => url.clone(),
+            None => {
+                let at = file.at().context("the file has no address")?;
+                self.item(&at)
+                    .await?
+                    .download_url
+                    .context("OneDrive gave no download link")?
+            }
+        };
+        if let Some(parent) = to.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut tmp = to.as_os_str().to_owned();
+        tmp.push(".download");
+        let tmp = std::path::PathBuf::from(tmp);
+        let mut attempt = 0;
+        loop {
+            let result: Result<()> = async {
+                let response = self
+                    .http
+                    .get(&url)
+                    .send()
+                    .await
+                    .context("could not reach OneDrive")?;
+                if !response.status().is_success() {
+                    bail!("could not download {}: {}", file.name, response.status());
+                }
+                let mut out = tokio::fs::File::create(&tmp).await?;
+                let mut stream = response.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    out.write_all(&chunk.context("the download was cut off")?)
+                        .await?;
+                }
+                out.flush().await?;
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => break,
+                Err(_) if attempt < RETRIES => {
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                    attempt += 1;
+                }
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(e);
+                }
+            }
+        }
+        tokio::fs::rename(&tmp, to)
+            .await
+            .with_context(|| format!("could not write {}", to.display()))?;
+        Ok(())
+    }
 }
+
+/// Files up to this size go up in one request.
+const SIMPLE_UPLOAD_LIMIT: u64 = 4 * 1024 * 1024;
+/// Upload session pieces must be multiples of 320 KiB.
+const UPLOAD_CHUNK: u64 = 320 * 1024 * 32;
 
 fn child_path(folder: &ItemRef, name: &str, rest: &str) -> String {
     format!(
         "/drives/{}/items/{}:/{}:{}",
         folder.drive,
         folder.item,
-        utf8_percent_encode(name, SEGMENT),
+        name.split('/')
+            .map(|part| utf8_percent_encode(part, SEGMENT).to_string())
+            .collect::<Vec<_>>()
+            .join("/"),
         rest.strip_prefix(':').unwrap_or(rest)
     )
 }
@@ -423,7 +674,7 @@ mod tests {
         };
         assert_eq!(
             child_path(&at, "My realm/x?.json", ""),
-            "/drives/d1/items/i1:/My%20realm%2Fx%3F.json:"
+            "/drives/d1/items/i1:/My%20realm/x%3F.json:"
         );
         assert_eq!(
             child_path(&at, "000001.json", ":/content?a=b"),

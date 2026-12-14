@@ -13,7 +13,8 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-reqwest = { version = "0.13", features = ["json", "query", "form"] }
+reqwest = { version = "0.13", features = ["json", "query", "form", "stream"] }
+async-trait = "0.1"
 base64 = "0.22"
 ferinth = "2.13"
 directories = "6"
@@ -38,6 +39,7 @@ jiff = { version = "0.2", features = ["serde"] }
 url = "2"
 percent-encoding = "2"
 getrandom = "0.3"
+zstd = "0.13"
 
 [dev-dependencies]
 tempfile = "3"

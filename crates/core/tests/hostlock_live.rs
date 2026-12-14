@@ -9,9 +9,10 @@
 //! deletes it afterwards.
 
 use baleya_core::account::Account;
-use baleya_core::hostlock::{self, Beat, Holder, Take, Timing};
+use baleya_core::hostlock::{self, Beat, Holder, Me, Take, Timing};
 use baleya_core::onedrive::Drive;
 use baleya_core::paths::Dirs;
+use baleya_core::store::{OneDriveStore, SharedStore};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +27,13 @@ async fn one_host_at_a_time() {
     let app = drive.app_folder().await.unwrap().at().unwrap();
     let name = format!("lock-test-{}", std::process::id());
     let realm = drive.folder(&app, &name).await.unwrap().at().unwrap();
+    let store: SharedStore = Arc::new(OneDriveStore::new(drive.clone(), realm.clone()));
+    let profile = drive.account().profile().clone();
+    let me = move |machine: &str| Me {
+        account: profile.id.clone(),
+        name: profile.name.clone(),
+        machine: machine.to_string(),
+    };
     let timing = Timing {
         beat_every: Duration::from_secs(2),
         stale_after: Duration::from_secs(20),
@@ -34,10 +42,8 @@ async fn one_host_at_a_time() {
     // Ten computers try to host at once: exactly one gets the lock.
     for round in 0..3 {
         let attempts = (0..10).map(|i| {
-            let (drive, realm) = (drive.clone(), realm.clone());
-            tokio::spawn(async move {
-                hostlock::take(&drive, &realm, &format!("machine-{round}-{i}"), timing).await
-            })
+            let (store, me) = (store.clone(), me(&format!("machine-{round}-{i}")));
+            tokio::spawn(async move { hostlock::take(&store, &me, timing).await })
         });
         let mut winners = Vec::new();
         for attempt in futures_util::future::join_all(attempts).await {
@@ -49,34 +55,26 @@ async fn one_host_at_a_time() {
         assert_eq!(winners.len(), 1, "round {round}");
         let lock = winners.remove(0);
         assert!(matches!(
-            hostlock::holder(&drive, &realm, timing).await.unwrap(),
+            hostlock::holder(&store, timing).await.unwrap(),
             Holder::Host { lock: l, .. } if l.generation == lock.generation()
         ));
         lock.release().await.unwrap();
         assert!(matches!(
-            hostlock::holder(&drive, &realm, timing).await.unwrap(),
+            hostlock::holder(&store, timing).await.unwrap(),
             Holder::Nobody { .. }
         ));
     }
 
     // A host that goes quiet loses the lock, and learns so on its next beat.
-    let Take::Taken(sleepy) = hostlock::take(&drive, &realm, "sleepy", timing)
-        .await
-        .unwrap()
-    else {
+    let Take::Taken(sleepy) = hostlock::take(&store, &me("sleepy"), timing).await.unwrap() else {
         panic!("the realm should be free");
     };
     assert!(matches!(
-        hostlock::take(&drive, &realm, "eager", timing)
-            .await
-            .unwrap(),
+        hostlock::take(&store, &me("eager"), timing).await.unwrap(),
         Take::Held { .. }
     ));
     tokio::time::sleep(Duration::from_secs(25)).await;
-    let Take::Taken(eager) = hostlock::take(&drive, &realm, "eager", timing)
-        .await
-        .unwrap()
-    else {
+    let Take::Taken(eager) = hostlock::take(&store, &me("eager"), timing).await.unwrap() else {
         panic!("a quiet host's lock should be free to take");
     };
     match sleepy.beat().await.unwrap() {
