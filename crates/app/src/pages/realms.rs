@@ -160,7 +160,9 @@ fn realm_card(
     };
     let color = match &status {
         RealmStatus::You | RealmStatus::Hosted(_) => theme.success,
-        RealmStatus::Starting(_) | RealmStatus::Saving(_) => theme.warning,
+        RealmStatus::YouStarting | RealmStatus::Starting(_) | RealmStatus::Saving(_) => {
+            theme.warning
+        }
         _ => theme.muted_foreground,
     };
 
@@ -176,7 +178,7 @@ fn realm_card(
                 .on_click(move |_, window, cx| host(&state, &key, window, cx))
                 .into_any_element()
         }
-        RealmStatus::You => {
+        RealmStatus::You | RealmStatus::YouStarting => {
             let (state, id) = (state.clone(), view.local.clone().unwrap_or_default());
             Button::new(button_id("stop"))
                 .small()

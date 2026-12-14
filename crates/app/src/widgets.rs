@@ -80,7 +80,9 @@ pub fn status_badge(status: RunStatus, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let color = match status {
         RunStatus::Running => theme.success,
-        RunStatus::Starting | RunStatus::Stopping | RunStatus::Saving => theme.warning,
+        RunStatus::Starting | RunStatus::Opening | RunStatus::Stopping | RunStatus::Saving => {
+            theme.warning
+        }
         RunStatus::Crashed => theme.danger,
         RunStatus::Stopped => theme.muted_foreground,
     };

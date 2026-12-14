@@ -342,7 +342,7 @@ impl Session {
                                         no_tunnel = Some(format!("{error:#}"));
                                         break Ok(None);
                                     }
-                                    self.status(format!("Could not reach Cloudflare ({error:#}); trying again"));
+                                    self.status(retrying(&format!("{error:#}")));
                                     tunnel_retry = Some(Box::pin(tokio::time::sleep(TUNNEL_RETRY)));
                                 }
                             }
@@ -386,7 +386,7 @@ impl Session {
                             no_tunnel = Some(error);
                             break Ok(None);
                         }
-                        self.status(format!("Could not reach Cloudflare ({error}); trying again"));
+                        self.status(retrying(&error));
                         tunnel_retry = Some(Box::pin(tokio::time::sleep(TUNNEL_RETRY)));
                     }
                 },
@@ -402,7 +402,7 @@ impl Session {
                                 no_tunnel = Some(format!("{error:#}"));
                                 break Ok(None);
                             }
-                            self.status(format!("Could not reach Cloudflare ({error:#}); trying again"));
+                            self.status(retrying(&format!("{error:#}")));
                             tunnel_retry = Some(Box::pin(tokio::time::sleep(TUNNEL_RETRY)));
                         }
                     }
@@ -470,8 +470,9 @@ impl Session {
         self.lock.release().await?;
         if let Some(why) = no_tunnel {
             bail!(
-                "could not reach Cloudflare, so friends could not join, and hosting stopped. \
-                 Check your internet connection and try again ({why})"
+                "hosting stopped, because friends could not join: {}. \
+                 Check your internet connection and try again.",
+                why.trim_end_matches('.')
             );
         }
         self.status("Done");
@@ -631,6 +632,14 @@ impl Session {
         }
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("could not save")))
     }
+}
+
+/// The line shown while the tunnel is down and another try is coming.
+fn retrying(error: &str) -> String {
+    format!(
+        "The tunnel for friends is down ({}); trying again",
+        error.trim_end_matches('.')
+    )
 }
 
 #[cfg(test)]

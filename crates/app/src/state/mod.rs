@@ -43,6 +43,9 @@ pub enum Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
     Starting,
+    /// A realm's server is up, but friends cannot join until the tunnel
+    /// connects.
+    Opening,
     Running,
     Stopping,
     /// A realm's server stopped; its world is uploading.
@@ -55,6 +58,7 @@ impl RunStatus {
     pub fn label(self) -> &'static str {
         match self {
             RunStatus::Starting => "Starting",
+            RunStatus::Opening => "Opening tunnel",
             RunStatus::Running => "Running",
             RunStatus::Stopping => "Stopping",
             RunStatus::Saving => "Saving",
@@ -66,7 +70,11 @@ impl RunStatus {
     pub fn is_live(self) -> bool {
         matches!(
             self,
-            RunStatus::Starting | RunStatus::Running | RunStatus::Stopping | RunStatus::Saving
+            RunStatus::Starting
+                | RunStatus::Opening
+                | RunStatus::Running
+                | RunStatus::Stopping
+                | RunStatus::Saving
         )
     }
 }

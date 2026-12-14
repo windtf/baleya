@@ -55,3 +55,12 @@ pub fn bytes(n: u64) -> String {
         format!("{:.1} GB", n as f64 / (1024 * MB) as f64)
     }
 }
+
+/// `text` with its first letter in capitals, for an error shown on its own.
+pub fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}

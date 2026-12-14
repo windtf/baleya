@@ -46,6 +46,8 @@ pub enum RealmStatus {
     Unknown,
     Nobody,
     You,
+    /// You host it, but friends cannot join yet.
+    YouStarting,
     Starting(String),
     Hosted(String),
     Saving(String),
@@ -57,6 +59,7 @@ impl RealmStatus {
             RealmStatus::Unknown => "Checking…".into(),
             RealmStatus::Nobody => "Nobody is hosting".into(),
             RealmStatus::You => "You're hosting".into(),
+            RealmStatus::YouStarting => "You're starting it".into(),
             RealmStatus::Starting(name) => format!("{name} is starting it"),
             RealmStatus::Hosted(name) => format!("Hosted by {name}"),
             RealmStatus::Saving(name) => format!("{name} is saving the world…"),
@@ -273,7 +276,10 @@ impl AppState {
             && let Some(session) = self.sessions.get(id)
             && session.status.is_live()
         {
-            return RealmStatus::You;
+            return match session.status {
+                RunStatus::Starting | RunStatus::Opening => RealmStatus::YouStarting,
+                _ => RealmStatus::You,
+            };
         }
         match &view.holder {
             None => RealmStatus::Unknown,
@@ -447,8 +453,11 @@ impl AppState {
                 line(session, text);
             }
             HostEvent::Status(text) => {
-                if text.starts_with("Friends cannot join") {
+                if text.starts_with("The tunnel for friends is down") {
                     session.tunnel = TunnelState::Failed(text.clone().into());
+                    if session.status == RunStatus::Running {
+                        session.status = RunStatus::Opening;
+                    }
                 }
                 if text == "Saving the world" {
                     session.status = RunStatus::Saving;
@@ -462,7 +471,8 @@ impl AppState {
                 }
             }
             HostEvent::Ready { port } => {
-                session.status = RunStatus::Running;
+                // Running only once friends can join too.
+                session.status = RunStatus::Opening;
                 session.port = Some(port);
                 session.progress = None;
                 // You play your own realm straight, without Cloudflare.
@@ -471,6 +481,7 @@ impl AppState {
                 self.reload_servers(cx);
             }
             HostEvent::Tunnel(host) => {
+                session.status = RunStatus::Running;
                 session.tunnel = TunnelState::Ready(host.into());
             }
             HostEvent::Saved { bytes, .. } => {
@@ -496,10 +507,9 @@ impl AppState {
                 );
             }
             HostEvent::Ended(result) => {
-                session.status = match &result {
-                    Ok(()) => RunStatus::Stopped,
-                    Err(_) => RunStatus::Crashed,
-                };
+                // Hosting can end in an error (no tunnel, a failed upload)
+                // while the server itself stopped cleanly: that is no crash.
+                session.status = RunStatus::Stopped;
                 session.hosting = None;
                 session.players.clear();
                 session.started_at = None;
@@ -511,8 +521,9 @@ impl AppState {
                         "» Saved and handed back: anyone in the realm can host it now".into(),
                     ),
                     Err(error) => {
+                        let error = crate::format::sentence(&error.to_string());
                         line(session, format!("» {error}"));
-                        self.notify_error(format!("Hosting ended: {error}"));
+                        self.notify_error(error);
                     }
                 }
                 // Keep following the realm, now through whoever hosts next.
