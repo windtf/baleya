@@ -10,7 +10,7 @@
 //! or installed from the `.deb`, is left alone.
 
 use anyhow::{Context as _, Result};
-use cargo_packager_updater::{semver::Version, Config, Update, UpdaterBuilder};
+use cargo_packager_updater::{Config, Update, UpdaterBuilder, semver::Version};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -21,8 +21,14 @@ const ENDPOINT: &str = "https://github.com/windtf/baleya/releases/latest/downloa
 /// The public half of the key that signs releases.
 const PUBLIC_KEY: &str = include_str!("../assets/update-key.pub");
 
-/// The running copy, if it is one that can update itself.
+/// The running copy, if it is one that can update itself. Found once: after
+/// an update replaces the file, the system reports the old, deleted one.
 fn installed_copy() -> Option<PathBuf> {
+    static COPY: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    COPY.get_or_init(find_installed_copy).clone()
+}
+
+fn find_installed_copy() -> Option<PathBuf> {
     // For testing: any build updates from this endpoint.
     if std::env::var_os("BALEYA_UPDATE_ENDPOINT").is_some() {
         return std::env::current_exe().ok();
@@ -94,7 +100,11 @@ pub fn install_and_relaunch(update: &Update, bytes: Vec<u8>) -> Result<()> {
     update
         .install(bytes)
         .context("could not install the update")?;
-    relaunch()
+    // The new version is in place either way; the user can open it.
+    if let Err(error) = relaunch() {
+        tracing::warn!("could not start the new version: {error:#}");
+    }
+    Ok(())
 }
 
 /// Starts the freshly installed copy.
@@ -150,7 +160,9 @@ mod tests {
         let endpoint = std::env::var("BALEYA_TEST_BAD_ENDPOINT").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("Baleya.AppImage");
-        let found = check_at(&endpoint, exe, "0.1.0").unwrap().expect("an update");
+        let found = check_at(&endpoint, exe, "0.1.0")
+            .unwrap()
+            .expect("an update");
         assert!(download(&found, |_| {}).is_err());
     }
 }

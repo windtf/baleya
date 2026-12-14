@@ -21,8 +21,8 @@ use std::time::Instant;
 mod realms;
 mod update;
 
-pub use update::UpdateState;
 pub use realms::{Auth, RealmStatus, RealmView};
+pub use update::UpdateState;
 
 /// Console lines kept per server. Older lines are dropped; the full log is in
 /// the server's `logs/` folder.

@@ -300,11 +300,9 @@ impl Workspace {
         let body: AnyElement = match &update {
             UpdateState::None => return None,
             UpdateState::Available(_) => button("Update and restart").into_any_element(),
-            UpdateState::Downloading(_, share) => {
-                Progress::new("update-progress")
-                    .value(share.map_or(0.0, |f| f * 100.0))
-                    .into_any_element()
-            }
+            UpdateState::Downloading(_, share) => Progress::new("update-progress")
+                .value(share.map_or(0.0, |f| f * 100.0))
+                .into_any_element(),
             UpdateState::Ready(..) => div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
@@ -334,6 +332,7 @@ impl Workspace {
                 .rounded(theme.radius)
                 .border_1()
                 .border_color(theme.border)
+                .bg(theme.background)
                 .child(div().text_xs().font_medium().child(title))
                 .child(body),
         )
@@ -476,11 +475,22 @@ impl Render for Workspace {
             } else {
                 crate::pages::signin::render(&self.state, cx).into_any_element()
             };
+            // No sidebar here, so the update card floats in a corner.
+            let update = self.update_card(cx).map(|card| {
+                div()
+                    .absolute()
+                    .bottom_4()
+                    .right_4()
+                    .w(px(260.))
+                    .child(card)
+            });
             return div()
+                .relative()
                 .size_full()
                 .text_color(cx.theme().foreground)
                 .on_action(cx.listener(Self::quit))
                 .child(screen)
+                .children(update)
                 .into_any_element();
         }
         h_flex()
