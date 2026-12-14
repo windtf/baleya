@@ -127,7 +127,8 @@ fn relaunch() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+// The tests install over a stand-in AppImage, so they run on Linux only.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -136,7 +137,6 @@ mod tests {
     /// file signed with Baleya's key; see README.md, "Updates".
     #[test]
     #[ignore]
-    #[cfg(target_os = "linux")]
     fn installs_a_signed_release() {
         let endpoint = std::env::var("BALEYA_TEST_ENDPOINT").unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -155,7 +155,6 @@ mod tests {
     /// A file whose signature does not match is refused.
     #[test]
     #[ignore]
-    #[cfg(target_os = "linux")]
     fn refuses_a_bad_signature() {
         let endpoint = std::env::var("BALEYA_TEST_BAD_ENDPOINT").unwrap();
         let dir = tempfile::tempdir().unwrap();
