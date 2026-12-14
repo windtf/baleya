@@ -48,6 +48,12 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1180.), px(760.)), cx)),
                 window_min_size: Some(size(px(860.), px(560.))),
+                // Only X11 reads this; Windows and macOS take the icon from
+                // the executable.
+                icon: image::load_from_memory(assets::ICON_PNG)
+                    .ok()
+                    .map(|icon| std::sync::Arc::new(icon.into_rgba8())),
+                app_id: Some("baleya".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Baleya".into()),
                     ..Default::default()

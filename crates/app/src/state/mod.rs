@@ -33,6 +33,8 @@ pub enum Page {
     DiscoverModpacks,
     /// Browse mods to add to this server.
     DiscoverMods(String),
+    /// How to use Baleya.
+    Guide,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

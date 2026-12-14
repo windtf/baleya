@@ -1,3 +1,5 @@
+<img src="crates/app/assets/logo.svg" alt="" width="96" align="right">
+
 # Baleya
 
 A fast desktop launcher for modded Minecraft **servers**. Pick a Minecraft
@@ -12,6 +14,9 @@ Rust with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com). None of
 it is copied from the Modrinth App, which is GPL-licensed.
 
 ![Servers](docs/screenshots/servers.png)
+
+**New to Baleya?** Read [the guide](GUIDE.md). The app shows the same guide
+on its Guide page.
 
 ## What it does
 
@@ -62,9 +67,11 @@ it is copied from the Modrinth App, which is GPL-licensed.
     the last changes, then hands the realm back. If nobody is hosting, or
     the host is saving, Minecraft says so when you try to join. This works
     for every Minecraft version Baleya runs, back to 1.2.5.
-  - **Uploads are small.** Unchanged files never upload twice, mods that
-    Modrinth hosts are linked instead of uploaded, and world region files are
-    packed with zstd to about a quarter of their size.
+  - **Uploads are small.** Unchanged files never upload twice, and mods that
+    Modrinth hosts are linked instead of uploaded. World region files are
+    packed with zstd to a third or a half of their size, and when a region
+    changes, only what changed inside its chunks uploads: on a test world,
+    a save that changed 1035 chunks sent 434 KB instead of 4.4 MB.
   - Servers made before realms move into OneDrive the first time you sign
     in. Until you sign in, Baleya shows only its sign-in screen.
 - **See how it is doing.** While a server runs: players online (hover for
@@ -155,6 +162,16 @@ cargo run -p baleya-cli -- --help   # the same features from a terminal
 ```
 
 On Linux you also need `libxkbcommon-dev`, `libxkbcommon-x11-dev` and Vulkan.
+
+### The icon
+
+`crates/app/assets/logo.svg` is the logo. `icon.svg` puts it on a white
+rounded square, so it shows on any background; the platform icons are
+rendered from it: `icon.ico` is built into the Windows executables,
+`icon.icns` is for a macOS app bundle, and `icon.png` (256 pixels) is the
+window icon on Linux. Inside the app, the logo is drawn from
+`logo-lines.svg` and `logo-accent.svg`, one per color, so it stays sharp at
+any size and its lines follow the theme.
 
 CI builds the app for macOS, Windows and Linux on every push; download the
 `baleya-<OS>` artifact from the Actions tab to try it without building.
@@ -287,7 +304,12 @@ crates/app    baleya: the GPUI desktop app
   `eula.txt` are not synced.
 - `region`: packs region files for storage, like the Linear format: every
   chunk is unpacked and the whole file compressed with zstd. A packed
-  region turns back into a normal region file on download.
+  region turns back into a normal region file on download. A changed region
+  uploads as a patch: each changed chunk is compressed with its last version
+  as the zstd dictionary, so it costs only what changed. The uploader keeps
+  a packed copy of each region as last synced (`.baleya/synced`); readers
+  apply the patches in order. Once a region's patches add up to its own
+  size, the next save stores it whole again.
 - `host`: hosting a realm: takes the lock, downloads what changed, runs the
   server, opens the tunnel, saves while running (`save-off`,
   `save-all flush`, copy, `save-on`, upload), and hands the realm back on

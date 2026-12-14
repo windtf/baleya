@@ -171,3 +171,26 @@ pub fn eula_row(
         .into_any_element()
     }
 }
+
+/// Baleya's logo. Its two colors are two drawings, one on top of the
+/// other, so each stays sharp at any size and the lines follow the theme.
+pub fn logo(size: gpui_kit::Pixels, cx: &gpui_kit::App) -> gpui_kit::Div {
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::{ParentElement as _, Styled as _};
+    let layer = |path: &'static str, color: gpui_kit::Hsla| {
+        gpui_kit::svg()
+            .path(path)
+            .absolute()
+            .size(size)
+            .text_color(color)
+    };
+    gpui_kit::div()
+        .relative()
+        .flex_none()
+        .size(size)
+        .child(layer(crate::assets::LOGO_LINES, cx.theme().foreground))
+        .child(layer(
+            crate::assets::LOGO_ACCENT,
+            gpui_kit::rgb(crate::assets::LOGO_TEAL).into(),
+        ))
+}

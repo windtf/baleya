@@ -107,7 +107,7 @@ impl Workspace {
                     self.discover = Some(cx.new(|cx| DiscoverPage::new(state, target, window, cx)));
                 }
             }
-            Page::Servers => {}
+            Page::Servers | Page::Guide => {}
         }
     }
 
@@ -230,7 +230,6 @@ impl Workspace {
         }
 
         let jobs = state.jobs.clone();
-        let theme = cx.theme();
         Sidebar::new("sidebar")
             .w(px(232.))
             .header(
@@ -239,17 +238,7 @@ impl Workspace {
                         .w_full()
                         .gap_2()
                         .items_center()
-                        .child(
-                            div()
-                                .size_7()
-                                .rounded(theme.radius)
-                                .bg(theme.primary)
-                                .text_color(theme.primary_foreground)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(Icon::new(Lucide::Blocks).small()),
-                        )
+                        .child(widgets::logo(px(30.), cx))
                         .child(div().flex_1().font_semibold().child("Baleya"))
                         .child(theme_button),
                 ),
@@ -263,6 +252,7 @@ impl Workspace {
                         Page::DiscoverModpacks,
                         &self.state,
                     ),
+                    nav("Guide", Lucide::BookOpen, Page::Guide, &self.state),
                 ])),
             )
             .when(live > 0, |this| {
@@ -406,15 +396,21 @@ impl Render for Workspace {
                 Some(page) => page.clone().into_any_element(),
                 None => div().into_any_element(),
             },
+            Page::Guide => crate::pages::guide::render(&self.state, false, cx).into_any_element(),
         };
         let quitting = self.state.read(cx).quitting;
         let signed_out = self.state.read(cx).profile().is_none();
         if signed_out {
+            let screen = if page == Page::Guide {
+                crate::pages::guide::render(&self.state, true, cx).into_any_element()
+            } else {
+                crate::pages::signin::render(&self.state, cx).into_any_element()
+            };
             return div()
                 .size_full()
                 .text_color(cx.theme().foreground)
                 .on_action(cx.listener(Self::quit))
-                .child(crate::pages::signin::render(&self.state, cx))
+                .child(screen)
                 .into_any_element();
         }
         h_flex()

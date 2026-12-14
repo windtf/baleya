@@ -1,6 +1,6 @@
 //! The sign-in screen, shown until a Microsoft account is signed in.
 
-use crate::state::{AppState, Auth};
+use crate::state::{AppState, Auth, Page};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _};
@@ -112,17 +112,7 @@ pub fn render(state: &Entity<AppState>, cx: &mut App) -> impl IntoElement {
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(
-                            div()
-                                .size_8()
-                                .rounded(theme.radius)
-                                .bg(theme.primary)
-                                .text_color(theme.primary_foreground)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(Icon::new(Lucide::Blocks)),
-                        )
+                        .child(crate::widgets::logo(px(40.), cx))
                         .child(div().text_lg().font_semibold().child("Baleya")),
                 )
                 .child(
@@ -146,6 +136,21 @@ pub fn render(state: &Entity<AppState>, cx: &mut App) -> impl IntoElement {
                         .child(point("One host at a time, so the world never splits"))
                         .child(point("No port forwarding: friends join through Cloudflare")),
                 )
-                .child(body),
+                .child(body)
+                .child(
+                    div().flex().justify_center().child(
+                        Button::new("open-guide")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(Lucide::BookOpen))
+                            .label("New here? Read how Baleya works")
+                            .on_click({
+                                let state = state.clone();
+                                move |_, _, cx| {
+                                    state.update(cx, |s, cx| s.navigate(Page::Guide, cx))
+                                }
+                            }),
+                    ),
+                ),
         )
 }

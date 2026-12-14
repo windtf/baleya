@@ -16,3 +16,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 gpui-kit = "0.13"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+embed-resource = "3"
