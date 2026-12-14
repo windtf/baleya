@@ -53,7 +53,7 @@ impl Generation {
 
     /// `000043.json`.
     pub fn file_name(self) -> String {
-        format!("{self}.json")
+        format!("{:06}.json", self.0)
     }
 
     /// Reads `000043.json`; anything else is not a lock.
@@ -71,7 +71,7 @@ impl Generation {
 
 impl fmt::Display for Generation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:06}", self.0)
+        write!(f, "{}", self.0)
     }
 }
 
@@ -88,7 +88,7 @@ pub struct ManifestId {
 impl ManifestId {
     /// `000043-00000007.json`.
     pub fn file_name(self) -> String {
-        format!("{}-{:08}.json", self.generation, self.seq)
+        format!("{:06}-{:08}.json", self.generation.0, self.seq)
     }
 
     pub fn from_file_name(name: &str) -> Option<Self> {

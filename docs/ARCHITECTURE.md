@@ -129,6 +129,16 @@ crates/app    baleya: the GPUI desktop app
   and account come from OneDrive's record of who created the lock file,
   not from what the lock file says, so nobody can host under another
   name. Tested live: `tests/hostlock_live.rs`.
+- `ids` and `util::RelPath`: rules kept by types rather than by tests.
+  An `AccountId` is lower case from the start, so two IDs are equal
+  exactly when they name one account. `Generation` and `ManifestId` sort
+  the way locks and snapshots must. A `RelPath` is checked where a path
+  enters (a modpack, an archive, a realm), so a file Baleya writes can
+  never land outside the server folder. Likewise `HostState::Running`
+  carries its tunnel, so no heartbeat can say a realm is running when
+  nobody could join it, and `realm::RealmCode` is parsed once, at the
+  edge. Parsers of outside data (handshakes, pack formats, log lines) keep
+  their tests, since no type can check those.
 - `handshake`: reads the first packet of every Minecraft protocol: 1.7 and
   later, 1.3 to 1.6, 1.2.5 and the old server-list pings.
 - `stats`: CPU and memory of the server process, via
