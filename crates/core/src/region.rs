@@ -237,6 +237,37 @@ pub(crate) mod tests {
         assert_eq!(back.len() % SECTOR, 0);
     }
 
+    /// How much packing saves on a real world:
+    /// `BALEYA_REGIONS=/path/to/world cargo test -p baleya-core --lib region::tests::measure -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a world"]
+    fn measure() {
+        let root = std::path::PathBuf::from(std::env::var("BALEYA_REGIONS").unwrap());
+        let (mut files, mut raw, mut packed) = (0, 0u64, 0u64);
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if is_region_path(&path.to_string_lossy()) {
+                    let bytes = std::fs::read(&path).unwrap();
+                    let Ok(small) = pack(&bytes) else { continue };
+                    assert_eq!(chunks(&unpack(&small).unwrap()), chunks(&bytes));
+                    files += 1;
+                    raw += bytes.len() as u64;
+                    packed += small.len() as u64;
+                }
+            }
+        }
+        println!(
+            "{files} region files: {:.1} MB as Minecraft keeps them, {:.1} MB packed ({:.0}%)",
+            raw as f64 / 1e6,
+            packed as f64 / 1e6,
+            packed as f64 * 100.0 / raw as f64
+        );
+    }
+
     #[test]
     fn refuses_damage() {
         let mut packed = pack(&sample()).unwrap();

@@ -82,7 +82,9 @@ async fn a_realm_moves_between_two_computers() {
         &a,
         NewServer {
             name: "Test realm".into(),
-            game_version: "1.20.1".into(),
+            // Old versions print other save messages; try them with
+            // BALEYA_TEST_MC=1.6.4 and so on.
+            game_version: std::env::var("BALEYA_TEST_MC").unwrap_or_else(|_| "1.20.1".into()),
             loader: Loader::Vanilla,
             loader_version: None,
             memory_mb: 1024,

@@ -636,6 +636,16 @@ pub async fn pull(
     };
     std::fs::create_dir_all(dir)?;
     let mut state = LocalState::load(dir);
+    // Nobody saved the realm since this computer last did: what is here is
+    // the same or newer (changes made after the last upload, before a crash
+    // or while not hosting). Keep it; the next save uploads it.
+    if state
+        .remote
+        .as_ref()
+        .is_some_and(|r| r.name() == manifest.name())
+    {
+        return Ok(Some(manifest));
+    }
 
     // What is here now.
     let found = {
@@ -945,6 +955,15 @@ mod tests {
         );
         let state_b = LocalState::load(b.path());
         assert!(!changed_since(b.path(), &state_b));
+
+        // B's copy changes after its last save (say B crashed): hosting
+        // again keeps B's newer copy instead of the older upload.
+        write(b.path(), "world/level.dat", "level 3, not uploaded");
+        pull(&store, b.path(), None, &quiet).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(b.path().join("world/level.dat")).unwrap(),
+            "level 3, not uploaded"
+        );
 
         // A slept through B's takeover: its upload is refused.
         write(a.path(), "world/level.dat", "stale");
