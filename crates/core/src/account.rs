@@ -224,24 +224,35 @@ impl Account {
             .append_pair("prompt", "select_account");
         open(url.as_str());
 
-        let code = tokio::time::timeout(BROWSER_TIMEOUT, wait_for_code(v4, v6, &state))
+        let (code, mut browser) =
+            tokio::time::timeout(BROWSER_TIMEOUT, wait_for_code(v4, v6, &state))
+                .await
+                .map_err(|_| anyhow!("sign-in took longer than five minutes; try again"))??;
+        // Finish signing in before telling the browser it worked.
+        let signed_in = async {
+            let tokens = token_request(
+                &http,
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("code", &code),
+                    ("redirect_uri", &redirect),
+                    ("code_verifier", &verifier),
+                ],
+            )
             .await
-            .map_err(|_| anyhow!("sign-in took longer than five minutes; try again"))??;
-        let tokens = token_request(
-            &http,
-            &[
-                ("grant_type", "authorization_code"),
-                ("code", &code),
-                ("redirect_uri", &redirect),
-                ("code_verifier", &verifier),
-            ],
-        )
-        .await
-        .map_err(|e| match e {
-            TokenError::Refused(why) => anyhow!("Microsoft refused the sign-in: {why}"),
-            TokenError::Other(e) => e,
-        })?;
-        finish(dirs, http, tokens).await
+            .map_err(|e| match e {
+                TokenError::Refused(why) => anyhow!("Microsoft refused the sign-in: {why}"),
+                TokenError::Other(e) => e,
+            })?;
+            finish(dirs, http.clone(), tokens).await
+        }
+        .await;
+        let page = match &signed_in {
+            Ok(account) => Page::SignedIn(account.profile().name.clone()),
+            Err(_) => Page::Failed,
+        };
+        answer(&mut browser, "200 OK", &page.html()).await;
+        signed_in
     }
 }
 
@@ -285,8 +296,73 @@ async fn finish(dirs: &Dirs, http: reqwest::Client, tokens: Tokens) -> Result<Ac
     Ok(Account::new(file, saved))
 }
 
-/// Answers browser requests on `localhost` until one carries the code.
-async fn wait_for_code(v4: TcpListener, v6: Option<TcpListener>, state: &str) -> Result<String> {
+/// What Baleya's page in the browser says.
+enum Page {
+    SignedIn(String),
+    Failed,
+    WrongLink,
+}
+
+impl Page {
+    fn html(&self) -> String {
+        let (title, text, mark) = match self {
+            Page::SignedIn(name) => (
+                format!("Signed in as {}", escape(name)),
+                "You can close this tab and go back to Baleya.",
+                "#16a34a",
+            ),
+            Page::Failed => (
+                "Sign-in did not finish".to_string(),
+                "Go back to Baleya to see why, and try again.",
+                "#dc2626",
+            ),
+            Page::WrongLink => (
+                "This link is out of date".to_string(),
+                "It belongs to an earlier sign-in. Start again from Baleya.",
+                "#d97706",
+            ),
+        };
+        format!(
+            "<!doctype html><html lang=en><meta charset=utf-8>\
+             <meta name=viewport content=\"width=device-width\"><title>Baleya</title>\
+             <body style=\"margin:0;background:#f4f4f5;font-family:Inter,system-ui,sans-serif;\
+             color:#111827;display:flex;align-items:center;justify-content:center;min-height:100vh\">\
+             <main style=\"background:#fff;border:1px solid #e4e4e7;border-radius:14px;\
+             padding:36px 40px;max-width:380px;text-align:center\">\
+             <div style=\"width:44px;height:44px;margin:0 auto 18px;border-radius:50%;background:{mark}\"></div>\
+             <h1 style=\"margin:0 0 8px;font-size:22px\">{title}</h1>\
+             <p style=\"margin:0;color:#4b5563;line-height:1.5\">{text}</p>\
+             <p style=\"margin:22px 0 0;font-size:13px;color:#71717a\">Baleya</p></main>"
+        )
+    }
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+async fn answer(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+/// Waits for the browser to come back with the code. Returns the code and
+/// the browser's connection, still open: the page it gets says whether
+/// signing in worked, which is only known once the code is traded for
+/// tokens.
+async fn wait_for_code(
+    v4: TcpListener,
+    v6: Option<TcpListener>,
+    state: &str,
+) -> Result<(String, tokio::net::TcpStream)> {
     loop {
         let (mut stream, _) = match &v6 {
             Some(v6) => tokio::select! {
@@ -309,47 +385,18 @@ async fn wait_for_code(v4: TcpListener, v6: Option<TcpListener>, state: &str) ->
         let url = url::Url::parse(&format!("http://localhost{target}"))?;
         let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
 
-        let (outcome, page) = if let Some(code) = query.get("code") {
-            if query.get("state").map(String::as_str) != Some(state) {
-                (
-                    None,
-                    "This sign-in link is not the one Baleya opened. Try again from Baleya.",
-                )
-            } else {
-                (
-                    Some(Ok(code.clone())),
-                    "You are signed in. You can close this tab and go back to Baleya.",
-                )
+        if let Some(code) = query.get("code") {
+            if query.get("state").map(String::as_str) == Some(state) {
+                return Ok((code.clone(), stream));
             }
+            answer(&mut stream, "200 OK", &Page::WrongLink.html()).await;
         } else if let Some(error) = query.get("error") {
-            let why = query.get("error_description").unwrap_or(error).clone();
-            (
-                Some(Err(anyhow!("sign-in was cancelled or refused: {why}"))),
-                "Sign-in did not finish. Go back to Baleya and try again.",
-            )
+            answer(&mut stream, "200 OK", &Page::Failed.html()).await;
+            let why = query.get("error_description").unwrap_or(error);
+            bail!("sign-in was cancelled or refused: {why}");
         } else {
             // The browser asking for a favicon, or a stray visit.
-            (None, "")
-        };
-        let body = format!(
-            "<!doctype html><meta charset=utf-8><title>Baleya</title>\
-             <body style=\"font-family:system-ui;margin:4em auto;max-width:32em\">\
-             <h2>Baleya</h2><p>{page}</p>"
-        );
-        let status = if page.is_empty() {
-            "404 Not Found"
-        } else {
-            "200 OK"
-        };
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
-        let _ = stream.shutdown().await;
-        if let Some(outcome) = outcome {
-            return outcome;
+            answer(&mut stream, "404 Not Found", "").await;
         }
     }
 }
@@ -499,7 +546,16 @@ mod tests {
     async fn browser_redirect_hands_over_the_code() {
         let v4 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = v4.local_addr().unwrap().port();
-        let waiting = tokio::spawn(async move { wait_for_code(v4, None, "s1").await });
+        let waiting = tokio::spawn(async move {
+            let (code, mut browser) = wait_for_code(v4, None, "s1").await.unwrap();
+            answer(
+                &mut browser,
+                "200 OK",
+                &Page::SignedIn("Alex <3".into()).html(),
+            )
+            .await;
+            code
+        });
         let get = |path: &'static str| async move {
             let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
@@ -512,16 +568,22 @@ mod tests {
             out
         };
         assert!(get("/favicon.ico").await.starts_with("HTTP/1.1 404"));
-        assert!(
-            get("/?code=abc&state=wrong")
-                .await
-                .contains("not the one Baleya opened")
-        );
-        assert!(
-            get("/?code=c%2Fd&state=s1")
-                .await
-                .contains("You are signed in")
-        );
-        assert_eq!(waiting.await.unwrap().unwrap(), "c/d");
+        assert!(get("/?code=abc&state=wrong").await.contains("out of date"));
+        let page = get("/?code=c%2Fd&state=s1").await;
+        assert!(page.contains("Signed in as Alex &lt;3"), "{page}");
+        assert_eq!(waiting.await.unwrap(), "c/d");
+    }
+
+    #[test]
+    #[ignore = "writes the browser pages to $BALEYA_PAGES for a look"]
+    fn write_pages() {
+        let dir = std::path::PathBuf::from(std::env::var("BALEYA_PAGES").unwrap());
+        for (name, page) in [
+            ("signed-in", Page::SignedIn("Sam".into())),
+            ("failed", Page::Failed),
+            ("wrong-link", Page::WrongLink),
+        ] {
+            std::fs::write(dir.join(format!("{name}.html")), page.html()).unwrap();
+        }
     }
 }
