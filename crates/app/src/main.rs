@@ -58,6 +58,7 @@ fn main() {
                 let state = cx.new(|cx| {
                     let mut state = state::AppState::new(launcher.clone());
                     state.start_join_proxy(cx);
+                    state.init_account(cx);
                     state
                 });
                 cx.new(|cx| workspace::Workspace::new(state, window, cx))

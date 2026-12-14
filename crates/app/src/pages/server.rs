@@ -392,7 +392,18 @@ impl ServerPage {
         let id = self.id.clone();
         let dir = config.dir(&launcher);
 
-        let primary = if status.is_live() {
+        let is_realm = state.read(cx).is_realm_server(&id);
+        let primary = if is_realm && matches!(status, RunStatus::Stopping | RunStatus::Saving) {
+            Button::new("stop")
+                .outline()
+                .icon(Icon::new(Lucide::CloudUpload))
+                .label(if status == RunStatus::Saving {
+                    "Saving to OneDrive…"
+                } else {
+                    "Stopping…"
+                })
+                .disabled(true)
+        } else if status.is_live() {
             let state = state.clone();
             let id = id.clone();
             let stopping = status == RunStatus::Stopping;
@@ -424,7 +435,10 @@ impl ServerPage {
             Button::new("start")
                 .primary()
                 .icon(Icon::new(Lucide::Play))
-                .label("Start")
+                .label(if is_realm { "Host" } else { "Start" })
+                .when(is_realm, |b| {
+                    b.tooltip("Host this realm: you run its server, and members join you")
+                })
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.start_server(&id, cx)))
         };
 
@@ -1156,6 +1170,7 @@ impl ServerPage {
             .and_then(|s| s.started_at)
             .map_or("—".to_string(), |t| format::duration(t.elapsed()));
         let tunnel = session.map_or(TunnelState::Off, |s| s.tunnel.clone());
+        let is_realm = state.is_realm_server(&self.id);
 
         // Players on the same network.
         let local = format!("localhost:{port}");
@@ -1186,7 +1201,35 @@ impl ServerPage {
                 .child(text.to_string())
                 .into_any_element()
         };
+        let realm_note: SharedString = format!(
+            "Members click Play on this realm in Baleya, then join localhost:{}.",
+            baleya_core::join::PROXY_PORT
+        )
+        .into();
         let (internet_value, internet_note): (AnyElement, SharedString) = match tunnel.clone() {
+            TunnelState::Ready(_) if is_realm => (
+                div()
+                    .font_medium()
+                    .child("Members can join")
+                    .into_any_element(),
+                realm_note,
+            ),
+            TunnelState::Failed(error) if is_realm => (
+                div()
+                    .text_color(theme.danger)
+                    .truncate()
+                    .child("Members cannot join over the internet")
+                    .into_any_element(),
+                error,
+            ),
+            TunnelState::Off | TunnelState::Opening | TunnelState::Registering(_) if is_realm => (
+                muted(if status.is_live() {
+                    "Connecting to Cloudflare…"
+                } else {
+                    "Host the realm to play"
+                }),
+                realm_note,
+            ),
             TunnelState::Off if status.is_live() => (
                 muted("Not shared"),
                 "Sharing starts with the server.".into(),

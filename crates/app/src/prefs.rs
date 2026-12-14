@@ -12,6 +12,9 @@ pub struct Prefs {
     /// without asking again.
     #[serde(default)]
     pub eula_agreed: bool,
+    /// Servers made before realms were uploaded as realms.
+    #[serde(default)]
+    pub migrated: bool,
 }
 
 fn path(data_dir: &Path) -> PathBuf {

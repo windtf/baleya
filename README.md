@@ -2,7 +2,9 @@
 
 A fast desktop launcher for modded Minecraft **servers**. Pick a Minecraft
 version and a mod loader, or a modpack, and Baleya downloads everything and
-runs the server on your own computer. No client, no accounts, no hosting.
+runs the server on your own computer. Each server is a **realm**: its world
+lives in your OneDrive, and friends you invite can play it, or host it when
+you are away. No server to rent, no port forwarding.
 
 The layout follows the familiar launcher pattern (a sidebar of your servers, a
 card grid, a detail page with tabs), but the code is written from scratch in
@@ -43,13 +45,28 @@ it is copied from the Modrinth App, which is GPL-licensed.
   crashes, its servers stop too instead of running on in the background.
 - **See how to join.** Each server shows the address players on your
   network use, with a copy button.
-- **Play with friends over the internet, with no port forwarding.** A
-  running server gets a share code, such as `big-red-fox-jumps`, from a free
-  Cloudflare tunnel. Your friend opens **Join a friend** in their copy of
-  Baleya, pastes the code, and joins `localhost:35565` in Minecraft. If
-  something is wrong (the server is off, the code is mistyped), Minecraft
-  shows a message that says so. This works for every Minecraft version Baleya
-  runs, back to 1.2.5.
+- **Realms: worlds you share with friends.** Sign in with the Microsoft
+  account you play Minecraft with. Each server becomes a realm, kept in a
+  folder in your OneDrive (`Apps/Baleya/<name>`). The home page has two
+  sections, **My realms** and **Shared with me**.
+  - **Invite friends by email** (Members, on your realm's card). The realm
+    then shows up in their Baleya.
+  - **Anyone in the realm can host it**, one at a time. Hosting downloads
+    what changed, runs the server, and shares it through a free Cloudflare
+    tunnel, so nobody forwards ports.
+  - **Everyone plays at `localhost:35565`.** Click **Play** on a realm, and
+    Baleya leads that address to whoever hosts it. When you host, it leads
+    straight to your own server.
+  - **The world stays saved.** While a realm runs, Baleya uploads what
+    changed each time the server saves. When the host stops, Baleya uploads
+    the last changes, then hands the realm back. If nobody is hosting, or
+    the host is saving, Minecraft says so when you try to join. This works
+    for every Minecraft version Baleya runs, back to 1.2.5.
+  - **Uploads are small.** Unchanged files never upload twice, mods that
+    Modrinth hosts are linked instead of uploaded, and world region files are
+    packed with zstd to about a quarter of their size.
+  - Servers made before realms move into OneDrive the first time you sign
+    in. Until you sign in, Baleya shows only its sign-in screen.
 - **See how it is doing.** While a server runs: players online (hover for
   their names), how long it has run, and its CPU and memory use. The sidebar
   lists only running servers, so getting back to a console is one click.
@@ -168,11 +185,12 @@ baleya-cli modpack --project 5FFgwNNP --version YQpPe5Iu --accept-eula
 baleya-cli pack-versions tekkit-2 --source technic
 baleya-cli modpack --source atlauncher --project 581 --version 1.0.5 --accept-eula
 baleya-cli run my-server
-baleya-cli run my-server --share     # prints a share code
-baleya-cli join big-red-fox-jumps    # then join localhost:35565
-baleya-cli account login             # Microsoft sign-in, for realms
-baleya-cli realm create "Survival"   # a realm folder in your OneDrive
-baleya-cli realm host "Survival"     # take its host lock until Ctrl+C
+baleya-cli account login                          # Microsoft sign-in
+baleya-cli realm create "Survival" --from my-server # upload a server as a realm
+baleya-cli realm invite "Survival" friend@example.com
+baleya-cli realm host "Survival" --accept-eula    # host until Ctrl+C, then hand back
+baleya-cli realm play "Survival"                  # then join localhost:35565
+baleya-cli realm list | status | members | remove | delete
 ```
 
 ## How it is built
@@ -245,13 +263,36 @@ crates/app    baleya: the GPUI desktop app
   ([mineflayer](https://github.com/PrismarineJS/mineflayer) for 1.8 and
   later, [Minecraft Console Client](https://github.com/MCCTeam/Minecraft-Console-Client)
   for 1.4 to 1.6) joining and chatting through a share code
-  (`tests/clients/tunnel_e2e.sh`).
-- `account`: Microsoft sign-in for realms (in progress). The browser flow
+  (`tests/clients/tunnel_e2e.sh`). The proxy can also lead to a realm: on
+  each join it reads who hosts the realm from its lock, so players follow
+  the realm from host to host.
+- `account`: Microsoft sign-in for realms. The browser flow
   with PKCE and a one-off `localhost` redirect, or a device code; tokens are
   kept in `account.json`, readable only by the user. It asks for
   `Files.ReadWrite.All`, because a realm someone shared with you lives in
   their OneDrive, which the narrower app-folder permission cannot reach.
-- `onedrive`: the few Microsoft Graph calls realms need.
+- `onedrive`: the few Microsoft Graph calls realms need, including large
+  uploads in pieces and sharing.
+- `store`: where a realm's files live, behind one small interface, with one
+  version for OneDrive and one for a folder on disk (used by tests). Moving
+  realms to other storage later means adding one more.
+- `realm`: listing, creating and deleting realms, inviting members, and
+  finding sharing Baleya did not make (OneDrive lets members share onward).
+  Baleya keeps the IDs of the invites it made, in the owner's app folder.
+- `snapshot`: a realm's copy in its store. Files are stored as blobs named
+  by their hash, and each snapshot is a numbered manifest listing every
+  file. New blobs upload first and the manifest last, so readers always see
+  a complete server. Manifest names start with the host lock's number, so a
+  host that lost the lock cannot publish over the new one. Logs, caches and
+  `eula.txt` are not synced.
+- `region`: packs region files for storage, like the Linear format: every
+  chunk is unpacked and the whole file compressed with zstd. A packed
+  region turns back into a normal region file on download.
+- `host`: hosting a realm: takes the lock, downloads what changed, runs the
+  server, opens the tunnel, saves while running (`save-off`,
+  `save-all flush`, copy, `save-on`, upload), and hands the realm back on
+  stop. Tested end to end with a real server and two "computers"
+  (`tests/realm_host.rs`).
 - `hostlock`: one host per realm. OneDrive's only reliable "exactly one of
   you wins" operation is creating a file that must not exist yet; overwriting
   with `If-Match` let two writers win in tests. So hosts create numbered lock
@@ -274,9 +315,10 @@ crates/app    baleya: the GPUI desktop app
 - `instance`, `properties`, `eula`: server folders and their files.
 
 **`baleya`** (the app) runs the core on a small background Tokio runtime and
-awaits its results from GPUI tasks (`runtime.rs`). `state.rs` holds the shared
+awaits its results from GPUI tasks (`runtime.rs`). `state/` holds the shared
 state: the servers, running consoles and installs in progress, so they survive
-moving between pages. Each page is a file in `pages/`. Widgets come from GPUI
+moving between pages; `state/realms.rs` adds signing in, realms, hosting and
+playing. Each page is a file in `pages/`. Widgets come from GPUI
 Kit; icons are Lucide, and only the ones used are embedded (`assets.rs`).
 
 ## Next steps
@@ -295,10 +337,16 @@ Suggested order, most useful first:
    but there is no "update available" check yet.
 5. **Packaging**: a signed macOS `.app` and a Windows installer
    (see GPUI Kit's packaging guide).
-6. Known rough edges:
-   - A share code changes each time a server starts, so friends need the
-     new one. Quick tunnels have no fixed name; a stable address needs a
-     Cloudflare account.
+6. Realms:
+   - **Test invites with two accounts.** Listing members works; sending an
+     invite and joining as a member are untested.
+   - Link more files instead of uploading them: the vanilla server jar
+     (Mojang publishes its hash) and libraries on Maven, and CurseForge
+     files by fingerprint.
+   - Show older snapshots, to restore a world ("undo the creeper").
+   - Each host uses the realm's memory setting; a host with less RAM may
+     want less.
+7. Known rough edges:
    - The console may stop one line short of the bottom when a server exits.
    - On Windows, if Baleya is force-quit, its servers end at once and lose
      changes since the last autosave (Minecraft autosaves every five minutes).

@@ -2,7 +2,7 @@
 //! the right.
 
 use crate::appearance::Appearance;
-use crate::pages::{discover::DiscoverPage, server::ServerPage, servers};
+use crate::pages::{discover::DiscoverPage, server::ServerPage};
 use crate::state::{AppState, Page, RunStatus};
 use crate::widgets;
 use gpui_kit::assets::IconName as Lucide;
@@ -256,27 +256,56 @@ impl Workspace {
             )
             .child(
                 SidebarGroup::new("Library").child(SidebarMenu::new().children([
-                    nav("Servers", Lucide::Server, Page::Servers, &self.state),
+                    nav("Realms", Lucide::Server, Page::Servers, &self.state),
                     nav(
                         "Discover modpacks",
                         Lucide::Compass,
                         Page::DiscoverModpacks,
                         &self.state,
                     ),
-                    {
-                        let state = self.state.clone();
-                        SidebarMenuItem::new("Join a friend")
-                            .icon(Icon::new(Lucide::Users))
-                            .on_click(move |_, window, cx| {
-                                crate::pages::join::open_join_dialog(&state, window, cx)
-                            })
-                    },
                 ])),
             )
             .when(live > 0, |this| {
                 this.child(SidebarGroup::new("Running").child(servers))
             })
-            .footer(SidebarFooter::new().child(self.jobs_panel(jobs, cx)))
+            .footer(
+                SidebarFooter::new().child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(self.jobs_panel(jobs, cx))
+                        .children(self.account_row(cx)),
+                ),
+            )
+    }
+
+    /// Who is signed in, with Sign out.
+    fn account_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let profile = self.state.read(cx).profile()?.clone();
+        let theme = cx.theme().clone();
+        let state = self.state.clone();
+        Some(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(profile.name.clone()),
+                )
+                .child(
+                    Button::new("sign-out")
+                        .ghost()
+                        .xsmall()
+                        .label("Sign out")
+                        .on_click(move |_, _, cx| state.update(cx, |s, cx| s.sign_out(cx))),
+                ),
+        )
     }
 
     /// Cycles the theme: same as system, light, dark.
@@ -366,7 +395,9 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.state.read(cx).page.clone();
         let content: AnyElement = match page {
-            Page::Servers => servers::render(&self.state, window, cx).into_any_element(),
+            Page::Servers => {
+                crate::pages::realms::render(&self.state, window, cx).into_any_element()
+            }
             Page::Server(_) => match &self.server_page {
                 Some(page) => page.clone().into_any_element(),
                 None => div().into_any_element(),
@@ -377,6 +408,15 @@ impl Render for Workspace {
             },
         };
         let quitting = self.state.read(cx).quitting;
+        let signed_out = self.state.read(cx).profile().is_none();
+        if signed_out {
+            return div()
+                .size_full()
+                .text_color(cx.theme().foreground)
+                .on_action(cx.listener(Self::quit))
+                .child(crate::pages::signin::render(&self.state, cx))
+                .into_any_element();
+        }
         h_flex()
             .relative()
             .size_full()
@@ -386,5 +426,6 @@ impl Render for Workspace {
             .child(self.sidebar(cx))
             .child(v_flex().flex_1().min_w_0().h_full().child(content))
             .when(quitting, |this| this.child(self.quit_overlay(cx)))
+            .into_any_element()
     }
 }

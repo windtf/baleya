@@ -1,0 +1,638 @@
+//! Signing in, realms, hosting and playing.
+
+use super::*;
+use baleya_core::account::{Account, Profile};
+use baleya_core::host::{self, HostEvent, HostOptions, Hosting, Start};
+use baleya_core::hostlock::{self, Holder, HostState, Me, Timing};
+use baleya_core::join::Destination;
+use baleya_core::onedrive::Drive;
+use baleya_core::realm::{self, Realm};
+use std::time::Duration;
+
+/// How often realm cards check who is hosting.
+const REFRESH_EVERY: Duration = Duration::from_secs(20);
+
+/// Where signing in stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Auth {
+    SignedOut,
+    /// Waiting for the browser, or for a code to be entered.
+    Waiting {
+        /// With the code flow: the code and where to enter it.
+        code: Option<(SharedString, SharedString)>,
+    },
+    SignedIn(Profile),
+}
+
+/// A realm, with who is hosting it and its server folder here.
+#[derive(Clone)]
+pub struct RealmView {
+    pub realm: Realm,
+    /// `None` until checked.
+    pub holder: Option<Holder>,
+    /// The server folder on this computer, if it has one.
+    pub local: Option<String>,
+}
+
+impl RealmView {
+    pub fn key(&self) -> &str {
+        &self.realm.key
+    }
+}
+
+/// What a realm card shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RealmStatus {
+    Unknown,
+    Nobody,
+    You,
+    Starting(String),
+    Hosted(String),
+    Saving(String),
+}
+
+impl RealmStatus {
+    pub fn label(&self) -> String {
+        match self {
+            RealmStatus::Unknown => "Checking…".into(),
+            RealmStatus::Nobody => "Nobody is hosting".into(),
+            RealmStatus::You => "You're hosting".into(),
+            RealmStatus::Starting(name) => format!("{name} is starting it"),
+            RealmStatus::Hosted(name) => format!("Hosted by {name}"),
+            RealmStatus::Saving(name) => format!("{name} is saving the world…"),
+        }
+    }
+}
+
+impl AppState {
+    /// Loads the saved account, if any, and the realms.
+    pub fn init_account(&mut self, cx: &mut Context<Self>) {
+        match Account::load(self.launcher.dirs()) {
+            Ok(Some(account)) => self.signed_in(account, cx),
+            Ok(None) => self.auth = Auth::SignedOut,
+            Err(error) => {
+                self.auth = Auth::SignedOut;
+                self.notify_error(format!("Could not read your sign-in: {error:#}"));
+            }
+        }
+    }
+
+    fn signed_in(&mut self, account: Account, cx: &mut Context<Self>) {
+        self.auth = Auth::SignedIn(account.profile().clone());
+        self.drive = Some(Drive::new(Arc::new(account)));
+        self.refresh_realms(cx);
+        // Check who hosts what, now and then.
+        if !self.polling {
+            self.polling = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(REFRESH_EVERY).await;
+                    let signed_in = this.update(cx, |this, cx| {
+                        let on = this.drive.is_some();
+                        if on && this.page == Page::Servers {
+                            this.refresh_realms(cx);
+                        }
+                        on
+                    });
+                    if !matches!(signed_in, Ok(true)) {
+                        let _ = this.update(cx, |this, _| this.polling = false);
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Signs in with a Microsoft account: in the browser, or with a code.
+    pub fn sign_in(&mut self, with_code: bool, cx: &mut Context<Self>) {
+        if matches!(self.auth, Auth::Waiting { .. }) {
+            return;
+        }
+        self.auth = Auth::Waiting { code: None };
+        cx.notify();
+        let dirs = self.launcher.dirs().clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Option<String>)>();
+        let signing_in = runtime::run(async move {
+            if with_code {
+                Account::sign_in_with_code(&dirs, move |code| {
+                    let _ = tx.send((code.verification_uri.clone(), Some(code.user_code.clone())));
+                })
+                .await
+            } else {
+                Account::sign_in_with_browser(&dirs, move |url| {
+                    let _ = tx.send((url.to_string(), None));
+                })
+                .await
+            }
+        });
+        // Open the page, or show the code.
+        cx.spawn(async move |this, cx| {
+            if let Some((url, code)) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    match code {
+                        Some(code) => {
+                            this.auth = Auth::Waiting {
+                                code: Some((code.into(), url.clone().into())),
+                            };
+                        }
+                        None => cx.open_url(&url),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let result = signing_in.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(account) => {
+                        this.notify_info(format!("Signed in as {}", account.profile().name));
+                        this.signed_in(account, cx);
+                    }
+                    Err(error) => {
+                        this.auth = Auth::SignedOut;
+                        this.notify_error(format!("Sign-in did not finish: {error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        if self.sessions.values().any(|s| s.status.is_live()) {
+            self.notify_error("Stop your servers before signing out");
+            cx.notify();
+            return;
+        }
+        if let Err(error) = Account::sign_out(self.launcher.dirs()) {
+            self.notify_error(format!("Could not sign out: {error:#}"));
+        }
+        self.auth = Auth::SignedOut;
+        self.drive = None;
+        self.realms.clear();
+        self.playing = None;
+        self.join_target.clear();
+        cx.notify();
+    }
+
+    pub fn profile(&self) -> Option<&Profile> {
+        match &self.auth {
+            Auth::SignedIn(profile) => Some(profile),
+            _ => None,
+        }
+    }
+
+    fn me(&self) -> anyhow::Result<Me> {
+        let profile = self.profile().context("sign in first")?;
+        Ok(Me {
+            account: profile.id.clone(),
+            name: profile.name.clone(),
+            machine: hostlock::machine_id(self.launcher.dirs())?,
+        })
+    }
+
+    /// Reads the realm list and who hosts each.
+    pub fn refresh_realms(&mut self, cx: &mut Context<Self>) {
+        let Some(drive) = self.drive.clone() else {
+            return;
+        };
+        if self.realms_loading {
+            return;
+        }
+        self.realms_loading = true;
+        let launcher = self.launcher.clone();
+        let loaded = runtime::run(async move {
+            let realms = realm::list(&drive).await?;
+            let mut checks = tokio::task::JoinSet::new();
+            for (i, r) in realms.iter().enumerate() {
+                let store = r.store.clone();
+                checks.spawn(async move { (i, hostlock::holder(&store, Timing::default()).await) });
+            }
+            let mut holders = vec![None; realms.len()];
+            while let Some(done) = checks.join_next().await {
+                if let Ok((i, Ok(holder))) = done {
+                    holders[i] = Some(holder);
+                }
+            }
+            Ok(realms
+                .into_iter()
+                .zip(holders)
+                .map(|(realm, holder)| {
+                    let local = realm::local_dir(&launcher, &realm)
+                        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()));
+                    RealmView {
+                        realm,
+                        holder,
+                        local,
+                    }
+                })
+                .collect::<Vec<_>>())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = loaded.await;
+            let _ = this.update(cx, |this, cx| {
+                this.realms_loading = false;
+                match result {
+                    Ok(realms) => {
+                        this.realms = realms;
+                        this.realms_error = None;
+                        this.realms_loaded = true;
+                        this.migrate_servers(cx);
+                    }
+                    Err(error) => this.realms_error = Some(format!("{error:#}").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn realm(&self, key: &str) -> Option<&RealmView> {
+        self.realms.iter().find(|r| r.key() == key)
+    }
+
+    /// The realm a server folder belongs to.
+    pub fn realm_of_server(&self, server_id: &str) -> Option<&RealmView> {
+        let dir = self.launcher.dirs().servers().join(server_id);
+        let (key, _) = realm::linked_realm(&dir)?;
+        self.realm(&key)
+    }
+
+    /// Whether a server folder belongs to a realm (known or not).
+    pub fn is_realm_server(&self, server_id: &str) -> bool {
+        realm::linked_realm(&self.launcher.dirs().servers().join(server_id)).is_some()
+    }
+
+    pub fn realm_status(&self, view: &RealmView) -> RealmStatus {
+        if let Some(id) = &view.local
+            && let Some(session) = self.sessions.get(id)
+            && session.status.is_live()
+        {
+            return RealmStatus::You;
+        }
+        match &view.holder {
+            None => RealmStatus::Unknown,
+            Some(Holder::Nobody { .. }) => RealmStatus::Nobody,
+            Some(Holder::Host { lock, heartbeat }) => {
+                let me = self.profile().map(|p| p.id.as_str());
+                let name = if Some(lock.account.as_str()) == me {
+                    "You (on another computer)".to_string()
+                } else {
+                    lock.name.clone()
+                };
+                match heartbeat.as_ref().map(|h| h.state) {
+                    Some(HostState::Saving) => RealmStatus::Saving(name),
+                    Some(HostState::Running) => RealmStatus::Hosted(name),
+                    _ => RealmStatus::Starting(name),
+                }
+            }
+        }
+    }
+
+    /// Leads `localhost:35565` to this realm, whoever hosts it.
+    pub fn play_realm(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(view) = self.realm(key).cloned() else {
+            return;
+        };
+        let hosting_here = view
+            .local
+            .as_ref()
+            .and_then(|id| self.sessions.get(id))
+            .filter(|s| s.status.is_live())
+            .and_then(|s| s.port());
+        match hosting_here {
+            Some(port) => self.join_target.point(Destination::Local(port)),
+            None => self.join_target.point(Destination::Realm {
+                name: view.realm.name.clone(),
+                store: view.realm.store.clone(),
+            }),
+        }
+        self.playing = Some(key.to_string());
+        cx.write_to_clipboard(ClipboardItem::new_string(format!(
+            "localhost:{}",
+            join::PROXY_PORT
+        )));
+        self.notify_info(format!(
+            "Join localhost:{} in Minecraft to play {} (copied)",
+            join::PROXY_PORT,
+            view.realm.name
+        ));
+        cx.notify();
+    }
+
+    /// Hosts a realm on this computer.
+    pub fn host_realm(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(view) = self.realm(key).cloned() else {
+            return;
+        };
+        if let Some(id) = &view.local
+            && self.status(id).is_live()
+        {
+            return;
+        }
+        if !self.prefs.eula_agreed {
+            self.notify_error("Agree to the Minecraft EULA first (when creating a server, or in a server's settings)");
+            cx.notify();
+            return;
+        }
+        let me = match self.me() {
+            Ok(me) => me,
+            Err(error) => {
+                self.notify_error(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        let launcher = self.launcher.clone();
+        let realm = view.realm.clone();
+        let options = HostOptions {
+            accept_eula: true,
+            ..HostOptions::default()
+        };
+        self.notify_info(format!("Getting {} ready…", realm.name));
+        cx.notify();
+        let started =
+            runtime::run(async move { host::start(&launcher, &realm, &me, options).await });
+        let key = key.to_string();
+        cx.spawn(async move |this, cx| {
+            let started = started.await;
+            let _ = this.update(cx, |this, cx| match started {
+                Ok(Start::Hosting(hosting, events)) => {
+                    this.follow_hosting(key, hosting, events, cx)
+                }
+                Ok(Start::Held { lock, .. }) => {
+                    this.notify_error(format!("{} is hosting it already", lock.name));
+                    this.refresh_realms(cx);
+                }
+                Err(error) => this.notify_error(format!("Could not host: {error:#}")),
+            });
+        })
+        .detach();
+    }
+
+    /// Shows a hosting session as a server session, and points the gateway
+    /// at it once it runs.
+    fn follow_hosting(
+        &mut self,
+        key: String,
+        hosting: Hosting,
+        mut events: tokio::sync::mpsc::UnboundedReceiver<HostEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = hosting
+            .dir()
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if let Some(view) = self.realms.iter_mut().find(|r| r.realm.key == key) {
+            view.local = Some(id.clone());
+        }
+        let session = self.sessions.entry(id.clone()).or_insert_with(Session::new);
+        session.status = RunStatus::Starting;
+        session.players.clear();
+        session.started_at = Some(Instant::now());
+        session.tunnel = TunnelState::Opening;
+        session.hosting = Some(hosting);
+        session.realm = Some(key.clone());
+        session.lines.push_back("Getting the realm ready…".into());
+        self.reload_servers(cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = events.recv().await {
+                let mut batch = vec![event];
+                while let Ok(more) = events.try_recv() {
+                    batch.push(more);
+                }
+                let alive = this.update(cx, |this, cx| {
+                    for event in batch {
+                        this.on_host_event(&id, &key, event, cx);
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn on_host_event(&mut self, id: &str, key: &str, event: HostEvent, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        let line = |session: &mut Session, text: String| {
+            session.lines.push_back(text.into());
+            if session.lines.len() > CONSOLE_LIMIT {
+                session.lines.pop_front();
+            }
+        };
+        match event {
+            HostEvent::Console(text) => {
+                match stats::player_event(&text) {
+                    Some(PlayerEvent::Joined(name)) => {
+                        session.players.insert(name);
+                    }
+                    Some(PlayerEvent::Left(name)) => {
+                        session.players.remove(&name);
+                    }
+                    None => {}
+                }
+                line(session, text);
+            }
+            HostEvent::Status(text) => {
+                if text.starts_with("Friends cannot join") {
+                    session.tunnel = TunnelState::Failed(text.clone().into());
+                }
+                if text == "Saving the world" {
+                    session.status = RunStatus::Saving;
+                    session.tunnel = TunnelState::Off;
+                }
+                line(session, format!("» {text}"));
+            }
+            HostEvent::Progress(progress) => {
+                if let Some(fraction) = progress.fraction {
+                    session.progress = Some((progress.message.into(), fraction));
+                }
+            }
+            HostEvent::Ready { port } => {
+                session.status = RunStatus::Running;
+                session.port = Some(port);
+                session.progress = None;
+                // You play your own realm straight, without Cloudflare.
+                self.join_target.point(Destination::Local(port));
+                self.playing = Some(key.to_string());
+                self.reload_servers(cx);
+            }
+            HostEvent::Tunnel(host) => {
+                session.tunnel = TunnelState::Ready(host.into());
+            }
+            HostEvent::Saved { bytes, .. } => {
+                session.progress = None;
+                if bytes > 0 {
+                    line(
+                        session,
+                        format!("» Saved to OneDrive ({})", crate::format::bytes(bytes)),
+                    );
+                }
+            }
+            HostEvent::SaveFailed(error) => {
+                session.progress = None;
+                line(session, format!("» Could not save to OneDrive: {error}"));
+            }
+            HostEvent::Lost(by) => {
+                line(
+                    session,
+                    format!(
+                        "» {} took over hosting while this computer was away",
+                        by.name
+                    ),
+                );
+            }
+            HostEvent::Ended(result) => {
+                session.status = match &result {
+                    Ok(()) => RunStatus::Stopped,
+                    Err(_) => RunStatus::Crashed,
+                };
+                session.hosting = None;
+                session.players.clear();
+                session.started_at = None;
+                session.tunnel = TunnelState::Off;
+                session.progress = None;
+                match result {
+                    Ok(()) => line(
+                        session,
+                        "» Saved and handed back: anyone in the realm can host it now".into(),
+                    ),
+                    Err(error) => {
+                        line(session, format!("» {error}"));
+                        self.notify_error(format!("Hosting ended: {error}"));
+                    }
+                }
+                // Keep following the realm, now through whoever hosts next.
+                if self.playing.as_deref() == Some(key)
+                    && let Some(view) = self.realm(key)
+                {
+                    self.join_target.point(Destination::Realm {
+                        name: view.realm.name.clone(),
+                        store: view.realm.store.clone(),
+                    });
+                }
+                self.refresh_realms(cx);
+            }
+        }
+    }
+
+    /// Makes a realm from a server on this computer and uploads it.
+    pub fn upload_as_realm(&mut self, server_id: &str, cx: &mut Context<Self>) {
+        let (Some(drive), Some(config)) = (self.drive.clone(), self.server(server_id).cloned())
+        else {
+            return;
+        };
+        let me = match self.me() {
+            Ok(me) => me,
+            Err(error) => {
+                self.notify_error(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        if self.uploading.contains(server_id) {
+            return;
+        }
+        self.uploading.insert(server_id.to_string());
+        // A free name among your realms.
+        let taken: Vec<String> = self
+            .realms
+            .iter()
+            .filter(|r| r.realm.mine)
+            .map(|r| r.realm.name.clone())
+            .collect();
+        let mut name = config.name.clone();
+        let mut n = 2;
+        while taken.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+            name = format!("{} ({n})", config.name);
+            n += 1;
+        }
+        let launcher = self.launcher.clone();
+        let id = server_id.to_string();
+        self.start_job(
+            format!("Uploading {name}"),
+            None,
+            move |reporter| async move {
+                let made = realm::create(&drive, &name).await?;
+                if let Err(error) = host::publish(&launcher, &made, &me, &id, &reporter).await {
+                    // Leave no empty realm behind.
+                    let _ = realm::delete(&drive, &made).await;
+                    return Err(error);
+                }
+                Ok((name, id))
+            },
+            |this, (name, id): (String, String), cx| {
+                this.uploading.remove(&id);
+                this.notify_info(format!("{name} is a realm now"));
+                this.refresh_realms(cx);
+            },
+            cx,
+        );
+    }
+
+    /// Servers made before realms move into OneDrive, once, after signing in.
+    fn migrate_servers(&mut self, cx: &mut Context<Self>) {
+        if self.prefs.migrated || self.drive.is_none() {
+            return;
+        }
+        self.prefs.migrated = true;
+        self.save_prefs();
+        let unlinked: Vec<String> = self
+            .servers
+            .iter()
+            .filter(|s| !self.is_realm_server(&s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        for id in unlinked {
+            self.upload_as_realm(&id, cx);
+        }
+    }
+
+    pub fn drive(&self) -> Option<&Drive> {
+        self.drive.as_ref()
+    }
+
+    /// Deletes one of your realms from OneDrive. Its server folder here stays,
+    /// as a server on this computer only.
+    pub fn delete_realm(&mut self, key: &str, cx: &mut Context<Self>) {
+        let (Some(drive), Some(view)) = (self.drive.clone(), self.realm(key).cloned()) else {
+            return;
+        };
+        let deleted = runtime::run(async move { realm::delete(&drive, &view.realm).await });
+        cx.spawn(async move |this, cx| {
+            let result = deleted.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.notify_info("Realm deleted"),
+                    Err(error) => {
+                        this.notify_error(format!("Could not delete the realm: {error:#}"))
+                    }
+                }
+                this.refresh_realms(cx);
+            });
+        })
+        .detach();
+    }
+}
+
+/// Waits for hosting sessions to end, for quitting.
+pub(super) async fn wait_all(hostings: &[Hosting]) {
+    for hosting in hostings {
+        hosting.wait().await;
+    }
+}
+
+use anyhow::Context as _;

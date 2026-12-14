@@ -18,6 +18,9 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
+mod realms;
+pub use realms::{Auth, RealmStatus, RealmView};
+
 /// Console lines kept per server. Older lines are dropped; the full log is in
 /// the server's `logs/` folder.
 const CONSOLE_LIMIT: usize = 5_000;
@@ -37,6 +40,8 @@ pub enum RunStatus {
     Starting,
     Running,
     Stopping,
+    /// A realm's server stopped; its world is uploading.
+    Saving,
     Stopped,
     Crashed,
 }
@@ -47,6 +52,7 @@ impl RunStatus {
             RunStatus::Starting => "Starting",
             RunStatus::Running => "Running",
             RunStatus::Stopping => "Stopping",
+            RunStatus::Saving => "Saving",
             RunStatus::Stopped => "Stopped",
             RunStatus::Crashed => "Crashed",
         }
@@ -55,7 +61,7 @@ impl RunStatus {
     pub fn is_live(self) -> bool {
         matches!(
             self,
-            RunStatus::Starting | RunStatus::Running | RunStatus::Stopping
+            RunStatus::Starting | RunStatus::Running | RunStatus::Stopping | RunStatus::Saving
         )
     }
 }
@@ -86,9 +92,31 @@ pub struct Session {
     tunnel_handle: Option<HostTunnel>,
     /// The server's port, for reopening the tunnel.
     port: Option<u16>,
+    /// Set while this computer hosts the server's realm.
+    hosting: Option<baleya_core::host::Hosting>,
+    /// The realm's key, for a realm's server.
+    pub realm: Option<String>,
+    /// Uploading or downloading the realm: what and how far.
+    pub progress: Option<(SharedString, f32)>,
 }
 
 impl Session {
+    fn new() -> Self {
+        Self {
+            status: RunStatus::Starting,
+            lines: VecDeque::new(),
+            players: BTreeSet::new(),
+            started_at: None,
+            tunnel: TunnelState::Off,
+            handle: None,
+            tunnel_handle: None,
+            port: None,
+            hosting: None,
+            realm: None,
+            progress: None,
+        }
+    }
+
     /// The port the server listens on, once started.
     pub fn port(&self) -> Option<u16> {
         self.port
@@ -96,7 +124,10 @@ impl Session {
 
     /// The Java process, while it runs.
     pub fn pid(&self) -> Option<u32> {
-        self.handle.as_ref().and_then(|h| h.pid())
+        self.handle
+            .as_ref()
+            .and_then(|h| h.pid())
+            .or_else(|| self.hosting.as_ref().and_then(|h| h.pid()))
     }
 }
 
@@ -128,13 +159,22 @@ pub struct AppState {
     /// The user asked to quit while servers ran. Baleya stops them and quits
     /// once all have exited.
     pub quitting: bool,
-    /// Where the join proxy on `localhost:35565` leads: a friend's shared
-    /// server, set from "Join a friend".
+    /// Where the join proxy on `localhost:35565` leads: the realm picked
+    /// last, or the one this computer hosts.
     pub join_target: JoinTarget,
-    /// The share code as the user pasted it, for display.
-    pub join_code: Option<SharedString>,
     /// Why the join proxy is not running, if it is not.
     pub proxy_error: Option<SharedString>,
+    pub auth: Auth,
+    drive: Option<baleya_core::onedrive::Drive>,
+    pub realms: Vec<RealmView>,
+    pub realms_loaded: bool,
+    realms_loading: bool,
+    pub realms_error: Option<SharedString>,
+    polling: bool,
+    /// The realm `localhost:35565` leads to.
+    pub playing: Option<String>,
+    /// Servers being uploaded as realms.
+    pub uploading: std::collections::HashSet<String>,
 }
 
 async fn futures_wait(handles: &[RunningServer]) {
@@ -159,8 +199,16 @@ impl AppState {
             open_mods_for: None,
             quitting: false,
             join_target: JoinTarget::default(),
-            join_code: None,
             proxy_error: None,
+            auth: Auth::SignedOut,
+            drive: None,
+            realms: Vec::new(),
+            realms_loaded: false,
+            realms_loading: false,
+            realms_error: None,
+            polling: false,
+            playing: None,
+            uploading: Default::default(),
         }
     }
 
@@ -188,16 +236,6 @@ impl AppState {
             }
         })
         .detach();
-    }
-
-    /// Points the join proxy at a friend's share code. False if it is not one.
-    pub fn join_friend(&mut self, code: &str, cx: &mut Context<Self>) -> bool {
-        let ok = self.join_target.set(code);
-        if ok {
-            self.join_code = Some(code.trim().to_string().into());
-            cx.notify();
-        }
-        ok
     }
 
     /// Opens a tunnel to the running server `id`, on `port`.
@@ -439,6 +477,9 @@ impl AppState {
                 let id = config.id.clone();
                 this.notify_info(format!("{} is ready", config.name));
                 this.reload_servers(cx);
+                if this.drive.is_some() {
+                    this.upload_as_realm(&id, cx);
+                }
                 if modded {
                     this.open_mods_for = Some(id.clone());
                 }
@@ -467,6 +508,9 @@ impl AppState {
                 let id = config.id.clone();
                 this.notify_info(format!("{} is ready", config.name));
                 this.reload_servers(cx);
+                if this.drive.is_some() {
+                    this.upload_as_realm(&id, cx);
+                }
                 this.navigate(Page::Server(id), cx);
             },
             cx,
@@ -518,6 +562,16 @@ impl AppState {
         if self.status(id).is_live() {
             return;
         }
+        // A realm's server: host the realm.
+        if let Some(key) = self.realm_of_server(id).map(|r| r.realm.key.clone()) {
+            self.host_realm(&key, cx);
+            return;
+        }
+        if self.is_realm_server(id) && self.drive.is_some() && !self.realms_loaded {
+            self.notify_error("Baleya is still loading your realms; try again in a moment");
+            cx.notify();
+            return;
+        }
         let Some(mut config) = self.server(id).cloned() else {
             return;
         };
@@ -531,16 +585,7 @@ impl AppState {
             self.notify_error(format!("Could not save eula.txt: {error}"));
         }
         let id = id.to_string();
-        let session = self.sessions.entry(id.clone()).or_insert_with(|| Session {
-            status: RunStatus::Starting,
-            lines: VecDeque::new(),
-            players: BTreeSet::new(),
-            started_at: None,
-            tunnel: TunnelState::Off,
-            handle: None,
-            tunnel_handle: None,
-            port: None,
-        });
+        let session = self.sessions.entry(id.clone()).or_insert_with(Session::new);
         session.status = RunStatus::Starting;
         session.players.clear();
         session.started_at = Some(Instant::now());
@@ -649,6 +694,14 @@ impl AppState {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
+        if let Some(hosting) = &session.hosting {
+            if session.status != RunStatus::Saving {
+                session.status = RunStatus::Stopping;
+            }
+            hosting.stop();
+            cx.notify();
+            return;
+        }
         let Some(handle) = session.handle.clone() else {
             return;
         };
@@ -658,6 +711,9 @@ impl AppState {
     }
 
     pub fn kill_server(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(hosting) = self.sessions.get(id).and_then(|s| s.hosting.clone()) {
+            hosting.stop();
+        }
         if let Some(handle) = self.sessions.get(id).and_then(|s| s.handle.clone()) {
             handle.kill();
         }
@@ -668,6 +724,12 @@ impl AppState {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
+        if let Some(hosting) = session.hosting.clone() {
+            session.lines.push_back(format!("> {command}").into());
+            cx.notify();
+            runtime::spawn(async move { hosting.send(&command).await });
+            return;
+        }
         let Some(handle) = session.handle.clone() else {
             return;
         };
@@ -716,6 +778,10 @@ impl AppState {
     /// Ends every server now, without saving. Baleya quits once they exited.
     pub fn kill_all(&mut self, cx: &mut Context<Self>) {
         for session in self.sessions.values() {
+            // A realm still saves: its newest world is only here.
+            if let Some(hosting) = &session.hosting {
+                hosting.stop();
+            }
             if let Some(handle) = &session.handle {
                 handle.kill();
             }
@@ -729,6 +795,24 @@ impl AppState {
     /// the macOS Dock; closing the window uses [`Self::begin_quit`] instead.
     /// Servers still running after the stop timeout are killed.
     pub fn stop_all_and_wait(&mut self) {
+        let hostings: Vec<baleya_core::host::Hosting> = self
+            .sessions
+            .values()
+            .filter_map(|s| s.hosting.clone())
+            .collect();
+        if !hostings.is_empty() {
+            runtime::block_on(async move {
+                for hosting in &hostings {
+                    hosting.stop();
+                }
+                // Long enough to stop and upload a world, not forever.
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(300),
+                    realms::wait_all(&hostings),
+                )
+                .await;
+            });
+        }
         let handles: Vec<RunningServer> = self
             .sessions
             .values()

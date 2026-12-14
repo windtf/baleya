@@ -107,6 +107,11 @@ impl Hosting {
             .await
     }
 
+    /// The server's process, while it runs.
+    pub fn pid(&self) -> Option<u32> {
+        self.server.borrow().as_ref().and_then(|s| s.pid())
+    }
+
     pub fn generation(&self) -> u64 {
         self.lock.generation()
     }
