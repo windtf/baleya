@@ -287,6 +287,7 @@ impl Session {
         let _ = self.server.send(Some(server.clone()));
 
         let mut tunnel: Option<tunnel::HostTunnel> = None;
+        let (tunnel_tx, mut tunnel_events) = mpsc::unbounded_channel::<tunnel::TunnelEvent>();
         let mut saves = 0u64;
         let (saved_tx, saved_rx) = watch::channel(0u64);
         let mut tick = tokio::time::interval(self.options.check_every);
@@ -314,12 +315,10 @@ impl Session {
                         self.say(HostEvent::Ready { port });
                         let _ = self.lock.set_state(HostState::Running).await;
                         if self.options.tunnel {
-                            match self.open_tunnel(port).await {
-                                Ok(opened) => {
-                                    let _ = self.lock.set_tunnel(Some(opened.tunnel_host.clone())).await;
-                                    self.say(HostEvent::Tunnel(opened.tunnel_host.clone()));
-                                    tunnel = Some(opened);
-                                }
+                            let events = tunnel_tx.clone();
+                            match tunnel::open(port, move |e| { let _ = events.send(e); }).await {
+                                // Published once Cloudflare says it is connected.
+                                Ok(opened) => tunnel = Some(opened),
                                 Err(error) => self.status(format!("Friends cannot join: {error:#}")),
                             }
                         }
@@ -340,6 +339,18 @@ impl Session {
                     }
                 }
                 lost = &mut alive => break Ok(Some(lost.unwrap_or(Beat::Held))),
+                Some(event) = tunnel_events.recv() => match event {
+                    tunnel::TunnelEvent::Connected => {
+                        if let Some(host) = tunnel.as_ref().map(|t| t.tunnel_host.clone()) {
+                            let _ = self.lock.set_tunnel(Some(host.clone())).await;
+                            self.say(HostEvent::Tunnel(host));
+                        }
+                    }
+                    tunnel::TunnelEvent::Failed(error) => {
+                        let _ = self.lock.set_tunnel(None).await;
+                        self.status(format!("Friends cannot join: the tunnel stopped ({error})"));
+                    }
+                },
                 _ = tick.tick() => {
                     if ready
                         && last_push.elapsed() >= self.options.min_gap
@@ -440,16 +451,6 @@ impl Session {
             bail!("accept the Minecraft EULA to host");
         }
         Ok(config)
-    }
-
-    async fn open_tunnel(&self, port: u16) -> Result<tunnel::HostTunnel> {
-        let events = self.events.clone();
-        tunnel::open(port, move |event| {
-            if let tunnel::TunnelEvent::Failed(error) = event {
-                let _ = events.send(HostEvent::Status(format!("The tunnel stopped: {error}")));
-            }
-        })
-        .await
     }
 
     /// Saves while the server runs: save-off, save-all flush, copy, save-on,

@@ -13,6 +13,18 @@ use clap::Subcommand;
 use std::sync::Arc;
 use tokio::io::AsyncBufReadExt;
 
+// Hosting must go on when output cannot be written (a full disk, a closed
+// pipe), so these ignore failed writes instead of panicking.
+macro_rules! println {
+    ($($t:tt)*) => {{ use std::io::Write as _; let _ = writeln!(std::io::stdout(), $($t)*); }};
+}
+macro_rules! eprintln {
+    ($($t:tt)*) => {{ use std::io::Write as _; let _ = writeln!(std::io::stderr(), $($t)*); }};
+}
+macro_rules! eprint {
+    ($($t:tt)*) => {{ use std::io::Write as _; let _ = write!(std::io::stderr(), $($t)*); }};
+}
+
 #[derive(Subcommand)]
 pub enum AccountAction {
     /// Sign in with a Microsoft account (opens the browser).
@@ -216,11 +228,18 @@ pub async fn realm(launcher: &Launcher, action: RealmAction) -> Result<()> {
                             HostEvent::SaveFailed(error) => eprintln!(">> could not save: {error}"),
                             HostEvent::Lost(by) => eprintln!(">> {} took over hosting", by.name),
                             HostEvent::Ended(result) => {
+                                // Exit at once: the console reader blocks on
+                                // stdin, which would hold up a normal return.
                                 match result {
-                                    Ok(()) => eprintln!(">> handed {realm} back"),
-                                    Err(error) => bail!("{error}"),
+                                    Ok(()) => {
+                                        eprintln!(">> handed {realm} back");
+                                        std::process::exit(0);
+                                    }
+                                    Err(error) => {
+                                        eprintln!("Error: {error}");
+                                        std::process::exit(1);
+                                    }
                                 }
-                                break;
                             }
                         }
                     }

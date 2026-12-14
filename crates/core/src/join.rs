@@ -131,6 +131,7 @@ enum JoinError {
     Starting(String),
     Saving(String),
     LocalNotAnswering,
+    HostUnreachable(String),
     Offline,
     ServerNotAnswering,
     Unreachable(String),
@@ -153,6 +154,9 @@ impl JoinError {
             JoinError::Saving(host) => format!(
                 "{host} stopped hosting and is saving the world. When it is saved, \
                  anyone can click Host in Baleya."
+            ),
+            JoinError::HostUnreachable(host) => format!(
+                "{host} is hosting, but their connection is not ready. Try again in a moment."
             ),
             JoinError::LocalNotAnswering => "Your server is not running yet. Wait for it \
                  to start, then try again."
@@ -206,18 +210,22 @@ async fn handle(
         Parsed::Host(_, kind) | Parsed::NoHost(kind) => kind,
         Parsed::Incomplete | Parsed::Invalid => return Ok(()),
     };
-    let host = match target.destination() {
+    let (host, hosted_by) = match target.destination() {
         Destination::Nothing => return refuse(&mut client, kind, &buf, &JoinError::NoTarget).await,
-        Destination::Tunnel(host) => host,
+        Destination::Tunnel(host) => (host, None),
         Destination::Local(port) => return to_local(client, kind, &buf, port).await,
         Destination::Realm { name, store } => match realm_host(&name, &store).await {
-            Ok(host) => host,
+            Ok(found) => found,
             Err(error) => return refuse(&mut client, kind, &buf, &error).await,
         },
     };
 
     let (mut upstream, leftover) = match open_tunnel(&host, tls).await {
         Ok(opened) => opened,
+        Err(JoinError::Offline | JoinError::ServerNotAnswering) if hosted_by.is_some() => {
+            let error = JoinError::HostUnreachable(hosted_by.unwrap_or_default());
+            return refuse(&mut client, kind, &buf, &error).await;
+        }
         Err(error) => return refuse(&mut client, kind, &buf, &error).await,
     };
     // The handshake goes first, exactly as the game sent it.
@@ -242,7 +250,10 @@ async fn to_local(mut client: TcpStream, kind: Kind, buf: &[u8], port: u16) -> R
 
 /// The tunnel of whoever hosts a realm now. Asked again on each join, so
 /// players follow the realm from host to host.
-async fn realm_host(realm: &str, store: &SharedStore) -> Result<String, JoinError> {
+async fn realm_host(
+    realm: &str,
+    store: &SharedStore,
+) -> Result<(String, Option<String>), JoinError> {
     let holder = hostlock::holder(store, Timing::default())
         .await
         .map_err(|e| JoinError::Unexpected(format!("{e:#}")))?;
@@ -251,7 +262,7 @@ async fn realm_host(realm: &str, store: &SharedStore) -> Result<String, JoinErro
         Holder::Host { lock, heartbeat } => match heartbeat {
             Some(beat) if beat.state == HostState::Saving => Err(JoinError::Saving(lock.name)),
             Some(beat) => match beat.tunnel {
-                Some(tunnel) => Ok(tunnel),
+                Some(tunnel) => Ok((tunnel, Some(lock.name))),
                 None => Err(JoinError::Starting(lock.name)),
             },
             None => Err(JoinError::Starting(lock.name)),
@@ -566,8 +577,8 @@ mod tests {
     async fn follows_a_realm_from_host_to_host() {
         let dir = tempfile::tempdir().unwrap();
         let store: SharedStore = Arc::new(crate::store::LocalStore::new(dir.path()));
-        let message = |e: Result<String, JoinError>| match e {
-            Ok(host) => host,
+        let message = |e: Result<(String, Option<String>), JoinError>| match e {
+            Ok((host, _)) => host,
             Err(e) => e.message(),
         };
         let first = message(realm_host("Island", &store).await);

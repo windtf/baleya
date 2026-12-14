@@ -5,6 +5,9 @@ name: Tunnel (live)
 # Cloudflare's free quick tunnel service.
 on:
   push:
+    # Only main: on branches, run it by hand when needed. Each run costs
+    # minutes on three systems, macOS at ten times the rate.
+    branches: [main]
     paths:
       - crates/core/src/tunnel.rs
       - crates/core/src/join.rs
