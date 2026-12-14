@@ -280,7 +280,7 @@ impl AppState {
             Some(Holder::Nobody { .. }) => RealmStatus::Nobody,
             Some(Holder::Host { lock, heartbeat }) => {
                 let me = self.profile().map(|p| p.id.as_str());
-                let name = if Some(lock.account.as_str()) == me {
+                let name = if me.is_some_and(|me| lock.account.eq_ignore_ascii_case(me)) {
                     "You (on another computer)".to_string()
                 } else {
                     lock.name.clone()

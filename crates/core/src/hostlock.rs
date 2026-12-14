@@ -126,7 +126,7 @@ pub async fn take(store: &SharedStore, me: &Me, timing: Timing) -> Result<Take> 
         let (holder, highest) = read_holder(store, timing).await?;
         if let Holder::Host { lock, heartbeat } = holder {
             // Our own lock from before a crash: take it back at once.
-            let ours = lock.machine == me.machine && lock.account == me.account;
+            let ours = lock.machine == me.machine && lock.account.eq_ignore_ascii_case(&me.account);
             if !ours {
                 return Ok(Take::Held { lock, heartbeat });
             }
@@ -309,7 +309,16 @@ async fn read_holder(store: &SharedStore, timing: Timing) -> Result<(Holder, u64
     let Some((generation, lock_entry)) = highest(&locks) else {
         return Ok((Holder::Nobody { last: None }, 0));
     };
-    let lock: LockInfo = read_json(store, &lock_path(LOCKS, generation)).await?;
+    let mut lock: LockInfo = read_json(store, &lock_path(LOCKS, generation)).await?;
+    // The lock file says who the host is, but any member could write any
+    // name there. Where the store records who created the file, believe
+    // that instead.
+    if let Some(author) = &lock_entry.author {
+        lock.account = author.id.to_lowercase();
+        if !author.name.is_empty() {
+            lock.name = author.name.clone();
+        }
+    }
     let beat_path = lock_path(HEARTBEATS, generation);
     let (heartbeat, refreshed) = match store.stat(&beat_path).await? {
         Some(entry) => match store.read(&beat_path).await? {
@@ -392,6 +401,7 @@ mod tests {
             size: 1,
             modified: jiff::Timestamp::UNIX_EPOCH,
             folder: false,
+            author: None,
         }
     }
 
@@ -438,6 +448,68 @@ mod tests {
             name: "Alex".into(),
             machine: machine.into(),
         }
+    }
+
+    /// A store that, like OneDrive, records who created each file: here
+    /// always the same account.
+    struct Signed(crate::store::LocalStore);
+
+    #[async_trait::async_trait]
+    impl crate::store::Store for Signed {
+        fn now(&self) -> jiff::Timestamp {
+            self.0.now()
+        }
+        async fn list(&self, dir: &str) -> Result<Vec<Entry>> {
+            let mut entries = self.0.list(dir).await?;
+            for entry in &mut entries {
+                entry.author = Some(crate::store::Author {
+                    id: "A38CE7A03FF8BCC4".into(),
+                    name: "Reyne".into(),
+                });
+            }
+            Ok(entries)
+        }
+        async fn stat(&self, path: &str) -> Result<Option<Entry>> {
+            self.0.stat(path).await
+        }
+        async fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
+            self.0.read(path).await
+        }
+        async fn create_new(&self, path: &str, bytes: Vec<u8>) -> Result<bool> {
+            self.0.create_new(path, bytes).await
+        }
+        async fn put(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
+            self.0.put(path, bytes).await
+        }
+        async fn upload_new(&self, path: &str, file: &std::path::Path) -> Result<bool> {
+            self.0.upload_new(path, file).await
+        }
+        async fn download(&self, path: &str, to: &std::path::Path) -> Result<()> {
+            self.0.download(path, to).await
+        }
+        async fn delete(&self, path: &str) -> Result<()> {
+            self.0.delete(path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_host_is_who_the_store_says_not_who_the_lock_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: SharedStore = Arc::new(Signed(crate::store::LocalStore::new(dir.path())));
+        let timing = Timing::default();
+        let liar = Me {
+            account: "b0b".into(),
+            name: "Bob".into(),
+            machine: "m1".into(),
+        };
+        let Take::Taken(_lock) = take(&store, &liar, timing).await.unwrap() else {
+            panic!("the realm was free");
+        };
+        let Holder::Host { lock, .. } = holder(&store, timing).await.unwrap() else {
+            panic!("someone hosts");
+        };
+        assert_eq!(lock.name, "Reyne");
+        assert_eq!(lock.account, "a38ce7a03ff8bcc4");
     }
 
     #[tokio::test]

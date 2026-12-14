@@ -32,6 +32,9 @@ pub struct Item {
     pub last_modified_date_time: jiff::Timestamp,
     pub parent_reference: Option<ParentRef>,
     pub folder: Option<serde_json::Value>,
+    /// The account that created the item, as OneDrive recorded it.
+    #[serde(default)]
+    pub created_by: Option<IdentitySet>,
     /// Set on items in "Shared with me": where the item really lives.
     pub remote_item: Option<RemoteItem>,
     /// A short-lived, pre-signed link. Never send the token to it.

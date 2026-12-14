@@ -23,6 +23,24 @@ pub struct Entry {
     /// When it last changed, on the store's clock.
     pub modified: jiff::Timestamp,
     pub folder: bool,
+    /// The account that created it, if the store records one. OneDrive
+    /// does, and a client cannot fake it.
+    pub author: Option<Author>,
+}
+
+/// An account, as the store knows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Author {
+    pub id: String,
+    pub name: String,
+}
+
+fn author(item: &crate::onedrive::Item) -> Option<Author> {
+    let user = item.created_by.as_ref()?.user.as_ref()?;
+    Some(Author {
+        id: user.id.clone()?,
+        name: user.display_name.clone().unwrap_or_default(),
+    })
 }
 
 /// A realm's storage.
@@ -98,6 +116,7 @@ impl Store for OneDriveStore {
             .await?
             .into_iter()
             .map(|item| Entry {
+                author: author(&item),
                 folder: item.is_folder(),
                 name: item.name,
                 size: item.size,
@@ -112,6 +131,7 @@ impl Store for OneDriveStore {
             .at_path(&self.root, path)
             .await?
             .map(|item| Entry {
+                author: author(&item),
                 folder: item.is_folder(),
                 name: item.name,
                 size: item.size,
@@ -194,6 +214,7 @@ fn entry(name: String, meta: &std::fs::Metadata) -> Entry {
         size: if meta.is_dir() { 0 } else { meta.len() },
         modified,
         folder: meta.is_dir(),
+        author: None,
     }
 }
 
