@@ -322,7 +322,10 @@ Suggested order, most useful first:
 
 ## Licenses
 
-Baleya is Apache-2.0. GPUI and GPUI Kit are Apache-2.0; the bundled Lucide
+Baleya is under the [Functional Source License](LICENSE.md)
+(FSL-1.1-ALv2). You may read, use, change and share the code for any
+purpose except offering a product that competes with Baleya. Two years after
+each version is released, that version also becomes Apache-2.0. GPUI and GPUI Kit are Apache-2.0; the bundled Lucide
 icons are ISC. Minecraft is a trademark of Mojang; Baleya is not affiliated
 with Mojang, Microsoft, Modrinth, CurseForge, FTB, ATLauncher or Technic. Users must accept the
 [Minecraft EULA](https://aka.ms/MinecraftEULA) before a server will start.
