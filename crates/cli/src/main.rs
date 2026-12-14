@@ -419,7 +419,7 @@ async fn main() -> Result<()> {
             baleya_core::join::serve(listener, target).await?;
         }
         Command::Account { action } => realms::account(launcher.dirs(), action).await?,
-        Command::Realm { action } => realms::realm(launcher.dirs(), action).await?,
+        Command::Realm { action } => realms::realm(&launcher, action).await?,
         Command::Delete { server } => {
             instance::delete(&launcher, &server)?;
             println!("deleted {server}");

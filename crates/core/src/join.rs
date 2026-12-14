@@ -18,6 +18,8 @@
 //! description in the server list.
 
 use crate::handshake::{self, Kind, Parsed};
+use crate::hostlock::{self, Holder, HostState, Timing};
+use crate::store::SharedStore;
 use anyhow::Result;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -30,10 +32,35 @@ pub const PROXY_PORT: u16 = 35565;
 /// Where quick tunnels live.
 pub const TUNNEL_SUFFIX: &str = ".trycloudflare.com";
 
-/// Which shared server the proxy leads to. Cheap to clone; every clone
-/// sees changes.
+/// Where the proxy leads.
 #[derive(Clone, Default)]
-pub struct JoinTarget(Arc<RwLock<Option<String>>>);
+pub enum Destination {
+    /// Nowhere yet.
+    #[default]
+    Nothing,
+    /// A Cloudflare tunnel host, such as `big-red-fox.trycloudflare.com`.
+    Tunnel(String),
+    /// A server on this computer (a realm you host): no Cloudflare.
+    Local(u16),
+    /// A realm: whoever hosts it now, read from its lock on each join.
+    Realm { name: String, store: SharedStore },
+}
+
+impl std::fmt::Debug for Destination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Destination::Nothing => write!(f, "Nothing"),
+            Destination::Tunnel(host) => write!(f, "Tunnel({host})"),
+            Destination::Local(port) => write!(f, "Local({port})"),
+            Destination::Realm { name, .. } => write!(f, "Realm({name})"),
+        }
+    }
+}
+
+/// Which server the proxy leads to. Cheap to clone; every clone sees
+/// changes.
+#[derive(Clone, Default)]
+pub struct JoinTarget(Arc<RwLock<Destination>>);
 
 impl JoinTarget {
     /// Points the proxy at a share code (or a pasted tunnel link). Returns
@@ -41,20 +68,31 @@ impl JoinTarget {
     pub fn set(&self, code: &str) -> bool {
         match tunnel_host(code) {
             Some(host) => {
-                *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(host);
+                self.point(Destination::Tunnel(host));
                 true
             }
             None => false,
         }
     }
 
-    pub fn clear(&self) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = None;
+    pub fn point(&self, destination: Destination) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = destination;
     }
 
-    /// The tunnel host, such as `big-red-fox.trycloudflare.com`.
-    pub fn get(&self) -> Option<String> {
+    pub fn clear(&self) {
+        self.point(Destination::Nothing);
+    }
+
+    pub fn destination(&self) -> Destination {
         self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The tunnel host, when it points at one directly.
+    pub fn get(&self) -> Option<String> {
+        match self.destination() {
+            Destination::Tunnel(host) => Some(host),
+            _ => None,
+        }
     }
 }
 
@@ -89,6 +127,10 @@ pub fn tunnel_host(code: &str) -> Option<String> {
 #[derive(Debug)]
 enum JoinError {
     NoTarget,
+    NobodyHosting(String),
+    Starting(String),
+    Saving(String),
+    LocalNotAnswering,
     Offline,
     ServerNotAnswering,
     Unreachable(String),
@@ -101,6 +143,19 @@ impl JoinError {
             JoinError::NoTarget => "Baleya does not know whose server to join yet. \
                  Paste your friend's share code into Join a friend in Baleya, then try \
                  again."
+                .into(),
+            JoinError::NobodyHosting(realm) => format!(
+                "Nobody is hosting {realm} right now. Open Baleya and click Host to host it."
+            ),
+            JoinError::Starting(host) => {
+                format!("{host} is starting the server. Try again in a moment.")
+            }
+            JoinError::Saving(host) => format!(
+                "{host} stopped hosting and is saving the world. When it is saved, \
+                 anyone can click Host in Baleya."
+            ),
+            JoinError::LocalNotAnswering => "Your server is not running yet. Wait for it \
+                 to start, then try again."
                 .into(),
             JoinError::Offline => "Your friend's server is not online, or the share code \
                  is wrong. If it just started, wait half a minute and try again. The code \
@@ -151,11 +206,17 @@ async fn handle(
         Parsed::Host(_, kind) | Parsed::NoHost(kind) => kind,
         Parsed::Incomplete | Parsed::Invalid => return Ok(()),
     };
-    let Some(target) = target.get() else {
-        return refuse(&mut client, kind, &buf, &JoinError::NoTarget).await;
+    let host = match target.destination() {
+        Destination::Nothing => return refuse(&mut client, kind, &buf, &JoinError::NoTarget).await,
+        Destination::Tunnel(host) => host,
+        Destination::Local(port) => return to_local(client, kind, &buf, port).await,
+        Destination::Realm { name, store } => match realm_host(&name, &store).await {
+            Ok(host) => host,
+            Err(error) => return refuse(&mut client, kind, &buf, &error).await,
+        },
     };
 
-    let (mut upstream, leftover) = match open_tunnel(&target, tls).await {
+    let (mut upstream, leftover) = match open_tunnel(&host, tls).await {
         Ok(opened) => opened,
         Err(error) => return refuse(&mut client, kind, &buf, &error).await,
     };
@@ -166,6 +227,36 @@ async fn handle(
     }
     tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
     Ok(())
+}
+
+/// Joins a server on this computer.
+async fn to_local(mut client: TcpStream, kind: Kind, buf: &[u8], port: u16) -> Result<()> {
+    let Ok(mut server) = TcpStream::connect(("127.0.0.1", port)).await else {
+        return refuse(&mut client, kind, buf, &JoinError::LocalNotAnswering).await;
+    };
+    server.set_nodelay(true).ok();
+    server.write_all(buf).await?;
+    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+    Ok(())
+}
+
+/// The tunnel of whoever hosts a realm now. Asked again on each join, so
+/// players follow the realm from host to host.
+async fn realm_host(realm: &str, store: &SharedStore) -> Result<String, JoinError> {
+    let holder = hostlock::holder(store, Timing::default())
+        .await
+        .map_err(|e| JoinError::Unexpected(format!("{e:#}")))?;
+    match holder {
+        Holder::Nobody { .. } => Err(JoinError::NobodyHosting(realm.to_string())),
+        Holder::Host { lock, heartbeat } => match heartbeat {
+            Some(beat) if beat.state == HostState::Saving => Err(JoinError::Saving(lock.name)),
+            Some(beat) => match beat.tunnel {
+                Some(tunnel) => Ok(tunnel),
+                None => Err(JoinError::Starting(lock.name)),
+            },
+            None => Err(JoinError::Starting(lock.name)),
+        },
+    }
 }
 
 async fn read_handshake(client: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Parsed> {
@@ -469,6 +560,68 @@ mod tests {
         let mut buf = frame(0x00, &[]); // status request
         buf.extend(frame(0x01, &42u64.to_be_bytes()));
         assert_eq!(find_ping(&buf), Some(42u64.to_be_bytes().to_vec()));
+    }
+
+    #[tokio::test]
+    async fn follows_a_realm_from_host_to_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: SharedStore = Arc::new(crate::store::LocalStore::new(dir.path()));
+        let message = |e: Result<String, JoinError>| match e {
+            Ok(host) => host,
+            Err(e) => e.message(),
+        };
+        let first = message(realm_host("Island", &store).await);
+        assert!(first.starts_with("Nobody is hosting Island"), "{first}");
+
+        let me = hostlock::Me {
+            account: "a".into(),
+            name: "Alex".into(),
+            machine: "m".into(),
+        };
+        let hostlock::Take::Taken(lock) = hostlock::take(&store, &me, Timing::default())
+            .await
+            .unwrap()
+        else {
+            panic!("free");
+        };
+        assert!(message(realm_host("Island", &store).await).starts_with("Alex is starting"));
+        lock.set_tunnel(Some("big-red-fox.trycloudflare.com".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            message(realm_host("Island", &store).await),
+            "big-red-fox.trycloudflare.com"
+        );
+        lock.set_state(HostState::Saving).await.unwrap();
+        assert!(message(realm_host("Island", &store).await).contains("saving the world"));
+        lock.release().await.unwrap();
+        assert!(message(realm_host("Island", &store).await).starts_with("Nobody is hosting"));
+    }
+
+    #[tokio::test]
+    async fn your_own_server_without_cloudflare() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let target = JoinTarget::default();
+        target.point(Destination::Local(port));
+        tokio::spawn(serve(proxy, target));
+        // A modern status handshake, then the status request.
+        let mut hello = frame(
+            0x00,
+            &[
+                0xFF, 0x05, 9, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't', 0x63, 0xDD,
+                0x01,
+            ],
+        );
+        hello.extend(frame(0x00, &[]));
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        client.write_all(&hello).await.unwrap();
+        let (mut upstream, _) = server.accept().await.unwrap();
+        let mut got = vec![0u8; hello.len()];
+        upstream.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, hello, "the handshake arrives as the game sent it");
     }
 
     #[test]

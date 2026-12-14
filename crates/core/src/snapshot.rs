@@ -40,6 +40,9 @@ pub const LOCAL_DIR: &str = ".baleya";
 const STATE_FILE: &str = "sync.json";
 const STAGING: &str = "staging";
 const FORMAT: u32 = 1;
+
+/// One upload or download, boxed so many can run side by side.
+type Job<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>;
 /// Files moving at once.
 const PARALLEL: usize = 6;
 
@@ -515,49 +518,53 @@ pub async fn upload(
         .sum();
     let done = std::sync::atomic::AtomicU64::new(0);
     let mut encodings: HashMap<String, Option<Encoding>> = HashMap::new();
-    let mut results =
-        futures_util::stream::iter(uploads.into_iter().map(|(sha256, path, encoding)| {
-            let done = &done;
-            async move {
-                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let encoding = match encoding {
-                    Some(Encoding::Region) => {
-                        let packed = path.with_extension("region");
-                        let source = path.clone();
-                        let target = packed.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            region::pack_file(&source, &target)
-                        })
-                        .await?
-                        {
-                            Ok(()) => {
-                                store
-                                    .upload_new(
-                                        &blob_path(&sha256, Some(Encoding::Region)),
-                                        &packed,
-                                    )
-                                    .await?;
-                                Some(Encoding::Region)
-                            }
-                            // Not a region file we understand: store it as it is.
-                            Err(error) => {
-                                tracing::debug!("not packing a region file: {error:#}");
-                                store.upload_new(&blob_path(&sha256, None), &path).await?;
-                                None
+    let jobs: Vec<Job<'_, (String, Option<Encoding>)>> = uploads
+        .into_iter()
+        .map(
+            |(sha256, path, encoding)| -> Job<'_, (String, Option<Encoding>)> {
+                let done = &done;
+                Box::pin(async move {
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    let encoding = match encoding {
+                        Some(Encoding::Region) => {
+                            let packed = path.with_extension("region");
+                            let source = path.clone();
+                            let target = packed.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                region::pack_file(&source, &target)
+                            })
+                            .await?
+                            {
+                                Ok(()) => {
+                                    store
+                                        .upload_new(
+                                            &blob_path(&sha256, Some(Encoding::Region)),
+                                            &packed,
+                                        )
+                                        .await?;
+                                    Some(Encoding::Region)
+                                }
+                                // Not a region file we understand: store it as it is.
+                                Err(error) => {
+                                    tracing::debug!("not packing a region file: {error:#}");
+                                    store.upload_new(&blob_path(&sha256, None), &path).await?;
+                                    None
+                                }
                             }
                         }
-                    }
-                    None => {
-                        store.upload_new(&blob_path(&sha256, None), &path).await?;
-                        None
-                    }
-                };
-                let so_far = done.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
-                progress::fraction(reporter, "Uploading the realm", so_far, total);
-                anyhow::Ok((sha256, encoding))
-            }
-        }))
-        .buffer_unordered(PARALLEL);
+                        None => {
+                            store.upload_new(&blob_path(&sha256, None), &path).await?;
+                            None
+                        }
+                    };
+                    let so_far = done.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
+                    progress::fraction(reporter, "Uploading the realm", so_far, total);
+                    anyhow::Ok((sha256, encoding))
+                })
+            },
+        )
+        .collect();
+    let mut results = futures_util::stream::iter(jobs).buffer_unordered(PARALLEL);
     while let Some(result) = results.next().await {
         let (sha256, encoding) = result?;
         encodings.insert(sha256, encoding);
@@ -664,28 +671,32 @@ pub async fn pull(
         }
     }
 
-    let wanted: Vec<(&String, &FileEntry)> = manifest
+    let wanted: Vec<(String, FileEntry)> = manifest
         .files
         .iter()
         .filter(|(path, f)| found.get(*path).is_none_or(|c| c.sha256 != f.sha256))
+        .map(|(path, f)| (path.clone(), f.clone()))
         .collect();
     let total: u64 = wanted.iter().map(|(_, f)| f.size).sum();
     let done = std::sync::atomic::AtomicU64::new(0);
     let http = launcher.map(|l| l.http());
-    let mut results = futures_util::stream::iter(wanted.into_iter().map(|(path, file)| {
-        let done = &done;
-        async move {
-            let target = local_path(dir, path)?;
-            fetch(store, http, file, &target)
-                .await
-                .with_context(|| format!("could not download {path}"))?;
-            let so_far =
-                done.fetch_add(file.size, std::sync::atomic::Ordering::Relaxed) + file.size;
-            progress::fraction(reporter, "Downloading the realm", so_far, total);
-            anyhow::Ok(())
-        }
-    }))
-    .buffer_unordered(PARALLEL);
+    let jobs: Vec<Job<'_, ()>> = wanted
+        .into_iter()
+        .map(|(path, file)| -> Job<'_, ()> {
+            let done = &done;
+            Box::pin(async move {
+                let target = local_path(dir, &path)?;
+                fetch(store, http, &file, &target)
+                    .await
+                    .with_context(|| format!("could not download {path}"))?;
+                let so_far =
+                    done.fetch_add(file.size, std::sync::atomic::Ordering::Relaxed) + file.size;
+                progress::fraction(reporter, "Downloading the realm", so_far, total);
+                anyhow::Ok(())
+            })
+        })
+        .collect();
+    let mut results = futures_util::stream::iter(jobs).buffer_unordered(PARALLEL);
     while let Some(result) = results.next().await {
         result?;
     }

@@ -51,6 +51,25 @@ pub struct RemoteItem {
     pub id: String,
     pub parent_reference: Option<ParentRef>,
     pub folder: Option<serde_json::Value>,
+    pub shared: Option<Shared>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Shared {
+    pub owner: Option<IdentitySet>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct IdentitySet {
+    pub user: Option<Identity>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Identity {
+    pub id: Option<String>,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
 }
 
 /// Where an item lives: its drive and its ID in that drive.
@@ -75,6 +94,20 @@ impl Item {
             drive,
             item: self.id.clone(),
         })
+    }
+
+    /// For a "Shared with me" entry: who owns it.
+    pub fn owner_name(&self) -> Option<String> {
+        self.remote_item
+            .as_ref()?
+            .shared
+            .as_ref()?
+            .owner
+            .as_ref()?
+            .user
+            .as_ref()?
+            .display_name
+            .clone()
     }
 
     pub fn is_folder(&self) -> bool {
@@ -617,6 +650,108 @@ impl Drive {
             .await
             .with_context(|| format!("could not write {}", to.display()))?;
         Ok(())
+    }
+}
+
+/// A sharing permission on a file or folder.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Permission {
+    pub id: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    pub link: Option<serde_json::Value>,
+    pub invitation: Option<serde_json::Value>,
+    pub granted_to_v2: Option<serde_json::Value>,
+    #[serde(default)]
+    pub granted_to_identities_v2: Vec<serde_json::Value>,
+    pub inherited_from: Option<serde_json::Value>,
+}
+
+impl Permission {
+    /// The owner's own access, which is never removed.
+    pub fn is_owner(&self) -> bool {
+        self.roles.iter().any(|r| r == "owner")
+    }
+
+    /// Whoever it was given to, as far as OneDrive says.
+    pub fn who(&self) -> Option<String> {
+        let pick = |v: &serde_json::Value| -> Option<String> {
+            let user = v.get("user").or_else(|| v.get("siteUser"))?;
+            user.get("email")
+                .or_else(|| user.get("displayName"))
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+        };
+        self.invitation
+            .as_ref()
+            .and_then(|i| i.get("email"))
+            .and_then(|e| e.as_str())
+            .map(str::to_string)
+            .or_else(|| self.granted_to_v2.as_ref().and_then(pick))
+            .or_else(|| self.granted_to_identities_v2.iter().find_map(pick))
+    }
+}
+
+impl Drive {
+    /// Invites `email` to edit the item: OneDrive emails them, and it shows
+    /// up in their "Shared with me". Returns the permissions it made.
+    pub async fn invite(
+        &self,
+        at: &ItemRef,
+        email: &str,
+        message: &str,
+    ) -> Result<Vec<Permission>> {
+        #[derive(Deserialize)]
+        struct Answer {
+            value: Vec<Permission>,
+        }
+        let body = serde_json::json!({
+            "recipients": [{ "email": email }],
+            "message": message,
+            "requireSignIn": true,
+            "sendInvitation": true,
+            "roles": ["write"],
+        });
+        let answer: Answer = self
+            .json(
+                Method::POST,
+                &format!("/drives/{}/items/{}/invite", at.drive, at.item),
+                Some(("application/json", serde_json::to_vec(&body)?)),
+            )
+            .await?;
+        Ok(answer.value)
+    }
+
+    /// Everyone the item is shared with, and its sharing links.
+    pub async fn permissions(&self, at: &ItemRef) -> Result<Vec<Permission>> {
+        #[derive(Deserialize)]
+        struct Answer {
+            value: Vec<Permission>,
+        }
+        let answer: Answer = self
+            .json(
+                Method::GET,
+                &format!("/drives/{}/items/{}/permissions", at.drive, at.item),
+                None,
+            )
+            .await?;
+        Ok(answer.value)
+    }
+
+    /// Takes a permission away. Already gone is fine.
+    pub async fn delete_permission(&self, at: &ItemRef, id: &str) -> Result<()> {
+        let response = self
+            .send(
+                Method::DELETE,
+                &format!("/drives/{}/items/{}/permissions/{}", at.drive, at.item, id),
+                None,
+            )
+            .await?;
+        match response.status() {
+            s if s.is_success() || s == StatusCode::NOT_FOUND => Ok(()),
+            s => bail!("{}", graph_error(s, response).await),
+        }
     }
 }
 

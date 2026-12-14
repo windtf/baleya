@@ -1,12 +1,17 @@
-//! `account` and `realm` commands: Microsoft sign-in and the host lock.
+//! `account` and `realm` commands: Microsoft sign-in and realms.
 
 use anyhow::{Context, Result, bail};
+use baleya_core::Launcher;
 use baleya_core::account::Account;
-use baleya_core::hostlock::{self, Beat, Holder, HostState, Take, Timing};
-use baleya_core::onedrive::{Drive, ItemRef};
+use baleya_core::host::{self, HostEvent, HostOptions, Start};
+use baleya_core::hostlock::{self, Holder, Me, Timing};
+use baleya_core::join::{self, Destination, JoinTarget};
+use baleya_core::onedrive::Drive;
 use baleya_core::paths::Dirs;
+use baleya_core::realm;
 use clap::Subcommand;
 use std::sync::Arc;
+use tokio::io::AsyncBufReadExt;
 
 #[derive(Subcommand)]
 pub enum AccountAction {
@@ -26,17 +31,45 @@ pub enum AccountAction {
 pub enum RealmAction {
     /// Your realms and realms shared with you.
     List,
-    /// Make a realm folder in your OneDrive.
-    Create { name: String },
+    /// Make a realm in your OneDrive, empty or from one of your servers.
+    Create {
+        name: String,
+        /// Upload this server (its folder name) as the realm's server.
+        #[arg(long)]
+        from: Option<String>,
+    },
     /// Who is hosting a realm.
     Status { realm: String },
-    /// Take a realm's host lock and keep it until Ctrl+C, then release it.
+    /// Host a realm: download it, run its server, share it, keep it saved.
+    /// Type console commands; Ctrl+C stops, uploads and hands it back.
     Host {
         realm: String,
-        /// A tunnel name to publish, as a server would.
+        /// Do not share it through a Cloudflare tunnel.
         #[arg(long)]
-        tunnel: Option<String>,
+        no_tunnel: bool,
+        /// You agree to the Minecraft EULA (https://aka.ms/MinecraftEULA).
+        #[arg(long)]
+        accept_eula: bool,
     },
+    /// Play a realm: join localhost:35565 in Minecraft.
+    Play {
+        realm: String,
+        #[arg(long, default_value_t = baleya_core::join::PROXY_PORT)]
+        port: u16,
+    },
+    /// Invite a friend by email (owner only).
+    Invite { realm: String, email: String },
+    /// Who is in a realm (owner only).
+    Members {
+        realm: String,
+        /// Remove sharing that Baleya did not make.
+        #[arg(long)]
+        remove_foreign: bool,
+    },
+    /// Take someone out of a realm (owner only).
+    Remove { realm: String, email: String },
+    /// Delete a realm from your OneDrive, with every save (owner only).
+    Delete { realm: String },
 }
 
 pub async fn account(dirs: &Dirs, action: AccountAction) -> Result<()> {
@@ -74,105 +107,209 @@ pub async fn account(dirs: &Dirs, action: AccountAction) -> Result<()> {
     Ok(())
 }
 
-pub async fn realm(dirs: &Dirs, action: RealmAction) -> Result<()> {
+pub async fn realm(launcher: &Launcher, action: RealmAction) -> Result<()> {
+    let dirs = launcher.dirs();
     let account = Account::load(dirs)?.context("not signed in; run `baleya-cli account login`")?;
     let drive = Drive::new(Arc::new(account));
     let timing = Timing::default();
     match action {
         RealmAction::List => {
-            for (name, _, mine) in realms(&drive).await? {
-                println!("{} {name}", if mine { "mine  " } else { "shared" });
+            for r in realm::list(&drive).await? {
+                match (&r.mine, &r.owner) {
+                    (true, _) => println!("mine    {}", r.name),
+                    (false, Some(owner)) => println!("shared  {} (from {owner})", r.name),
+                    (false, None) => println!("shared  {}", r.name),
+                }
             }
         }
-        RealmAction::Create { name } => {
-            let app = drive.app_folder().await?;
-            let parent = app.at().context("no address for the app folder")?;
-            if drive.child(&parent, &name).await?.is_some() {
-                bail!("you already have a realm called {name}");
-            }
-            drive.folder(&parent, &name).await?;
+        RealmAction::Create { name, from } => {
+            let made = realm::create(&drive, &name).await?;
             println!("created {name} in OneDrive (Apps/Baleya/{name})");
+            if let Some(server) = from {
+                let me = me(dirs, &drive)?;
+                let manifest = host::publish(launcher, &made, &me, &server, &reporter()).await?;
+                println!(
+                    "uploaded {server}: {} files, {} MB",
+                    manifest.files.len(),
+                    manifest.total_size() / 1_000_000
+                );
+            }
         }
         RealmAction::Status { realm } => {
-            let at = find(&drive, &realm).await?;
-            print_holder(&hostlock::holder(&drive, &at, timing).await?);
+            let found = realm::find(&drive, &realm).await?;
+            print_holder(&hostlock::holder(&found.store, timing).await?);
         }
-        RealmAction::Host { realm, tunnel } => {
+        RealmAction::Host {
+            realm,
+            no_tunnel,
+            accept_eula,
+        } => {
             // Listen for Ctrl+C before taking the lock, so a quick Ctrl+C
-            // still releases it.
+            // still hands the realm back.
             let (ctrl_c_tx, mut ctrl_c) = tokio::sync::watch::channel(false);
+            ctrl_c.mark_unchanged();
             tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
+                while tokio::signal::ctrl_c().await.is_ok() {
                     let _ = ctrl_c_tx.send(true);
                 }
             });
             tokio::task::yield_now().await;
-            let at = find(&drive, &realm).await?;
-            let machine = hostlock::machine_id(dirs)?;
-            let lock = match hostlock::take(&drive, &at, &machine, timing).await? {
-                Take::Taken(lock) => lock,
-                Take::Held { lock, heartbeat } => {
-                    print_holder(&Holder::Host { lock, heartbeat });
+            let found = realm::find(&drive, &realm).await?;
+            let me = me(dirs, &drive)?;
+            let options = HostOptions {
+                tunnel: !no_tunnel,
+                accept_eula,
+                ..HostOptions::default()
+            };
+            let (hosting, mut events) = match host::start(launcher, &found, &me, options).await? {
+                Start::Hosting(hosting, events) => (hosting, events),
+                Start::Held { lock, state } => {
+                    print_holder(&Holder::Host {
+                        lock,
+                        heartbeat: None,
+                    });
+                    let _ = state;
                     bail!("someone else is hosting {realm}");
                 }
             };
-            println!("hosting {realm} (lock {})", lock.generation());
-            lock.set_state(HostState::Running).await?;
-            if tunnel.is_some() {
-                lock.set_tunnel(tunnel).await?;
+            eprintln!(">> hosting {realm} (lock {})", hosting.generation());
+            // Let the host play at localhost:35565 too.
+            let target = JoinTarget::default();
+            if let Ok(listener) =
+                tokio::net::TcpListener::bind(("127.0.0.1", join::PROXY_PORT)).await
+            {
+                tokio::spawn(join::serve(listener, target.clone()));
             }
-            let (stop, stopped) = tokio::sync::watch::channel(false);
-            let alive = tokio::spawn(lock.clone().keep_alive(stopped));
-            tokio::select! {
-                _ = ctrl_c.wait_for(|pressed| *pressed) => {
-                    let _ = stop.send(true);
-                    println!("saving and releasing…");
-                    lock.set_state(HostState::Saving).await?;
-                    lock.release().await?;
-                    println!("released");
+            let input = hosting.clone();
+            tokio::spawn(async move {
+                let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Err(error) = input.send(&line).await {
+                        eprintln!(">> {error:#}");
+                    }
                 }
-                ended = alive => {
-                    if let Ok(Beat::Lost(by)) = ended {
-                        bail!("{} took the lock over (lock {}); this computer stopped hosting", by.name, by.generation);
+            });
+            let mut stopping = false;
+            loop {
+                tokio::select! {
+                    event = events.recv() => {
+                        let Some(event) = event else { break };
+                        match event {
+                            HostEvent::Console(line) => println!("{line}"),
+                            HostEvent::Status(text) => eprintln!(">> {text}"),
+                            HostEvent::Progress(p) => {
+                                if let Some(f) = p.fraction {
+                                    eprint!("\r>> {} {:>3.0}%", p.message, f * 100.0);
+                                    if f >= 1.0 {
+                                        eprintln!();
+                                    }
+                                }
+                            }
+                            HostEvent::Ready { port } => {
+                                target.point(Destination::Local(port));
+                                eprintln!(">> ready: join localhost:{} (or port {port} on this network)", join::PROXY_PORT);
+                            }
+                            HostEvent::Tunnel(host) => eprintln!(">> friends can join through {host}"),
+                            HostEvent::Saved { files, bytes } => {
+                                eprintln!(">> saved ({files} files, {} KB new)", bytes / 1000)
+                            }
+                            HostEvent::SaveFailed(error) => eprintln!(">> could not save: {error}"),
+                            HostEvent::Lost(by) => eprintln!(">> {} took over hosting", by.name),
+                            HostEvent::Ended(result) => {
+                                match result {
+                                    Ok(()) => eprintln!(">> handed {realm} back"),
+                                    Err(error) => bail!("{error}"),
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    changed = ctrl_c.changed(), if !stopping => {
+                        if changed.is_ok() {
+                            eprintln!(">> stopping, saving and handing {realm} back…");
+                            hosting.stop();
+                            stopping = true;
+                        }
                     }
                 }
             }
+        }
+        RealmAction::Play { realm, port } => {
+            let found = realm::find(&drive, &realm).await?;
+            let target = JoinTarget::default();
+            target.point(Destination::Realm {
+                name: found.name.clone(),
+                store: found.store.clone(),
+            });
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .with_context(|| format!("port {port} is in use"))?;
+            eprintln!("join localhost:{port} in Minecraft to play {realm}");
+            join::serve(listener, target).await?;
+        }
+        RealmAction::Invite { realm, email } => {
+            let found = realm::find(&drive, &realm).await?;
+            realm::invite(&drive, &found, &email).await?;
+            println!(
+                "invited {email}; OneDrive emails them, and the realm appears in their Baleya"
+            );
+        }
+        RealmAction::Members {
+            realm,
+            remove_foreign,
+        } => {
+            let found = realm::find(&drive, &realm).await?;
+            let members = realm::members(&drive, &found).await?;
+            if members.members.is_empty() {
+                println!("no members yet");
+            }
+            for member in &members.members {
+                println!("member  {}", member.email);
+            }
+            for permission in &members.foreign {
+                println!(
+                    "other   {} ({}): shared outside Baleya",
+                    permission.who().unwrap_or_else(|| "a sharing link".into()),
+                    permission.roles.join(",")
+                );
+            }
+            if remove_foreign && !members.foreign.is_empty() {
+                let n = realm::remove_foreign(&drive, &found).await?;
+                println!("removed {n}");
+            }
+        }
+        RealmAction::Remove { realm, email } => {
+            let found = realm::find(&drive, &realm).await?;
+            realm::remove_member(&drive, &found, &email).await?;
+            println!("removed {email}");
+        }
+        RealmAction::Delete { realm } => {
+            let found = realm::find(&drive, &realm).await?;
+            realm::delete(&drive, &found).await?;
+            println!("deleted {realm} from OneDrive");
         }
     }
     Ok(())
 }
 
-/// (name, address, mine) of every realm the account can see.
-async fn realms(drive: &Drive) -> Result<Vec<(String, ItemRef, bool)>> {
-    let mut found = Vec::new();
-    let app = drive.app_folder().await?;
-    for item in drive
-        .list(&app.at().context("no address for the app folder")?)
-        .await?
-    {
-        if let (true, Some(at)) = (item.is_folder(), item.at()) {
-            found.push((item.name.clone(), at, true));
-        }
-    }
-    for item in drive.shared_with_me().await? {
-        if let Some(at) = item.at() {
-            found.push((item.name.clone(), at, false));
-        }
-    }
-    Ok(found)
+fn me(dirs: &Dirs, drive: &Drive) -> Result<Me> {
+    let profile = drive.account().profile();
+    Ok(Me {
+        account: profile.id.clone(),
+        name: profile.name.clone(),
+        machine: hostlock::machine_id(dirs)?,
+    })
 }
 
-async fn find(drive: &Drive, name: &str) -> Result<ItemRef> {
-    let mut matches: Vec<_> = realms(drive)
-        .await?
-        .into_iter()
-        .filter(|(n, _, _)| n == name)
-        .collect();
-    match matches.len() {
-        0 => bail!("no realm called {name}; see `baleya-cli realm list`"),
-        1 => Ok(matches.remove(0).1),
-        _ => bail!("more than one realm is called {name}"),
-    }
+fn reporter() -> baleya_core::Reporter {
+    Arc::new(|p| {
+        if let Some(f) = p.fraction {
+            eprint!("\r>> {} {:>3.0}%", p.message, f * 100.0);
+            if f >= 1.0 {
+                eprintln!();
+            }
+        }
+    })
 }
 
 fn print_holder(holder: &Holder) {
