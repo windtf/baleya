@@ -10,14 +10,6 @@ use gpui_kit::*;
 pub fn render(state: &Entity<AppState>, cx: &mut App) -> impl IntoElement {
     let auth = state.read(cx).auth.clone();
     let theme = cx.theme().clone();
-    let point = |text: &'static str| {
-        h_flex()
-            .gap_2()
-            .items_start()
-            .text_sm()
-            .child(Icon::new(Lucide::Check).small().text_color(theme.success))
-            .child(div().flex_1().min_w_0().child(text))
-    };
     let body: AnyElement = match auth {
         Auth::Waiting { code: Some((code, url)) } => {
             let open = url.clone();
@@ -118,23 +110,11 @@ pub fn render(state: &Entity<AppState>, cx: &mut App) -> impl IntoElement {
                 .child(
                     v_flex()
                         .gap_2()
-                        .child(
-                            div()
-                                .text_2xl()
-                                .font_semibold()
-                                .child("Play your worlds with friends"),
-                        )
+                        .child(div().text_xl().font_semibold().child("Sign in"))
                         .child(div().text_sm().text_color(theme.muted_foreground).child(
-                            "Each world is a realm, kept in your OneDrive. Anyone you invite can \
-                             host it when nobody else is.",
+                            "Baleya keeps your realms in your OneDrive, so it needs the \
+                             Microsoft account you play Minecraft with.",
                         )),
-                )
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(point("Your Minecraft account already comes with OneDrive"))
-                        .child(point("One host at a time, so the world never splits"))
-                        .child(point("No port forwarding: friends join through Cloudflare")),
                 )
                 .child(body)
                 .child(
@@ -143,7 +123,7 @@ pub fn render(state: &Entity<AppState>, cx: &mut App) -> impl IntoElement {
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::BookOpen))
-                            .label("New here? Read how Baleya works")
+                            .label("How Baleya works")
                             .on_click({
                                 let state = state.clone();
                                 move |_, _, cx| {
