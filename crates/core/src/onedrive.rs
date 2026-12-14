@@ -1,0 +1,457 @@
+//! The parts of OneDrive (through Microsoft Graph) that realms use.
+//!
+//! Folders are addressed by drive and item ID, which works the same for a
+//! realm in your own OneDrive and one a friend shared with you.
+
+use crate::account::Account;
+use anyhow::{Context, Result, anyhow, bail};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use reqwest::{Method, StatusCode};
+use serde::Deserialize;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const GRAPH: &str = "https://graph.microsoft.com/v1.0";
+const RETRIES: u32 = 5;
+
+/// Characters left as they are in a path segment.
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+/// A file or folder.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Item {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
+    pub last_modified_date_time: jiff::Timestamp,
+    pub parent_reference: Option<ParentRef>,
+    pub folder: Option<serde_json::Value>,
+    /// Set on items in "Shared with me": where the item really lives.
+    pub remote_item: Option<RemoteItem>,
+    /// A short-lived, pre-signed link. Never send the token to it.
+    #[serde(rename = "@microsoft.graph.downloadUrl")]
+    pub download_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParentRef {
+    pub drive_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteItem {
+    pub id: String,
+    pub parent_reference: Option<ParentRef>,
+    pub folder: Option<serde_json::Value>,
+}
+
+/// Where an item lives: its drive and its ID in that drive.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ItemRef {
+    pub drive: String,
+    pub item: String,
+}
+
+impl Item {
+    /// Where this item lives. For a "Shared with me" entry, the original.
+    pub fn at(&self) -> Option<ItemRef> {
+        if let Some(remote) = &self.remote_item {
+            let drive = remote.parent_reference.as_ref()?.drive_id.clone()?;
+            return Some(ItemRef {
+                drive,
+                item: remote.id.clone(),
+            });
+        }
+        let drive = self.parent_reference.as_ref()?.drive_id.clone()?;
+        Some(ItemRef {
+            drive,
+            item: self.id.clone(),
+        })
+    }
+
+    pub fn is_folder(&self) -> bool {
+        self.folder.is_some()
+            || self
+                .remote_item
+                .as_ref()
+                .is_some_and(|r| r.folder.is_some())
+    }
+}
+
+/// OneDrive, as the signed-in user.
+#[derive(Clone)]
+pub struct Drive {
+    account: Arc<Account>,
+    http: reqwest::Client,
+    /// OneDrive's clock, from the last response's `Date` header, and when
+    /// we read it. Lock staleness is judged on OneDrive's clock alone, so a
+    /// wrong clock on a player's computer cannot break it.
+    clock: Arc<Mutex<Option<(jiff::Timestamp, Instant)>>>,
+}
+
+impl Drive {
+    pub fn new(account: Arc<Account>) -> Self {
+        Self {
+            account,
+            http: reqwest::Client::builder()
+                .user_agent(format!(
+                    "{}/{}",
+                    crate::http::APP_NAME,
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .connect_timeout(Duration::from_secs(20))
+                .timeout(Duration::from_secs(120))
+                .build()
+                .expect("TLS backend available"),
+            clock: Arc::default(),
+        }
+    }
+
+    pub fn account(&self) -> &Account {
+        &self.account
+    }
+
+    /// The time now on OneDrive's clock (this computer's, until OneDrive
+    /// has answered once).
+    pub fn server_now(&self) -> jiff::Timestamp {
+        match *self.clock.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some((at, read)) => at
+                .checked_add(jiff::SignedDuration::try_from(read.elapsed()).unwrap_or_default())
+                .unwrap_or(at),
+            None => jiff::Timestamp::now(),
+        }
+    }
+
+    /// Sends a Graph request, retrying when OneDrive asks us to slow down
+    /// or briefly fails. Returns the response whatever its status.
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<(&'static str, Vec<u8>)>,
+    ) -> Result<reqwest::Response> {
+        let url = if path.starts_with("https://") {
+            path.to_string()
+        } else {
+            format!("{GRAPH}{path}")
+        };
+        let mut attempt = 0;
+        loop {
+            let token = self.account.access_token().await?;
+            let mut request = self.http.request(method.clone(), &url).bearer_auth(token);
+            if let Some((content_type, bytes)) = &body {
+                request = request
+                    .header(reqwest::header::CONTENT_TYPE, *content_type)
+                    .body(bytes.clone());
+            }
+            let response = request.send().await.context("could not reach OneDrive")?;
+            self.read_clock(&response);
+            let status = response.status();
+            let busy = status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::SERVICE_UNAVAILABLE
+                || status == StatusCode::BAD_GATEWAY
+                || status == StatusCode::GATEWAY_TIMEOUT;
+            if busy && attempt < RETRIES {
+                let wait = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(1 << attempt)
+                    .min(60);
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                attempt += 1;
+                continue;
+            }
+            return Ok(response);
+        }
+    }
+
+    fn read_clock(&self, response: &reqwest::Response) {
+        let date = response
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| jiff::fmt::rfc2822::parse(v).ok());
+        if let Some(date) = date {
+            *self.clock.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((date.timestamp(), Instant::now()));
+        }
+    }
+
+    async fn json<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<(&'static str, Vec<u8>)>,
+    ) -> Result<T> {
+        let response = self.send(method, path, body).await?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("{}", graph_error(status, response).await);
+        }
+        response
+            .json()
+            .await
+            .context("unexpected answer from OneDrive")
+    }
+
+    /// Baleya's app folder in your OneDrive (`Apps/Baleya`), where your
+    /// realms live. OneDrive creates it on first use.
+    pub async fn app_folder(&self) -> Result<Item> {
+        self.json(Method::GET, "/me/drive/special/approot", None)
+            .await
+    }
+
+    /// Folders others shared with you.
+    pub async fn shared_with_me(&self) -> Result<Vec<Item>> {
+        let items: Vec<Item> = self.list_url("/me/drive/sharedWithMe").await?;
+        Ok(items.into_iter().filter(Item::is_folder).collect())
+    }
+
+    /// The item at `at`.
+    pub async fn item(&self, at: &ItemRef) -> Result<Item> {
+        self.json(
+            Method::GET,
+            &format!("/drives/{}/items/{}", at.drive, at.item),
+            None,
+        )
+        .await
+    }
+
+    /// The child `name` of `folder`, if there is one.
+    pub async fn child(&self, folder: &ItemRef, name: &str) -> Result<Option<Item>> {
+        let response = self
+            .send(Method::GET, &child_path(folder, name, ""), None)
+            .await?;
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(None),
+            s if s.is_success() => Ok(Some(response.json().await?)),
+            s => bail!("{}", graph_error(s, response).await),
+        }
+    }
+
+    /// Everything in `folder`.
+    pub async fn list(&self, folder: &ItemRef) -> Result<Vec<Item>> {
+        self.list_url(&format!(
+            "/drives/{}/items/{}/children?$top=1000",
+            folder.drive, folder.item
+        ))
+        .await
+    }
+
+    async fn list_url(&self, first: &str) -> Result<Vec<Item>> {
+        #[derive(Deserialize)]
+        struct Page {
+            value: Vec<Item>,
+            #[serde(rename = "@odata.nextLink")]
+            next: Option<String>,
+        }
+        let mut items = Vec::new();
+        let mut next = Some(first.to_string());
+        while let Some(url) = next {
+            let page: Page = self.json(Method::GET, &url, None).await?;
+            items.extend(page.value);
+            next = page.next;
+        }
+        Ok(items)
+    }
+
+    /// The folder `name` in `parent`, created if missing. Never replaces an
+    /// existing folder (replacing would delete its contents).
+    pub async fn folder(&self, parent: &ItemRef, name: &str) -> Result<Item> {
+        if let Some(found) = self.child(parent, name).await? {
+            return Ok(found);
+        }
+        let body = serde_json::json!({
+            "name": name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail"
+        });
+        let response = self
+            .send(
+                Method::POST,
+                &format!("/drives/{}/items/{}/children", parent.drive, parent.item),
+                Some(("application/json", serde_json::to_vec(&body)?)),
+            )
+            .await?;
+        match response.status() {
+            s if s.is_success() => Ok(response.json().await?),
+            // Someone made it a moment ago.
+            StatusCode::CONFLICT => self
+                .child(parent, name)
+                .await?
+                .ok_or_else(|| anyhow!("OneDrive says {name} exists but cannot find it")),
+            s => bail!("{}", graph_error(s, response).await),
+        }
+    }
+
+    /// Creates the file `name` in `folder` only if it does not exist yet.
+    /// `None` means it already existed. This is atomic: of many computers
+    /// racing to create one name, exactly one succeeds (tested).
+    pub async fn create_new(
+        &self,
+        folder: &ItemRef,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Option<Item>> {
+        let path = child_path(
+            folder,
+            name,
+            ":/content?@microsoft.graph.conflictBehavior=fail",
+        );
+        let response = self
+            .send(
+                Method::PUT,
+                &path,
+                Some(("application/octet-stream", bytes)),
+            )
+            .await?;
+        match response.status() {
+            s if s.is_success() => Ok(Some(response.json().await?)),
+            StatusCode::CONFLICT => Ok(None),
+            s => bail!("{}", graph_error(s, response).await),
+        }
+    }
+
+    /// Writes the file `name` in `folder`, replacing it. Small files only
+    /// (up to 4 MB); not safe against another writer of the same file.
+    pub async fn put(&self, folder: &ItemRef, name: &str, bytes: Vec<u8>) -> Result<Item> {
+        let path = child_path(
+            folder,
+            name,
+            ":/content?@microsoft.graph.conflictBehavior=replace",
+        );
+        self.json(
+            Method::PUT,
+            &path,
+            Some(("application/octet-stream", bytes)),
+        )
+        .await
+    }
+
+    /// The contents of a file.
+    pub async fn download(&self, file: &Item) -> Result<Vec<u8>> {
+        let url = match &file.download_url {
+            Some(url) => url.clone(),
+            None => {
+                let at = file.at().context("the file has no address")?;
+                self.item(&at)
+                    .await?
+                    .download_url
+                    .context("OneDrive gave no download link")?
+            }
+        };
+        // Pre-signed: no token, which would make it fail.
+        let response = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .context("could not reach OneDrive")?;
+        if !response.status().is_success() {
+            bail!("could not download {}: {}", file.name, response.status());
+        }
+        Ok(response.bytes().await?.to_vec())
+    }
+
+    /// Deletes an item. Already gone is fine.
+    pub async fn delete(&self, at: &ItemRef) -> Result<()> {
+        let response = self
+            .send(
+                Method::DELETE,
+                &format!("/drives/{}/items/{}", at.drive, at.item),
+                None,
+            )
+            .await?;
+        match response.status() {
+            s if s.is_success() || s == StatusCode::NOT_FOUND => Ok(()),
+            s => bail!("{}", graph_error(s, response).await),
+        }
+    }
+}
+
+fn child_path(folder: &ItemRef, name: &str, rest: &str) -> String {
+    format!(
+        "/drives/{}/items/{}:/{}:{}",
+        folder.drive,
+        folder.item,
+        utf8_percent_encode(name, SEGMENT),
+        rest.strip_prefix(':').unwrap_or(rest)
+    )
+}
+
+async fn graph_error(status: StatusCode, response: reqwest::Response) -> String {
+    #[derive(Deserialize)]
+    struct Wrapper {
+        error: Inner,
+    }
+    #[derive(Deserialize)]
+    struct Inner {
+        code: String,
+        message: String,
+    }
+    let text = response.text().await.unwrap_or_default();
+    match serde_json::from_str::<Wrapper>(&text) {
+        Ok(w) if status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED => format!(
+            "OneDrive refused access ({}: {}). You may have been removed from this realm, or need to sign in again",
+            w.error.code, w.error.message
+        ),
+        Ok(w) => format!(
+            "OneDrive error {status}: {} ({})",
+            w.error.message, w.error.code
+        ),
+        Err(_) => format!("OneDrive error {status}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_encode_names() {
+        let at = ItemRef {
+            drive: "d1".into(),
+            item: "i1".into(),
+        };
+        assert_eq!(
+            child_path(&at, "My realm/x?.json", ""),
+            "/drives/d1/items/i1:/My%20realm%2Fx%3F.json:"
+        );
+        assert_eq!(
+            child_path(&at, "000001.json", ":/content?a=b"),
+            "/drives/d1/items/i1:/000001.json:/content?a=b"
+        );
+    }
+
+    #[test]
+    fn shared_items_point_to_the_original() {
+        let shared: Item = serde_json::from_value(serde_json::json!({
+            "id": "local", "name": "Realm", "lastModifiedDateTime": "2026-12-14T03:21:08Z",
+            "parentReference": {"driveId": "mine"},
+            "remoteItem": {"id": "theirs-item", "parentReference": {"driveId": "theirs"}, "folder": {}}
+        }))
+        .unwrap();
+        assert!(shared.is_folder());
+        assert_eq!(
+            shared.at(),
+            Some(ItemRef {
+                drive: "theirs".into(),
+                item: "theirs-item".into()
+            })
+        );
+    }
+
+    #[test]
+    fn reads_http_dates() {
+        let date = jiff::fmt::rfc2822::parse("Mon, 14 Dec 2026 03:21:08 GMT").unwrap();
+        assert_eq!(date.timestamp().to_string(), "2026-12-14T03:21:08Z");
+    }
+}

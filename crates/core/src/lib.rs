@@ -6,6 +6,7 @@
 //! the resulting server as a child process. The GUI and the CLI are thin layers
 //! on top of [`Launcher`].
 
+pub mod account;
 pub mod atlauncher;
 pub mod curseforge;
 pub mod eula;
@@ -13,6 +14,7 @@ pub mod ftb;
 pub mod guard;
 pub mod handoff;
 pub mod handshake;
+pub mod hostlock;
 pub mod http;
 pub mod icons;
 pub mod instance;
@@ -24,6 +26,7 @@ pub mod modrinth;
 pub mod mods;
 pub mod mojang;
 pub mod network;
+pub mod onedrive;
 pub mod paths;
 pub mod progress;
 pub mod properties;

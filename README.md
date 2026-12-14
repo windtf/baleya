@@ -170,6 +170,9 @@ baleya-cli modpack --source atlauncher --project 581 --version 1.0.5 --accept-eu
 baleya-cli run my-server
 baleya-cli run my-server --share     # prints a share code
 baleya-cli join big-red-fox-jumps    # then join localhost:35565
+baleya-cli account login             # Microsoft sign-in, for realms
+baleya-cli realm create "Survival"   # a realm folder in your OneDrive
+baleya-cli realm host "Survival"     # take its host lock until Ctrl+C
 ```
 
 ## How it is built
@@ -243,6 +246,20 @@ crates/app    baleya: the GPUI desktop app
   later, [Minecraft Console Client](https://github.com/MCCTeam/Minecraft-Console-Client)
   for 1.4 to 1.6) joining and chatting through a share code
   (`tests/clients/tunnel_e2e.sh`).
+- `account`: Microsoft sign-in for realms (in progress). The browser flow
+  with PKCE and a one-off `localhost` redirect, or a device code; tokens are
+  kept in `account.json`, readable only by the user. It asks for
+  `Files.ReadWrite.All`, because a realm someone shared with you lives in
+  their OneDrive, which the narrower app-folder permission cannot reach.
+- `onedrive`: the few Microsoft Graph calls realms need.
+- `hostlock`: one host per realm. OneDrive's only reliable "exactly one of
+  you wins" operation is creating a file that must not exist yet; overwriting
+  with `If-Match` let two writers win in tests. So hosts create numbered lock
+  files (`locks/000043.json`), the highest number holds the lock, and the
+  holder refreshes a heartbeat file that only it writes. A lock whose
+  heartbeat is two minutes old, judged on OneDrive's clock, may be taken
+  over, and the old host learns so on its next heartbeat. Tested live:
+  `tests/hostlock_live.rs`.
 - `handshake`: reads the first packet of every Minecraft protocol: 1.7 and
   later, 1.3 to 1.6, 1.2.5 and the old server-list pings.
 - `stats`: CPU and memory of the server process, via

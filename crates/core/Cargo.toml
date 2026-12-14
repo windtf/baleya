@@ -13,7 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-reqwest = { version = "0.13", features = ["json", "query"] }
+reqwest = { version = "0.13", features = ["json", "query", "form"] }
 base64 = "0.22"
 ferinth = "2.13"
 directories = "6"
@@ -34,6 +34,10 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 webpki-roots = "1"
 rustls-platform-verifier = "0.7"
+jiff = { version = "0.2", features = ["serde"] }
+url = "2"
+percent-encoding = "2"
+getrandom = "0.3"
 
 [dev-dependencies]
 tempfile = "3"

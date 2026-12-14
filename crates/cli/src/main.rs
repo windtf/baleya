@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::AsyncBufReadExt;
 
+mod realms;
+
 #[derive(Parser)]
 #[command(name = "baleya-cli", about = "Create and run modded Minecraft servers")]
 struct Cli {
@@ -111,6 +113,16 @@ enum Command {
     },
     /// Delete a server and its worlds.
     Delete { server: String },
+    /// Microsoft sign-in, for realms.
+    Account {
+        #[command(subcommand)]
+        action: realms::AccountAction,
+    },
+    /// Realms in OneDrive, and who hosts them.
+    Realm {
+        #[command(subcommand)]
+        action: realms::RealmAction,
+    },
 }
 
 fn reporter() -> Reporter {
@@ -406,6 +418,8 @@ async fn main() -> Result<()> {
             eprintln!("join localhost:{port} in Minecraft");
             baleya_core::join::serve(listener, target).await?;
         }
+        Command::Account { action } => realms::account(launcher.dirs(), action).await?,
+        Command::Realm { action } => realms::realm(launcher.dirs(), action).await?,
         Command::Delete { server } => {
             instance::delete(&launcher, &server)?;
             println!("deleted {server}");

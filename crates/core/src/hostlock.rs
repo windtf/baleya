@@ -1,0 +1,420 @@
+//! Who is hosting a realm: a lock in the realm's OneDrive folder that only
+//! one computer can hold.
+//!
+//! OneDrive's one reliable "only one of you wins" operation is creating a
+//! file that must not exist yet (`conflictBehavior=fail`). Overwriting with
+//! `If-Match` is not reliable: in tests two writers both won 5 races in 20.
+//! So nothing contested is ever overwritten:
+//!
+//! ```text
+//! <realm>/locks/000043.json       created once by the host that took the lock
+//! <realm>/heartbeat/000043.json   written only by that host, every 30 s
+//! ```
+//!
+//! The highest lock number is the current one. To take the lock, a host
+//! creates the next number; if two try at once, one gets "already exists".
+//! A lock may be taken over when its heartbeat says "released", or has not
+//! been refreshed for two minutes. Age is measured on OneDrive's clock, not
+//! the players' computers' clocks.
+
+use crate::onedrive::{Drive, Item, ItemRef};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+const LOCKS: &str = "locks";
+const HEARTBEATS: &str = "heartbeat";
+
+/// Timing. The defaults suit real use; tests shorten them.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// How often the host refreshes its heartbeat.
+    pub beat_every: Duration,
+    /// A heartbeat older than this means the host is gone.
+    pub stale_after: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            beat_every: Duration::from_secs(30),
+            stale_after: Duration::from_secs(120),
+        }
+    }
+}
+
+/// Who took a lock. Written once, when the lock is taken.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockInfo {
+    pub generation: u64,
+    /// The Microsoft account's ID.
+    pub account: String,
+    /// The name shown to other players.
+    pub name: String,
+    /// One per Baleya install, so a host that crashed can take its own lock
+    /// back at once instead of waiting for it to go stale.
+    pub machine: String,
+}
+
+/// What the host is doing.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HostState {
+    /// Downloading the realm and starting the server.
+    Starting,
+    Running,
+    /// Stopped; uploading the world before letting go.
+    Saving,
+}
+
+/// Written by the host every few seconds.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Heartbeat {
+    pub generation: u64,
+    pub state: HostState,
+    /// The Cloudflare tunnel players join through, once it is up.
+    pub tunnel: Option<String>,
+    /// The host is done; anyone may host now.
+    pub released: bool,
+}
+
+/// Who holds a realm's lock right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Holder {
+    /// Nobody: never hosted, released, or the host went quiet.
+    Nobody { last: Option<LockInfo> },
+    /// Someone is hosting (or starting, or saving).
+    Host {
+        lock: LockInfo,
+        heartbeat: Option<Heartbeat>,
+    },
+}
+
+/// Reads who holds the lock of the realm at `realm`.
+pub async fn holder(drive: &Drive, realm: &ItemRef, timing: Timing) -> Result<Holder> {
+    let folders = Folders::open(drive, realm).await?;
+    Ok(folders.holder(drive, timing).await?.0)
+}
+
+/// The result of trying to host.
+pub enum Take {
+    /// You hold the lock. Keep it alive with [`HostLock::beat`], or
+    /// [`HostLock::keep_alive`].
+    Taken(Arc<HostLock>),
+    /// Someone else is hosting.
+    Held {
+        lock: LockInfo,
+        heartbeat: Option<Heartbeat>,
+    },
+}
+
+/// Tries to take the lock of the realm at `realm` for this computer.
+pub async fn take(drive: &Drive, realm: &ItemRef, machine: &str, timing: Timing) -> Result<Take> {
+    let folders = Folders::open(drive, realm).await?;
+    for _ in 0..3 {
+        let (holder, highest) = folders.holder(drive, timing).await?;
+        if let Holder::Host { lock, heartbeat } = holder {
+            // Our own lock from before a crash: take it back at once.
+            let ours = lock.machine == machine && lock.account == drive.account().profile().id;
+            if !ours {
+                return Ok(Take::Held { lock, heartbeat });
+            }
+        }
+        let generation = highest + 1;
+        let profile = drive.account().profile();
+        let info = LockInfo {
+            generation,
+            account: profile.id.clone(),
+            name: profile.name.clone(),
+            machine: machine.to_string(),
+        };
+        let created = drive
+            .create_new(
+                &folders.locks,
+                &lock_name(generation),
+                serde_json::to_vec_pretty(&info)?,
+            )
+            .await?;
+        if created.is_none() {
+            // Someone took this number a moment ago; look again.
+            continue;
+        }
+        let lock = Arc::new(HostLock {
+            drive: drive.clone(),
+            folders: folders.clone(),
+            info,
+            timing,
+            heartbeat: Mutex::new(Heartbeat {
+                generation,
+                state: HostState::Starting,
+                tunnel: None,
+                released: false,
+            }),
+        });
+        lock.write_heartbeat().await?;
+        lock.clean_up_older();
+        return Ok(Take::Taken(lock));
+    }
+    anyhow::bail!("others kept taking the lock at the same moment; try again")
+}
+
+/// A lock this computer holds.
+pub struct HostLock {
+    drive: Drive,
+    folders: Folders,
+    info: LockInfo,
+    timing: Timing,
+    heartbeat: Mutex<Heartbeat>,
+}
+
+/// What a heartbeat found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Beat {
+    Held,
+    /// Someone took the lock over, so this computer must stop hosting at
+    /// once and must not upload. Happens only if this computer went quiet
+    /// for longer than `stale_after` (asleep, or offline).
+    Lost(LockInfo),
+}
+
+impl HostLock {
+    pub fn info(&self) -> &LockInfo {
+        &self.info
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.info.generation
+    }
+
+    /// Refreshes the heartbeat, after checking the lock is still ours.
+    pub async fn beat(&self) -> Result<Beat> {
+        if let Some(newer) = self.newer_lock().await? {
+            return Ok(Beat::Lost(newer));
+        }
+        self.write_heartbeat().await?;
+        Ok(Beat::Held)
+    }
+
+    /// Says what the host is doing, at once.
+    pub async fn set_state(&self, state: HostState) -> Result<()> {
+        self.heartbeat.lock().await.state = state;
+        self.write_heartbeat().await
+    }
+
+    /// Tells players which tunnel to join through, at once.
+    pub async fn set_tunnel(&self, tunnel: Option<String>) -> Result<()> {
+        self.heartbeat.lock().await.tunnel = tunnel;
+        self.write_heartbeat().await
+    }
+
+    /// Lets go: anyone may host now. Call after the final upload.
+    pub async fn release(&self) -> Result<()> {
+        if self.newer_lock().await?.is_some() {
+            return Ok(());
+        }
+        {
+            let mut heartbeat = self.heartbeat.lock().await;
+            heartbeat.released = true;
+            heartbeat.tunnel = None;
+        }
+        self.write_heartbeat().await
+    }
+
+    /// Beats every `beat_every` until the lock is lost or `stop` fires.
+    /// Returns how it ended. Network errors are retried: if they last past
+    /// `stale_after`, others may take the lock, which the next successful
+    /// beat reports as [`Beat::Lost`].
+    pub async fn keep_alive(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) -> Beat {
+        let mut tick = tokio::time::interval(self.timing.beat_every);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = stop.changed() => return Beat::Held,
+            }
+            match self.beat().await {
+                Ok(Beat::Held) => {}
+                Ok(lost) => return lost,
+                Err(error) => tracing::warn!("could not refresh the host lock: {error:#}"),
+            }
+        }
+    }
+
+    async fn write_heartbeat(&self) -> Result<()> {
+        let heartbeat = self.heartbeat.lock().await.clone();
+        self.drive
+            .put(
+                &self.folders.heartbeats,
+                &lock_name(self.info.generation),
+                serde_json::to_vec_pretty(&heartbeat)?,
+            )
+            .await
+            .context("could not update the host lock")?;
+        Ok(())
+    }
+
+    /// A lock newer than ours, if someone took over.
+    async fn newer_lock(&self) -> Result<Option<LockInfo>> {
+        let locks = self.drive.list(&self.folders.locks).await?;
+        let Some((generation, item)) = highest(&locks) else {
+            return Ok(None);
+        };
+        if generation <= self.info.generation {
+            return Ok(None);
+        }
+        Ok(Some(read_json(&self.drive, &item).await?))
+    }
+
+    /// Deletes earlier locks and heartbeats, in the background.
+    fn clean_up_older(self: &Arc<Self>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            for folder in [&this.folders.locks, &this.folders.heartbeats] {
+                let Ok(items) = this.drive.list(folder).await else {
+                    continue;
+                };
+                for item in items {
+                    let old = generation_of(&item.name).is_some_and(|g| g < this.info.generation);
+                    if let (true, Some(at)) = (old, item.at()) {
+                        let _ = this.drive.delete(&at).await;
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[derive(Clone)]
+struct Folders {
+    locks: ItemRef,
+    heartbeats: ItemRef,
+}
+
+impl Folders {
+    async fn open(drive: &Drive, realm: &ItemRef) -> Result<Self> {
+        let at = |item: Item| item.at().context("OneDrive gave a folder with no address");
+        Ok(Self {
+            locks: at(drive.folder(realm, LOCKS).await?)?,
+            heartbeats: at(drive.folder(realm, HEARTBEATS).await?)?,
+        })
+    }
+
+    /// Who holds the lock, and the highest lock number (0 for none).
+    async fn holder(&self, drive: &Drive, timing: Timing) -> Result<(Holder, u64)> {
+        let locks = drive.list(&self.locks).await?;
+        let Some((generation, lock_item)) = highest(&locks) else {
+            return Ok((Holder::Nobody { last: None }, 0));
+        };
+        let lock: LockInfo = read_json(drive, &lock_item).await?;
+        let beat_item = drive
+            .child(&self.heartbeats, &lock_name(generation))
+            .await?;
+        let (heartbeat, refreshed) = match &beat_item {
+            Some(item) => (
+                Some(read_json::<Heartbeat>(drive, item).await?),
+                item.last_modified_date_time,
+            ),
+            // Taken a moment ago; its first heartbeat is on the way.
+            None => (None, lock_item.last_modified_date_time),
+        };
+        let age = drive.server_now().duration_since(refreshed);
+        let stale = age > jiff::SignedDuration::try_from(timing.stale_after).unwrap_or_default();
+        let released = heartbeat.as_ref().is_some_and(|h| h.released);
+        let holder = if stale || released {
+            Holder::Nobody { last: Some(lock) }
+        } else {
+            Holder::Host { lock, heartbeat }
+        };
+        Ok((holder, generation))
+    }
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(drive: &Drive, item: &Item) -> Result<T> {
+    let bytes = drive.download(item).await?;
+    serde_json::from_slice(&bytes).with_context(|| format!("{} is damaged", item.name))
+}
+
+fn lock_name(generation: u64) -> String {
+    format!("{generation:06}.json")
+}
+
+fn generation_of(name: &str) -> Option<u64> {
+    name.strip_suffix(".json")?.parse().ok()
+}
+
+fn highest(items: &[Item]) -> Option<(u64, Item)> {
+    items
+        .iter()
+        .filter_map(|item| Some((generation_of(&item.name)?, item)))
+        .max_by_key(|(generation, _)| *generation)
+        .map(|(generation, item)| (generation, item.clone()))
+}
+
+/// A random ID for this Baleya install, made once and kept in
+/// `<root>/machine-id`.
+pub fn machine_id(dirs: &crate::paths::Dirs) -> Result<String> {
+    let file = dirs.root().join("machine-id");
+    if let Ok(id) = std::fs::read_to_string(&file) {
+        let id = id.trim();
+        if !id.is_empty() {
+            return Ok(id.to_string());
+        }
+    }
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the operating system's random source");
+    let id = hex::encode(bytes);
+    std::fs::create_dir_all(dirs.root())?;
+    std::fs::write(&file, &id).with_context(|| format!("could not write {}", file.display()))?;
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(name: &str) -> Item {
+        serde_json::from_value(serde_json::json!({
+            "id": name, "name": name, "lastModifiedDateTime": "2026-12-14T03:21:08Z"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_highest_number_is_the_lock() {
+        assert_eq!(lock_name(43), "000043.json");
+        assert_eq!(generation_of("000043.json"), Some(43));
+        assert_eq!(generation_of("notes.txt"), None);
+        let items = [
+            item("000002.json"),
+            item("000010.json"),
+            item("desktop.ini"),
+            item("000009.json"),
+        ];
+        assert_eq!(highest(&items).map(|(g, _)| g), Some(10));
+        assert!(highest(&[item("desktop.ini")]).is_none());
+    }
+
+    #[test]
+    fn machine_id_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = crate::paths::Dirs::new(dir.path());
+        let id = machine_id(&dirs).unwrap();
+        assert_eq!(id.len(), 32);
+        assert_eq!(machine_id(&dirs).unwrap(), id);
+    }
+
+    #[test]
+    fn heartbeat_format() {
+        let beat = Heartbeat {
+            generation: 3,
+            state: HostState::Running,
+            tunnel: Some("a.trycloudflare.com".into()),
+            released: false,
+        };
+        let text = serde_json::to_string(&beat).unwrap();
+        assert!(text.contains("\"state\":\"running\""), "{text}");
+        assert_eq!(serde_json::from_str::<Heartbeat>(&text).unwrap(), beat);
+    }
+}
