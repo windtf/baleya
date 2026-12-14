@@ -293,6 +293,7 @@ impl Workspace {
             Button::new("update")
                 .small()
                 .primary()
+                .icon(Icon::new(Lucide::Download))
                 .label(label)
                 .tooltip("Running servers save and stop first.")
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.install_update(cx)))
@@ -361,6 +362,7 @@ impl Workspace {
                     Button::new("sign-out")
                         .ghost()
                         .xsmall()
+                        .icon(Icon::new(Lucide::LogOut))
                         .label("Sign out")
                         .on_click(move |_, _, cx| state.update(cx, |s, cx| s.sign_out(cx))),
                 ),

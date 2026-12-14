@@ -144,13 +144,7 @@ fn realm_card(
     let key = view.key().to_string();
     let name = view.realm.name.clone();
 
-    let icon = widgets::project_icon(
-        launcher,
-        config.as_ref().and_then(|c| c.icon_url.as_deref()),
-        &name,
-        px(48.),
-        cx,
-    );
+    let icon = widgets::server_icon(launcher, config.as_ref(), px(48.), cx);
     let subtitle = match (&view.realm.owner, &config) {
         (Some(owner), _) => format!("From {owner}"),
         (None, Some(c)) => format!("{} {}", c.loader, c.game_version),
@@ -295,13 +289,7 @@ fn local_card(
     let s = state.read(cx);
     let uploading = s.uploading.contains(&id);
     let signed_in = s.drive().is_some();
-    let icon = widgets::project_icon(
-        launcher,
-        config.icon_url.as_deref(),
-        &config.name,
-        px(40.),
-        cx,
-    );
+    let icon = widgets::server_icon(launcher, Some(config), px(40.), cx);
     let open = {
         let (state, id) = (state.clone(), id.clone());
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {

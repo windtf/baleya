@@ -380,13 +380,7 @@ impl ServerPage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let launcher = self.state.read(cx).launcher().clone();
-        let icon = widgets::project_icon(
-            &launcher,
-            config.icon_url.as_deref(),
-            &config.name,
-            px(56.),
-            cx,
-        );
+        let icon = widgets::server_icon(&launcher, Some(config), px(56.), cx);
         let theme = cx.theme().clone();
         let state = self.state.clone();
         let id = self.id.clone();
@@ -1138,11 +1132,15 @@ impl Render for ServerPage {
                         }
                         cx.notify();
                     }))
-                    .child(Tab::new().label("Console"))
+                    .child(Tab::new().icon(Lucide::Terminal).label("Console"))
                     .when(config.loader.supports_mods(), |bar| {
-                        bar.child(Tab::new().label(format!("Mods ({})", self.mods.len())))
+                        bar.child(
+                            Tab::new()
+                                .icon(Lucide::Blocks)
+                                .label(format!("Mods ({})", self.mods.len())),
+                        )
                     })
-                    .child(Tab::new().label("Settings")),
+                    .child(Tab::new().icon(Lucide::Settings).label("Settings")),
             )
             .child(body)
             .into_any_element()
@@ -1179,6 +1177,7 @@ impl ServerPage {
             let copy_text = lan.clone().unwrap_or_else(|| local.clone());
             tile(
                 "On your network",
+                Lucide::Wifi,
                 &theme,
                 h_flex()
                     .gap_1()
@@ -1286,6 +1285,7 @@ impl ServerPage {
         };
         let internet_tile = tile(
             "Over the internet",
+            Lucide::Globe,
             &theme,
             internet_value,
             Some(internet_note),
@@ -1315,6 +1315,7 @@ impl ServerPage {
                         })
                         .child(tile(
                             "Players",
+                            Lucide::Users,
                             &theme,
                             div()
                                 .font_medium()
@@ -1324,12 +1325,14 @@ impl ServerPage {
                 )
                 .child(cell("uptime-tile").child(tile(
                     "Running for",
+                    Lucide::Clock,
                     &theme,
                     div().font_medium().child(uptime),
                     None,
                 )))
                 .child(cell("cpu-tile").child(tile(
                     "CPU",
+                    Lucide::Cpu,
                     &theme,
                     div().font_medium().child(cpu),
                     None,
@@ -1337,6 +1340,7 @@ impl ServerPage {
                 .child(
                     cell("memory-tile").child(tile(
                         "Memory",
+                        Lucide::MemoryStick,
                         &theme,
                         div()
                             .font_medium()
@@ -1375,6 +1379,7 @@ impl ServerPage {
 /// A small labeled box in the info strip.
 fn tile(
     label: &'static str,
+    icon: Lucide,
     theme: &gpui_kit::component::Theme,
     value: impl IntoElement,
     note: Option<SharedString>,
@@ -1391,9 +1396,12 @@ fn tile(
         .border_color(theme.border)
         .text_sm()
         .child(
-            div()
+            h_flex()
+                .gap_1p5()
+                .items_center()
                 .text_xs()
                 .text_color(theme.muted_foreground)
+                .child(Icon::new(icon).xsmall())
                 .child(label),
         )
         .child(h_flex().h_6().min_w_0().items_center().child(value))

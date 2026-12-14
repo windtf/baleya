@@ -13,8 +13,11 @@ icon_assets!(
         Blocks,
         BookOpen,
         Check,
+        Clock,
         CloudUpload,
         Compass,
+        Copy,
+        Cpu,
         Download,
         ExternalLink,
         FileUp,
@@ -22,13 +25,16 @@ icon_assets!(
         Gamepad2,
         Globe,
         Info,
+        LogOut,
         Mail,
+        MemoryStick,
         Moon,
         Play,
         Plus,
         RefreshCw,
         Search,
         Server,
+        Settings,
         Skull,
         Square,
         Sun,
@@ -36,6 +42,7 @@ icon_assets!(
         Terminal,
         Trash,
         Users,
+        Wifi,
         X,
     ]
 );
@@ -44,6 +51,8 @@ icon_assets!(
 pub const LOGO_LINES: &str = "baleya/logo-lines.svg";
 /// The logo's teal accent.
 pub const LOGO_ACCENT: &str = "baleya/logo-accent.svg";
+/// The picture for a server with none of its own: a gray stone tile.
+pub const SERVER_DEFAULT: &str = "baleya/server-default.png";
 /// The accent's color.
 pub const LOGO_TEAL: u32 = 0x33CCCC;
 
@@ -51,6 +60,10 @@ pub const LOGO_TEAL: u32 = 0x33CCCC;
 const OWN: &[(&str, &[u8])] = &[
     (LOGO_LINES, include_bytes!("../assets/logo-lines.svg")),
     (LOGO_ACCENT, include_bytes!("../assets/logo-accent.svg")),
+    (
+        SERVER_DEFAULT,
+        include_bytes!("../assets/server-default.png"),
+    ),
 ];
 
 /// The window icon: the PNG Windows and macOS also use, at 256 pixels.

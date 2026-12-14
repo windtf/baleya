@@ -24,12 +24,7 @@ pub fn project_icon(
     let path = url.and_then(|url| icons::get(launcher, url, cx));
     let theme = cx.theme();
     match path {
-        Some(path) => img(path)
-            .size(size)
-            .flex_none()
-            .rounded(radius)
-            .object_fit(ObjectFit::Cover)
-            .into_any_element(),
+        Some(path) => picture(path, size),
         None => div()
             .size(size)
             .flex_none()
@@ -46,6 +41,38 @@ pub fn project_icon(
             .child(crate::format::initial(name))
             .into_any_element(),
     }
+}
+
+/// A server's picture: its own `server-icon.png`, the one Minecraft shows in
+/// the server list; otherwise its modpack's icon; otherwise a plain gray
+/// tile. `None` is a server not on this computer.
+pub fn server_icon(
+    launcher: &Launcher,
+    config: Option<&baleya_core::ServerConfig>,
+    size: Pixels,
+    cx: &mut App,
+) -> AnyElement {
+    if let Some(config) = config {
+        let own = config.dir(launcher).join("server-icon.png");
+        if own.is_file() {
+            return picture(std::sync::Arc::<std::path::Path>::from(own), size);
+        }
+        let pack = config.icon_url.as_deref();
+        if let Some(path) = pack.and_then(|url| icons::get(launcher, url, cx)) {
+            return picture(path, size);
+        }
+    }
+    picture(crate::assets::SERVER_DEFAULT, size)
+}
+
+/// An image as a square tile with rounded corners.
+fn picture(source: impl Into<ImageSource>, size: Pixels) -> AnyElement {
+    img(source)
+        .size(size)
+        .flex_none()
+        .rounded(size * 0.22)
+        .object_fit(ObjectFit::Cover)
+        .into_any_element()
 }
 
 /// A small colored dot with the status name next to it.
