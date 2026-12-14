@@ -2,7 +2,12 @@
 //! the owner invites can host.
 //!
 //! A realm is a folder in Baleya's app folder in the owner's OneDrive
-//! (`Apps/Baleya/<name>`). Friends see it in their "Shared with me". On each
+//! (`Apps/Baleya/<name>`). The owner invites friends by email, which lets
+//! them open the folder, and gives them the realm's [code](code). A friend
+//! pastes the code into Baleya once ([`join`]); Baleya keeps the realms you
+//! joined in `.joined.json` in your own app folder, so every computer you
+//! sign in on knows them. (OneDrive's own "Shared with me" list does not
+//! reliably show shared folders, so Baleya does not use it.) On each
 //! computer, a realm has a server folder of its own under `servers/`, marked
 //! by `.baleya/realm.json`.
 
@@ -18,6 +23,10 @@ use std::sync::Arc;
 const LINK_FILE: &str = "realm.json";
 /// In the owner's app folder: who the owner invited to each realm.
 const MEMBERS_DIR: &str = ".members";
+/// In your app folder: the realms of other people you joined.
+const JOINED_FILE: &str = ".joined.json";
+/// What every realm code starts with.
+const CODE_PREFIX: &str = "baleya-realm:";
 
 /// A realm you own or were invited to.
 #[derive(Clone)]
@@ -96,22 +105,99 @@ pub async fn list(drive: &Drive) -> Result<Vec<Realm>> {
         }
     }
     let mut shared = Vec::new();
-    for item in drive.shared_with_me().await? {
-        if let Some(at) = item.at() {
-            let owner = item.owner_name();
-            shared.push(Realm::from_onedrive(
-                drive,
-                item.name.clone(),
-                at,
-                false,
-                owner,
-            ));
-        }
+    let (_, joined) = joined_file(drive, &app_at).await?;
+    for at in joined.realms {
+        // Gone, or the owner took you out: it drops from the list.
+        let Some(item) = drive.item_if_reachable(&at).await? else {
+            continue;
+        };
+        shared.push(Realm::from_onedrive(
+            drive,
+            item.name.clone(),
+            at,
+            false,
+            item.creator_name(),
+        ));
     }
     mine.sort_by_key(|r| r.name.to_lowercase());
     shared.sort_by_key(|r| r.name.to_lowercase());
     mine.extend(shared);
     Ok(mine)
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct JoinedFile {
+    realms: Vec<ItemRef>,
+}
+
+async fn joined_file(drive: &Drive, app_at: &ItemRef) -> Result<(String, JoinedFile)> {
+    let file = match drive.at_path(app_at, JOINED_FILE).await? {
+        Some(item) => serde_json::from_slice(&drive.download(&item).await?).unwrap_or_default(),
+        None => JoinedFile::default(),
+    };
+    Ok((JOINED_FILE.to_string(), file))
+}
+
+/// The code that lets an invited friend add the realm to their Baleya. It
+/// only names the realm's folder: without the invite, it opens nothing.
+pub fn code(realm: &Realm) -> Result<String> {
+    use base64::Engine as _;
+    let at = realm.at.as_ref().context("not a OneDrive realm")?;
+    let text = format!("{}\n{}", at.drive, at.item);
+    Ok(format!(
+        "{CODE_PREFIX}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
+    ))
+}
+
+/// Reads a realm code back into the folder it names.
+fn parse_code(code: &str) -> Result<ItemRef> {
+    use base64::Engine as _;
+    let bad = || anyhow::anyhow!("that is not a realm code; ask for the code again");
+    let body = code.trim().strip_prefix(CODE_PREFIX).ok_or_else(bad)?;
+    let text = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(body)
+        .map_err(|_| bad())?;
+    let text = String::from_utf8(text).map_err(|_| bad())?;
+    let (drive, item) = text.split_once('\n').ok_or_else(bad)?;
+    if drive.is_empty() || item.is_empty() {
+        return Err(bad());
+    }
+    Ok(ItemRef {
+        drive: drive.to_string(),
+        item: item.to_string(),
+    })
+}
+
+/// Adds a friend's realm from its code. Fails if you were not invited.
+pub async fn join(drive: &Drive, code: &str) -> Result<Realm> {
+    let at = parse_code(code)?;
+    let item = drive.item_if_reachable(&at).await?.context(
+        "this realm is not shared with you. Ask its owner to invite the Microsoft \
+         account you signed in with",
+    )?;
+    if !item.is_folder() {
+        bail!("that code is not for a realm");
+    }
+    let app = drive.app_folder().await?;
+    let app_at = app.at().context("no address for the app folder")?;
+    if at.drive.eq_ignore_ascii_case(&app_at.drive) {
+        bail!("this realm is yours already");
+    }
+    let (path, mut file) = joined_file(drive, &app_at).await?;
+    if !file.realms.contains(&at) {
+        file.realms.push(at.clone());
+        drive
+            .put_at(&app_at, &path, serde_json::to_vec_pretty(&file)?)
+            .await?;
+    }
+    Ok(Realm::from_onedrive(
+        drive,
+        item.name.clone(),
+        at,
+        false,
+        item.creator_name(),
+    ))
 }
 
 /// Finds a realm by name.
@@ -288,8 +374,10 @@ pub async fn invite(drive: &Drive, realm: &Realm, email: &str) -> Result<()> {
     }
     let (app_at, path, mut file) = member_file(drive, at).await?;
     let message = format!(
-        "Join my Minecraft realm \"{}\" in Baleya. Sign in to Baleya with this Microsoft account to play.",
-        realm.name
+        "Join my Minecraft realm \"{}\" in Baleya. Sign in to Baleya with this \
+         Microsoft account, click Join a realm, and paste this code: {}",
+        realm.name,
+        code(realm)?
     );
     let made = drive.invite(at, email, &message).await?;
     let ids: Vec<String> = made.into_iter().map(|p| p.id).collect();
@@ -339,4 +427,30 @@ pub async fn remove_foreign(drive: &Drive, realm: &Realm) -> Result<usize> {
         drive.delete_permission(at, &permission.id).await?;
     }
     Ok(found.len())
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::*;
+
+    #[test]
+    fn a_code_names_the_realm_folder() {
+        let at = ItemRef {
+            drive: "a38ce7a03ff8bcc4".into(),
+            item: "A38CE7A03FF8BCC4!s5d2c".into(),
+        };
+        let realm = Realm {
+            name: "Survival".into(),
+            key: String::new(),
+            mine: true,
+            owner: None,
+            at: Some(at.clone()),
+            store: Arc::new(crate::store::LocalStore::new("/nowhere")),
+        };
+        let code = code(&realm).unwrap();
+        assert!(code.starts_with(CODE_PREFIX));
+        assert_eq!(parse_code(&format!("  {code}\n")).unwrap(), at);
+        assert!(parse_code("hello").is_err());
+        assert!(parse_code("baleya-realm:!!!").is_err());
+    }
 }

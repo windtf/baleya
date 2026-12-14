@@ -99,13 +99,9 @@ impl Item {
         })
     }
 
-    /// For a "Shared with me" entry: who owns it.
-    pub fn owner_name(&self) -> Option<String> {
-        self.remote_item
-            .as_ref()?
-            .shared
-            .as_ref()?
-            .owner
+    /// Who created the item: for a realm folder, its owner.
+    pub fn creator_name(&self) -> Option<String> {
+        self.created_by
             .as_ref()?
             .user
             .as_ref()?
@@ -247,12 +243,6 @@ impl Drive {
             .await
     }
 
-    /// Folders others shared with you.
-    pub async fn shared_with_me(&self) -> Result<Vec<Item>> {
-        let items: Vec<Item> = self.list_url("/me/drive/sharedWithMe").await?;
-        Ok(items.into_iter().filter(Item::is_folder).collect())
-    }
-
     /// The item at `at`.
     pub async fn item(&self, at: &ItemRef) -> Result<Item> {
         self.json(
@@ -261,6 +251,22 @@ impl Drive {
             None,
         )
         .await
+    }
+
+    /// The item at `at`, or `None` if it is gone or you may no longer see it.
+    pub async fn item_if_reachable(&self, at: &ItemRef) -> Result<Option<Item>> {
+        let response = self
+            .send(
+                Method::GET,
+                &format!("/drives/{}/items/{}", at.drive, at.item),
+                None,
+            )
+            .await?;
+        match response.status() {
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => Ok(None),
+            s if s.is_success() => Ok(Some(response.json().await?)),
+            s => bail!("{}", graph_error(s, response).await),
+        }
     }
 
     /// The child `name` of `folder`, if there is one.
@@ -697,8 +703,8 @@ impl Permission {
 }
 
 impl Drive {
-    /// Invites `email` to edit the item: OneDrive emails them, and it shows
-    /// up in their "Shared with me". Returns the permissions it made.
+    /// Invites `email` to edit the item, and OneDrive emails them. Returns
+    /// the permissions it made.
     pub async fn invite(
         &self,
         at: &ItemRef,

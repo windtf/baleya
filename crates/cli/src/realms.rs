@@ -69,8 +69,13 @@ pub enum RealmAction {
         #[arg(long, default_value_t = baleya_core::join::PROXY_PORT)]
         port: u16,
     },
-    /// Invite a friend by email (owner only).
+    /// Invite a friend by email (owner only). The email carries the realm's
+    /// code, which they paste into `realm join`.
     Invite { realm: String, email: String },
+    /// Print a realm's code, for friends you invited (owner only).
+    Code { realm: String },
+    /// Add a friend's realm, with the code they sent you.
+    Join { code: String },
     /// Who is in a realm (owner only).
     Members {
         realm: String,
@@ -269,8 +274,22 @@ pub async fn realm(launcher: &Launcher, action: RealmAction) -> Result<()> {
         RealmAction::Invite { realm, email } => {
             let found = realm::find(&drive, &realm).await?;
             realm::invite(&drive, &found, &email).await?;
+            println!("invited {email}; OneDrive emails them the realm's code");
+            println!("code: {}", realm::code(&found)?);
+        }
+        RealmAction::Code { realm } => {
+            let found = realm::find(&drive, &realm).await?;
+            if !found.mine {
+                bail!("only the realm's owner hands out its code");
+            }
+            println!("{}", realm::code(&found)?);
+        }
+        RealmAction::Join { code } => {
+            let joined = realm::join(&drive, &code).await?;
             println!(
-                "invited {email}; OneDrive emails them, and the realm appears in their Baleya"
+                "joined {} ({})",
+                joined.name,
+                joined.owner.as_deref().unwrap_or("someone")
             );
         }
         RealmAction::Members {
