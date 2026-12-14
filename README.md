@@ -5,14 +5,13 @@
 Baleya runs Minecraft servers for you and your friends, on your own
 computers, with no server to rent and no ports to forward.
 
-You make a server from any Minecraft version, a mod loader, or a modpack.
-Baleya downloads the game, the loader, the mods and the right Java, and
-starts it. The world is kept in your OneDrive, so it doesn't belong to one
-computer. Invite friends by email, and any of them can host the world when
+Pick a Minecraft version, a mod loader or a modpack. Baleya downloads the
+game, the loader, the mods and the right Java, and starts the server.
+
+Each server is a realm: its world lives in your OneDrive, not on one
+computer. Invite friends by email, and any of them can host the realm when
 you're away. Everyone joins at the same address, `localhost:35565`, and
 Baleya leads them to whoever is hosting.
-
-Baleya calls such a shared world a **realm**.
 
 ## Download
 
