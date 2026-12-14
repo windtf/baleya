@@ -1,7 +1,7 @@
 //! One server: a header with start and stop, and Console, Mods and Settings tabs.
 
 use crate::pages::{MEMORY_CHOICES_MB, memory_index, memory_labels};
-use crate::state::{AppState, Page, RunStatus, TunnelState};
+use crate::state::{AppState, Page, RunStatus};
 use crate::{format, runtime, widgets};
 use baleya_core::eula::{self, EULA_URL};
 use baleya_core::mods::{self, ModEntry};
@@ -23,7 +23,6 @@ use gpui_kit::component::{
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::net::IpAddr;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -60,10 +59,9 @@ pub struct ServerPage {
     java_choices: Vec<u32>,
     /// The Java version Mojang lists for this Minecraft version.
     java_recommended: Option<u32>,
-    // Address and stats
+    // Stats
     port: u16,
     max_players: u32,
-    lan: Option<IpAddr>,
     usage: Option<Usage>,
     _subscriptions: Vec<Subscription>,
     /// Measures CPU and memory, and refreshes the uptime, while the page is open.
@@ -192,7 +190,6 @@ impl ServerPage {
             java_recommended: None,
             port,
             max_players,
-            lan: network::lan_address(),
             usage: None,
             _subscriptions: vec![on_command, on_state],
             _watch_downloads: Self::watch_downloads(cx),
@@ -330,14 +327,6 @@ impl ServerPage {
             });
         })
         .detach();
-    }
-
-    fn copy(&self, text: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-        self.state.update(cx, |s, cx| {
-            s.notify_info(format!("Copied {text}"));
-            cx.notify();
-        });
     }
 
     pub fn server_id(&self) -> &str {
@@ -1132,15 +1121,23 @@ impl Render for ServerPage {
                         }
                         cx.notify();
                     }))
-                    .child(Tab::new().icon(Lucide::Terminal).label("Console"))
+                    .child(
+                        Tab::new()
+                            .prefix(Icon::new(Lucide::Terminal).small())
+                            .label("Console"),
+                    )
                     .when(config.loader.supports_mods(), |bar| {
                         bar.child(
                             Tab::new()
-                                .icon(Lucide::Blocks)
+                                .prefix(Icon::new(Lucide::Blocks).small())
                                 .label(format!("Mods ({})", self.mods.len())),
                         )
                     })
-                    .child(Tab::new().icon(Lucide::Settings).label("Settings")),
+                    .child(
+                        Tab::new()
+                            .prefix(Icon::new(Lucide::Settings).small())
+                            .label("Settings"),
+                    ),
             )
             .child(body)
             .into_any_element()
@@ -1149,16 +1146,15 @@ impl Render for ServerPage {
 
 impl ServerPage {
     // -----------------------------------------------------------------------
-    // Address and stats
+    // Stats
     // -----------------------------------------------------------------------
 
-    /// How to join, and while the server runs: players, uptime, CPU, memory.
+    /// While the server runs: players, uptime, CPU and memory. Nobody needs
+    /// the server's own address: everyone joins at localhost:35565.
     fn info_strip(&self, status: RunStatus, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let state = self.state.read(cx);
         let session = state.sessions.get(&self.id);
-        // A server may move to another port when it starts.
-        let port = session.and_then(|s| s.port()).unwrap_or(self.port);
         let memory_mb = state.server(&self.id).map_or(0, |c| c.memory_mb);
         let players = session.map_or(0, |s| s.players.len());
         let names = session
@@ -1167,129 +1163,6 @@ impl ServerPage {
         let uptime = session
             .and_then(|s| s.started_at)
             .map_or("—".to_string(), |t| format::duration(t.elapsed()));
-        let tunnel = session.map_or(TunnelState::Off, |s| s.tunnel.clone());
-        let is_realm = state.is_realm_server(&self.id);
-
-        // Players on the same network.
-        let local = format!("localhost:{port}");
-        let lan = self.lan.map(|ip| network::join_address(ip, port));
-        let lan_tile = {
-            let copy_text = lan.clone().unwrap_or_else(|| local.clone());
-            tile(
-                "On your network",
-                Lucide::Wifi,
-                &theme,
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(div().font_medium().truncate().child(copy_text.clone()))
-                    .child(copy_button("copy-lan", copy_text, cx)),
-                Some(format!("On this computer: {local}").into()),
-            )
-        };
-
-        // Friends elsewhere: a share code for a Cloudflare tunnel.
-        let how = format!(
-            "Friends paste it into Join a friend in Baleya, then join localhost:{}.",
-            baleya_core::join::PROXY_PORT
-        );
-        let muted = |text: &str| {
-            div()
-                .text_color(theme.muted_foreground)
-                .truncate()
-                .child(text.to_string())
-                .into_any_element()
-        };
-        let realm_note: SharedString = format!(
-            "Members click Play on this realm in Baleya, then join localhost:{}.",
-            baleya_core::join::PROXY_PORT
-        )
-        .into();
-        let (internet_value, internet_note): (AnyElement, SharedString) = match tunnel.clone() {
-            TunnelState::Ready(_) if is_realm => (
-                div()
-                    .font_medium()
-                    .child("Members can join")
-                    .into_any_element(),
-                realm_note,
-            ),
-            TunnelState::Failed(error) if is_realm => (
-                div()
-                    .text_color(theme.danger)
-                    .truncate()
-                    .child("Members cannot join over the internet")
-                    .into_any_element(),
-                error,
-            ),
-            TunnelState::Off | TunnelState::Opening | TunnelState::Registering(_) if is_realm => (
-                muted(if status.is_live() {
-                    "Connecting to Cloudflare…"
-                } else {
-                    "Host the realm to play"
-                }),
-                realm_note,
-            ),
-            TunnelState::Off if status.is_live() => (
-                muted("Not shared"),
-                "Sharing starts with the server.".into(),
-            ),
-            TunnelState::Off => (
-                muted("Start the server to share it"),
-                "No port forwarding needed: Baleya uses a Cloudflare tunnel.".into(),
-            ),
-            TunnelState::Opening => (muted("Connecting to Cloudflare…"), how.into()),
-            TunnelState::Registering(code) | TunnelState::Ready(code) => {
-                let ready = matches!(tunnel, TunnelState::Ready(_));
-                (
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(div().font_medium().truncate().child(code.clone()))
-                        .child(copy_button("copy-code", code.to_string(), cx))
-                        .when(!ready, |this| {
-                            this.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("connecting…"),
-                            )
-                        })
-                        .into_any_element(),
-                    how.into(),
-                )
-            }
-            TunnelState::Failed(error) => (
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_color(theme.danger)
-                            .truncate()
-                            .child("Could not share"),
-                    )
-                    .child(
-                        Button::new("retry-tunnel")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(Lucide::RefreshCw))
-                            .label("Retry")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let id = this.id.clone();
-                                this.state.update(cx, |s, cx| s.open_tunnel(&id, cx));
-                            })),
-                    )
-                    .into_any_element(),
-                error,
-            ),
-        };
-        let internet_tile = tile(
-            "Over the internet",
-            Lucide::Globe,
-            &theme,
-            internet_value,
-            Some(internet_note),
-        );
 
         let live = status.is_live();
         let stats = live.then(|| {
@@ -1350,29 +1223,7 @@ impl ServerPage {
                 )
         });
 
-        v_flex()
-            .w_full()
-            .gap_2()
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex_basis(relative(0.))
-                            .min_w_0()
-                            .child(lan_tile),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex_basis(relative(0.))
-                            .min_w_0()
-                            .child(internet_tile),
-                    ),
-            )
-            .children(stats)
+        v_flex().w_full().children(stats)
     }
 }
 
@@ -1415,15 +1266,6 @@ fn tile(
             )
         })
         .into_any_element()
-}
-
-fn copy_button(id: &'static str, text: String, cx: &mut Context<ServerPage>) -> Button {
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .icon(Icon::new(Lucide::Copy))
-        .tooltip("Copy")
-        .on_click(cx.listener(move |this, _, _, cx| this.copy(text.clone(), cx)))
 }
 
 fn max_players(props: &ServerProperties) -> u32 {

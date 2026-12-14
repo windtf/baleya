@@ -24,6 +24,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
+/// How many times hosting tries to open the tunnel before it gives up. A
+/// realm counts as hosted only once its tunnel is open: without one, friends
+/// could see it hosted but never get in.
+const TUNNEL_TRIES: u32 = 3;
+/// The pause between tries.
+const TUNNEL_RETRY: Duration = Duration::from_secs(10);
+
 /// What happens while hosting.
 #[derive(Clone, Debug)]
 pub enum HostEvent {
@@ -293,6 +300,10 @@ impl Session {
         let _ = self.server.send(Some(server.clone()));
 
         let mut tunnel: Option<tunnel::HostTunnel> = None;
+        let mut tunnel_tries = 0u32;
+        let mut tunnel_retry: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        // Set when the tunnel cannot be opened: hosting then ends.
+        let mut no_tunnel: Option<String> = None;
         let (tunnel_tx, mut tunnel_events) = mpsc::unbounded_channel::<tunnel::TunnelEvent>();
         let mut saves = 0u64;
         let (saved_tx, saved_rx) = watch::channel(0u64);
@@ -319,14 +330,24 @@ impl Session {
                         last_push = Instant::now();
                         let port = network::port(&self.dir);
                         self.say(HostEvent::Ready { port });
-                        let _ = self.lock.set_state(HostState::Running).await;
                         if self.options.tunnel {
+                            // Running is published once the tunnel connects.
+                            self.status("Opening the tunnel for friends");
+                            tunnel_tries += 1;
                             let events = tunnel_tx.clone();
                             match tunnel::open(port, move |e| { let _ = events.send(e); }).await {
-                                // Published once Cloudflare says it is connected.
                                 Ok(opened) => tunnel = Some(opened),
-                                Err(error) => self.status(format!("Friends cannot join: {error:#}")),
+                                Err(error) => {
+                                    if tunnel_tries >= TUNNEL_TRIES {
+                                        no_tunnel = Some(format!("{error:#}"));
+                                        break Ok(None);
+                                    }
+                                    self.status(format!("Could not reach Cloudflare ({error:#}); trying again"));
+                                    tunnel_retry = Some(Box::pin(tokio::time::sleep(TUNNEL_RETRY)));
+                                }
                             }
+                        } else {
+                            let _ = self.lock.set_state(HostState::Running).await;
                         }
                     }
                     Some(ServerEvent::Exited(code)) => {
@@ -348,15 +369,44 @@ impl Session {
                 Some(event) = tunnel_events.recv() => match event {
                     tunnel::TunnelEvent::Connected => {
                         if let Some(host) = tunnel.as_ref().map(|t| t.tunnel_host.clone()) {
+                            tunnel_tries = 0;
                             let _ = self.lock.set_tunnel(Some(host.clone())).await;
+                            let _ = self.lock.set_state(HostState::Running).await;
                             self.say(HostEvent::Tunnel(host));
                         }
                     }
                     tunnel::TunnelEvent::Failed(error) => {
+                        // Nobody can join until it is back.
                         let _ = self.lock.set_tunnel(None).await;
-                        self.status(format!("Friends cannot join: the tunnel stopped ({error})"));
+                        let _ = self.lock.set_state(HostState::Starting).await;
+                        if let Some(t) = tunnel.take() {
+                            t.close().await;
+                        }
+                        if tunnel_tries >= TUNNEL_TRIES {
+                            no_tunnel = Some(error);
+                            break Ok(None);
+                        }
+                        self.status(format!("Could not reach Cloudflare ({error}); trying again"));
+                        tunnel_retry = Some(Box::pin(tokio::time::sleep(TUNNEL_RETRY)));
                     }
                 },
+                _ = async { tunnel_retry.as_mut().expect("checked").await }, if tunnel_retry.is_some() => {
+                    tunnel_retry = None;
+                    tunnel_tries += 1;
+                    let port = network::port(&self.dir);
+                    let events = tunnel_tx.clone();
+                    match tunnel::open(port, move |e| { let _ = events.send(e); }).await {
+                        Ok(opened) => tunnel = Some(opened),
+                        Err(error) => {
+                            if tunnel_tries >= TUNNEL_TRIES {
+                                no_tunnel = Some(format!("{error:#}"));
+                                break Ok(None);
+                            }
+                            self.status(format!("Could not reach Cloudflare ({error:#}); trying again"));
+                            tunnel_retry = Some(Box::pin(tokio::time::sleep(TUNNEL_RETRY)));
+                        }
+                    }
+                }
                 _ = tick.tick() => {
                     if ready
                         && last_push.elapsed() >= self.options.min_gap
@@ -418,6 +468,12 @@ impl Session {
         }
         let _ = snapshot::prune(&self.realm.store, 10).await;
         self.lock.release().await?;
+        if let Some(why) = no_tunnel {
+            bail!(
+                "could not reach Cloudflare, so friends could not join, and hosting stopped. \
+                 Check your internet connection and try again ({why})"
+            );
+        }
         self.status("Done");
         outcome.map(|_| ())
     }
