@@ -4,7 +4,7 @@ members = ["crates/core", "crates/cli", "crates/app"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "FSL-1.1-ALv2"
