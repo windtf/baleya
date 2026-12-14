@@ -106,7 +106,14 @@ Then Baleya:
 
 1. downloads the latest copy of the world, if someone else changed it;
 2. starts the server;
-3. saves the world to OneDrive about once a minute while you play.
+3. opens a tunnel through Cloudflare, so friends can reach it;
+4. saves the world to OneDrive about once a minute while you play.
+
+The card says *You're starting it* until the tunnel is open, and then
+*You're hosting*. Friends can join only from that moment. If Baleya cannot
+reach Cloudflare after three tries, it stops the server, saves, and hands
+the realm back, because a realm nobody can join is no use to anyone. Check
+your internet connection and try again.
 
 To finish, click **Stop**. The button reads *Saving…* while Baleya uploads
 the last changes, and the card then says *Nobody is hosting* again. Closing
@@ -142,8 +149,14 @@ yourself, or ask a friend to.
 
 Only the realm's owner can invite. Click the people icon on a realm card to
 open **Members**, then type the email address of your friend's Microsoft
-account. They need Baleya too: once they sign in, the realm appears on
-their Realms page under **Shared with me**, and they can play or host it.
+account. OneDrive sends them an email with the realm's code, which looks
+like `baleya-realm:…`. **Members** also shows the code, with a button to
+copy it, so you can send it another way.
+
+Your friend needs Baleya too. They click **Join a realm** on the Realms
+page and paste the code. The realm then appears under **Shared with me**,
+and they can play or host it. The code only works for people you invited;
+anyone else gets "this realm is not shared with you".
 
 The same window removes members, and **Delete realm** deletes the realm
 and its saves from your OneDrive. Click it twice to confirm. Copies on

@@ -9,9 +9,16 @@ Pick a Minecraft version, a mod loader or a modpack. Baleya downloads the
 game, the loader, the mods and the right Java, and starts the server.
 
 Each server is a realm: its world lives in your OneDrive, not on one
-computer. Invite friends by email, and any of them can host the realm when
-you're away. Everyone joins at the same address, `localhost:35565`, and
-Baleya leads them to whoever is hosting.
+computer. Invite friends, and any of them can host the realm when you're
+away. Everyone joins at the same address, `localhost:35565`, and Baleya
+leads them to whoever is hosting.
+
+![Your realms, and a friend's realm she is hosting right now](docs/screenshots/realms.png)
+
+<p>
+  <img src="docs/screenshots/server.png" alt="A realm starting up, with its console" width="49%">
+  <img src="docs/screenshots/discover.png" alt="Finding a modpack" width="49%">
+</p>
 
 ## Download
 

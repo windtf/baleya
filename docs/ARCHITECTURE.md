@@ -56,8 +56,10 @@ crates/app    baleya: the GPUI desktop app
   data; FTB labels every file, so its labels are trusted as they are.
 - `mods`: the mods folder, and installs with dependencies from either source.
   Every download is checked against its hash.
-- `network`: the server's port and the address players on the same network
-  join with, taken from the operating system (no network traffic).
+- `network`: the server's port. A server never keeps 25565 or the proxy's
+  35565: the first time it runs it gets a free port chosen by the operating
+  system, saved in `server.properties`. Players never type it, since they
+  come in through the proxy or the tunnel.
 - `tunnel`: shares a running server through a Cloudflare quick tunnel, using
   [libcfd](https://crates.io/crates/libcfd) over HTTP/2. Each player arrives
   as a WebSocket upgrade; Baleya answers 101 and then copies raw bytes to the
@@ -88,7 +90,13 @@ crates/app    baleya: the GPUI desktop app
   realms to other storage later means adding one more.
 - `realm`: listing, creating and deleting realms, inviting members, and
   finding sharing Baleya did not make (OneDrive lets members share onward).
-  Baleya keeps the IDs of the invites it made, in the owner's app folder.
+  Baleya keeps the IDs of the permissions each invite created, in the
+  owner's app folder. A realm is joined by its code, `baleya-realm:`
+  followed by the drive and folder IDs in base64url. Joined realms are
+  listed in `.joined.json` in the friend's own app folder; a realm that
+  stops answering (403 or 404) drops off the list. OneDrive's
+  "shared with me" list is not used: in tests it was still missing a
+  shared folder twenty minutes after the invite.
 - `snapshot`: a realm's copy in its store. Files are stored as blobs named
   by their hash, and each snapshot is a numbered manifest listing every
   file. New blobs upload first and the manifest last, so readers always see
@@ -104,7 +112,10 @@ crates/app    baleya: the GPUI desktop app
   apply the patches in order. Once a region's patches add up to its own
   size, the next save stores it whole again.
 - `host`: hosting a realm: takes the lock, downloads what changed, runs the
-  server, opens the tunnel, saves while running (`save-off`,
+  server, opens the tunnel, and only then marks the realm running, so
+  nobody sees a realm they cannot join. If the tunnel fails three times,
+  ten seconds apart, it stops, saves and hands the realm back. It saves
+  while running (`save-off`,
   `save-all flush`, copy, `save-on`, upload), and hands the realm back on
   stop. Tested end to end with a real server and two "computers"
   (`tests/realm_host.rs`).
@@ -114,8 +125,10 @@ crates/app    baleya: the GPUI desktop app
   files (`locks/000043.json`), the highest number holds the lock, and the
   holder refreshes a heartbeat file that only it writes. A lock whose
   heartbeat is two minutes old, judged on OneDrive's clock, may be taken
-  over, and the old host learns so on its next heartbeat. Tested live:
-  `tests/hostlock_live.rs`.
+  over, and the old host learns so on its next heartbeat. The host's name
+  and account come from OneDrive's record of who created the lock file,
+  not from what the lock file says, so nobody can host under another
+  name. Tested live: `tests/hostlock_live.rs`.
 - `handshake`: reads the first packet of every Minecraft protocol: 1.7 and
   later, 1.3 to 1.6, 1.2.5 and the old server-list pings.
 - `stats`: CPU and memory of the server process, via
