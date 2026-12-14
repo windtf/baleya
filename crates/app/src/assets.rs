@@ -51,8 +51,9 @@ icon_assets!(
 pub const LOGO_LINES: &str = "baleya/logo-lines.svg";
 /// The logo's teal accent.
 pub const LOGO_ACCENT: &str = "baleya/logo-accent.svg";
-/// The picture for a server with none of its own: a gray stone tile.
-pub const SERVER_DEFAULT: &str = "baleya/server-default.png";
+/// The picture for a server with none of its own: Minecraft's own default
+/// server icon, from the game's `textures/misc/unknown_server.png`.
+pub const SERVER_DEFAULT: &str = "baleya/unknown_server.png";
 /// The accent's color.
 pub const LOGO_TEAL: u32 = 0x33CCCC;
 
@@ -62,7 +63,7 @@ const OWN: &[(&str, &[u8])] = &[
     (LOGO_ACCENT, include_bytes!("../assets/logo-accent.svg")),
     (
         SERVER_DEFAULT,
-        include_bytes!("../assets/server-default.png"),
+        include_bytes!("../assets/unknown_server.png"),
     ),
 ];
 

@@ -44,8 +44,8 @@ pub fn project_icon(
 }
 
 /// A server's picture: its own `server-icon.png`, the one Minecraft shows in
-/// the server list; otherwise its modpack's icon; otherwise a plain gray
-/// tile. `None` is a server not on this computer.
+/// the server list; otherwise its modpack's icon; otherwise Minecraft's
+/// default server icon. `None` is a server not on this computer.
 pub fn server_icon(
     launcher: &Launcher,
     config: Option<&baleya_core::ServerConfig>,

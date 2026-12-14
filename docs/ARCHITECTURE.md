@@ -161,5 +161,7 @@ Kit; icons are Lucide, and only the ones used are embedded (`assets.rs`).
 ## Third-party code
 
 GPUI and GPUI Kit are Apache-2.0. The bundled Lucide icons are ISC.
+`crates/app/assets/unknown_server.png` is Minecraft's default server icon,
+by Mojang.
 Installers and updates use cargo-packager and cargo-packager-updater
 (Apache-2.0 or MIT).
