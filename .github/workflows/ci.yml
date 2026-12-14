@@ -5,9 +5,21 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release:
+        description: Also build and upload the release app
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
+  # Debug info makes test builds slower to link and the cache bigger, and CI
+  # never reads it.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  # Release builds compile everything a second time, with LTO. Do that only
+  # for main, or when asked.
+  RELEASE: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.release }}
 
 jobs:
   build:
@@ -25,6 +37,10 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Branches read main's cache but don't save their own: saving takes
+          # minutes and pushes main's cache out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Linux libraries
         if: runner.os == 'Linux'
@@ -35,6 +51,7 @@ jobs:
           libxkbcommon-x11-dev libvulkan-dev libwayland-dev libssl-dev
 
       - name: Format
+        if: runner.os == 'Linux'
         run: cargo fmt --all --check
 
       - name: Clippy
@@ -44,6 +61,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release
+        if: env.RELEASE == 'true'
         # The CurseForge API key is built into release builds. Add it as the
         # repository secret CURSEFORGE_API_KEY; without it, CurseForge is off.
         env:
@@ -51,6 +69,7 @@ jobs:
         run: cargo build --release -p baleya -p baleya-cli
 
       - name: Upload app
+        if: env.RELEASE == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: baleya-${{ runner.os }}
