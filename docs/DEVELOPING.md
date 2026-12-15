@@ -87,8 +87,7 @@ is built for Apple silicon only.
 
 To test the updater without a release, serve a folder holding a signed file
 and a `latest.json` that names it, and run Baleya with
-`BALEYA_UPDATE_ENDPOINT=<url of latest.json>`. The ignored tests in
-`update.rs` do the same.
+`BALEYA_UPDATE_ENDPOINT=<url of latest.json>`.
 
 ## Where files go
 
@@ -156,5 +155,12 @@ Also tested: adding mods with dependencies from Modrinth and CurseForge and
 booting with them, including the same dependency from both; every screen of the
 app, driven on a virtual display.
 
-Not yet tested by hand on macOS or Windows, though CI builds and tests on
-both.
+Not yet tested by hand on macOS or Windows, though CI builds on both.
+
+Baleya has no unit tests. Rules that matter are kept by types instead
+(see [ARCHITECTURE.md](ARCHITECTURE.md)), and the tests that remain run
+the real thing: `crates/core/tests/` hosts a real server and takes the
+host lock on real OneDrive, and `.github/workflows/tunnel.yml` sends real
+Minecraft clients through a real Cloudflare tunnel. They are ignored by
+default; run them with `cargo test -p baleya-core --test <name> --
+--ignored`.

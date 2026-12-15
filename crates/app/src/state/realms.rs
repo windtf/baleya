@@ -408,8 +408,7 @@ impl AppState {
         session.players.clear();
         session.started_at = Some(Instant::now());
         session.tunnel = TunnelState::Opening;
-        session.hosting = Some(hosting);
-        session.realm = Some(key.clone());
+        session.runner = Runner::Realm(hosting);
         session.lines.push_back("Getting the realm ready…".into());
         self.reload_servers(cx);
         cx.notify();
@@ -521,7 +520,7 @@ impl AppState {
                 // Hosting can end in an error (no tunnel, a failed upload)
                 // while the server itself stopped cleanly: that is no crash.
                 session.status = RunStatus::Stopped;
-                session.hosting = None;
+                session.finish();
                 session.players.clear();
                 session.started_at = None;
                 session.tunnel = TunnelState::Off;

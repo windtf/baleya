@@ -93,6 +93,20 @@ pub enum TunnelState {
     Failed(SharedString),
 }
 
+/// What runs a server. A server runs either on its own or as a hosted
+/// realm, never both.
+enum Runner {
+    /// Not running.
+    Idle,
+    /// A server on this computer only, maybe shared through a tunnel.
+    Local {
+        server: RunningServer,
+        tunnel: Option<HostTunnel>,
+    },
+    /// A realm this computer hosts; its server and tunnel live inside.
+    Realm(baleya_core::host::Hosting),
+}
+
 /// A server that is running, or ran since Baleya started.
 pub struct Session {
     pub status: RunStatus,
@@ -102,14 +116,9 @@ pub struct Session {
     /// When the server process started; `None` once it exited.
     pub started_at: Option<Instant>,
     pub tunnel: TunnelState,
-    handle: Option<RunningServer>,
-    tunnel_handle: Option<HostTunnel>,
+    runner: Runner,
     /// The server's port, for reopening the tunnel.
     port: Option<u16>,
-    /// Set while this computer hosts the server's realm.
-    hosting: Option<baleya_core::host::Hosting>,
-    /// The realm's key, for a realm's server.
-    pub realm: Option<String>,
     /// Uploading or downloading the realm: what and how far.
     pub progress: Option<(SharedString, f32)>,
 }
@@ -122,11 +131,8 @@ impl Session {
             players: BTreeSet::new(),
             started_at: None,
             tunnel: TunnelState::Off,
-            handle: None,
-            tunnel_handle: None,
+            runner: Runner::Idle,
             port: None,
-            hosting: None,
-            realm: None,
             progress: None,
         }
     }
@@ -138,10 +144,25 @@ impl Session {
 
     /// The Java process, while it runs.
     pub fn pid(&self) -> Option<u32> {
-        self.handle
-            .as_ref()
-            .and_then(|h| h.pid())
-            .or_else(|| self.hosting.as_ref().and_then(|h| h.pid()))
+        match &self.runner {
+            Runner::Idle => None,
+            Runner::Local { server, .. } => server.pid(),
+            Runner::Realm(hosting) => hosting.pid(),
+        }
+    }
+
+    /// Ends the run: a local server's tunnel closes.
+    fn finish(&mut self) {
+        if let Runner::Local {
+            tunnel: Some(tunnel),
+            ..
+        } = std::mem::replace(&mut self.runner, Runner::Idle)
+        {
+            runtime::spawn(async move {
+                tunnel.close().await;
+                Ok(())
+            });
+        }
     }
 }
 
@@ -263,7 +284,8 @@ impl AppState {
         let Some(port) = session.port else {
             return;
         };
-        if !session.status.is_live() || session.tunnel_handle.is_some() {
+        let unshared = matches!(session.runner, Runner::Local { tunnel: None, .. });
+        if !session.status.is_live() || !unshared {
             return;
         }
         session.tunnel = TunnelState::Opening;
@@ -283,14 +305,14 @@ impl AppState {
                 let Some(session) = this.sessions.get_mut(&id) else {
                     return false;
                 };
-                match result {
-                    Ok(handle) if session.status.is_live() => {
+                match (result, &mut session.runner) {
+                    (Ok(handle), Runner::Local { tunnel, .. }) if session.status.is_live() => {
                         session.tunnel = TunnelState::Registering(handle.share_code.clone().into());
-                        session.tunnel_handle = Some(handle);
+                        *tunnel = Some(handle);
                         cx.notify();
                         true
                     }
-                    Ok(handle) => {
+                    (Ok(handle), _) => {
                         // The server stopped meanwhile.
                         runtime::spawn(async move {
                             handle.close().await;
@@ -298,7 +320,7 @@ impl AppState {
                         });
                         false
                     }
-                    Err(error) => {
+                    (Err(error), _) => {
                         session.tunnel = TunnelState::Failed(format!("{error:#}").into());
                         cx.notify();
                         false
@@ -320,7 +342,9 @@ impl AppState {
                     session.tunnel = match event {
                         TunnelEvent::Connected => TunnelState::Ready(code),
                         TunnelEvent::Failed(error) => {
-                            session.tunnel_handle = None;
+                            if let Runner::Local { tunnel, .. } = &mut session.runner {
+                                *tunnel = None;
+                            }
                             TunnelState::Failed(error.into())
                         }
                     };
@@ -637,7 +661,10 @@ impl AppState {
                 let port = network::port(&config.dir(this.launcher()));
                 this.update_server(config, cx);
                 if let Some(session) = this.sessions.get_mut(&id) {
-                    session.handle = Some(handle);
+                    session.runner = Runner::Local {
+                        server: handle,
+                        tunnel: None,
+                    };
                     session.port = Some(port);
                 }
                 // Share it over the internet right away, so the code is
@@ -673,8 +700,10 @@ impl AppState {
                             }
                             ServerEvent::Ready => session.status = RunStatus::Running,
                             ServerEvent::Exited(code) => {
-                                let stopping =
-                                    session.handle.as_ref().is_some_and(|h| h.is_stopping());
+                                let stopping = matches!(
+                                    &session.runner,
+                                    Runner::Local { server, .. } if server.is_stopping()
+                                );
                                 session.status = if code == Some(0) || stopping {
                                     RunStatus::Stopped
                                 } else {
@@ -684,16 +713,10 @@ impl AppState {
                                 session
                                     .lines
                                     .push_back(format!("Server stopped (exit code {code})").into());
-                                session.handle = None;
+                                session.finish();
                                 session.players.clear();
                                 session.started_at = None;
                                 session.tunnel = TunnelState::Off;
-                                if let Some(tunnel) = session.tunnel_handle.take() {
-                                    runtime::spawn(async move {
-                                        tunnel.close().await;
-                                        Ok(())
-                                    });
-                                }
                             }
                         }
                     }
@@ -711,28 +734,28 @@ impl AppState {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
-        if let Some(hosting) = &session.hosting {
-            if session.status != RunStatus::Saving {
-                session.status = RunStatus::Stopping;
+        match &session.runner {
+            Runner::Idle => {}
+            Runner::Realm(hosting) => {
+                if session.status != RunStatus::Saving {
+                    session.status = RunStatus::Stopping;
+                }
+                hosting.stop();
             }
-            hosting.stop();
-            cx.notify();
-            return;
+            Runner::Local { server, .. } => {
+                let server = server.clone();
+                session.status = RunStatus::Stopping;
+                runtime::spawn(async move { server.stop().await });
+            }
         }
-        let Some(handle) = session.handle.clone() else {
-            return;
-        };
-        session.status = RunStatus::Stopping;
         cx.notify();
-        runtime::spawn(async move { handle.stop().await });
     }
 
     pub fn kill_server(&mut self, id: &ServerId, cx: &mut Context<Self>) {
-        if let Some(hosting) = self.sessions.get(id).and_then(|s| s.hosting.clone()) {
-            hosting.stop();
-        }
-        if let Some(handle) = self.sessions.get(id).and_then(|s| s.handle.clone()) {
-            handle.kill();
+        match self.sessions.get(id).map(|s| &s.runner) {
+            Some(Runner::Realm(hosting)) => hosting.stop(),
+            Some(Runner::Local { server, .. }) => server.kill(),
+            Some(Runner::Idle) | None => {}
         }
         cx.notify();
     }
@@ -741,18 +764,20 @@ impl AppState {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
-        if let Some(hosting) = session.hosting.clone() {
-            session.lines.push_back(format!("> {command}").into());
-            cx.notify();
-            runtime::spawn(async move { hosting.send(&command).await });
-            return;
+        let line = format!("> {command}");
+        match &session.runner {
+            Runner::Idle => return,
+            Runner::Realm(hosting) => {
+                let hosting = hosting.clone();
+                runtime::spawn(async move { hosting.send(&command).await });
+            }
+            Runner::Local { server, .. } => {
+                let server = server.clone();
+                runtime::spawn(async move { server.send(&command).await });
+            }
         }
-        let Some(handle) = session.handle.clone() else {
-            return;
-        };
-        session.lines.push_back(format!("> {command}").into());
+        session.lines.push_back(line.into());
         cx.notify();
-        runtime::spawn(async move { handle.send(&command).await });
     }
 
     /// Names of servers whose process is running (starting, running or
@@ -800,12 +825,11 @@ impl AppState {
     /// Ends every server now, without saving. Baleya quits once they exited.
     pub fn kill_all(&mut self, cx: &mut Context<Self>) {
         for session in self.sessions.values() {
-            // A realm still saves: its newest world is only here.
-            if let Some(hosting) = &session.hosting {
-                hosting.stop();
-            }
-            if let Some(handle) = &session.handle {
-                handle.kill();
+            match &session.runner {
+                // A realm still saves: its newest world is only here.
+                Runner::Realm(hosting) => hosting.stop(),
+                Runner::Local { server, .. } => server.kill(),
+                Runner::Idle => {}
             }
         }
         cx.notify();
@@ -820,7 +844,10 @@ impl AppState {
         let hostings: Vec<baleya_core::host::Hosting> = self
             .sessions
             .values()
-            .filter_map(|s| s.hosting.clone())
+            .filter_map(|s| match &s.runner {
+                Runner::Realm(hosting) => Some(hosting.clone()),
+                _ => None,
+            })
             .collect();
         if !hostings.is_empty() {
             runtime::block_on(async move {
@@ -838,7 +865,10 @@ impl AppState {
         let handles: Vec<RunningServer> = self
             .sessions
             .values()
-            .filter_map(|s| s.handle.clone())
+            .filter_map(|s| match &s.runner {
+                Runner::Local { server, .. } => Some(server.clone()),
+                _ => None,
+            })
             .collect();
         if handles.is_empty() {
             return;
