@@ -402,8 +402,8 @@ async fn a_friend_follows_the_realm_through_the_tunnel() {
 /// Lock times short enough that a takeover takes seconds, not minutes.
 const FAST: Timing = Timing {
     beat_every: Duration::from_secs(1),
-    stale_after: Duration::from_secs(12),
-    max_delay: Duration::from_secs(4),
+    stale_after: Duration::from_secs(18),
+    max_delay: Duration::from_secs(6),
 };
 
 /// Checks the steps the code took against the host lock's model
@@ -557,9 +557,9 @@ async fn a_crashed_host_hands_over_its_last_save() {
         |e| matches!(e, HostEvent::Console(line) if line.contains("Saved the game")),
     )
     .await;
-    until(&mut events_a, |e| matches!(e, HostEvent::Saved { .. })).await;
-    // One more look, so the last change on disk is surely uploaded.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The first "saved" may be of a copy made before the flush, so wait
+    // until the newest snapshot holds the world as it is on disk now.
+    uploaded(&realm, hosting_a.dir()).await;
 
     // The crash: Baleya stops mid-stride, without letting go, and the
     // server dies with it.
@@ -590,6 +590,24 @@ async fn a_crashed_host_hands_over_its_last_save() {
     hosting_b.stop();
     until(&mut events_b, |e| matches!(e, HostEvent::Ended(_))).await;
     replay_on_the_model(&recording, "crash", FAST);
+}
+
+/// Waits until the realm's newest snapshot is the world in `dir`.
+async fn uploaded(realm: &Realm, dir: &std::path::Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let state = snapshot::LocalState::load(dir);
+        let newest = snapshot::latest(&realm.store).await.unwrap().map(|m| m.id());
+        let ours = state.remote.as_ref().map(|m| m.id());
+        if newest.is_some() && newest == ours && !snapshot::changed_since(dir, &state) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the world was not uploaded within two minutes"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// A store whose connection the test can cut, like a host's network.

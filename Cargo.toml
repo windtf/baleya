@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/cli", "crates/app"]
+members = ["crates/core", "crates/cli", "crates/app", "crates/lock"]
 default-members = ["crates/app"]
 
 [workspace.package]
@@ -12,6 +12,7 @@ repository = "https://github.com/windtf/baleya"
 
 [workspace.dependencies]
 baleya-core = { path = "crates/core" }
+baleya-lock = { path = "crates/lock" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,0 +1,21 @@
+[package]
+name = "baleya-lock"
+description = "The realm host lock as a pure state machine, with its proofs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# No async, no files, no clocks: everything the machine knows comes in as an
+# event, and everything it wants done goes out as an order. The proofs are
+# checked by Verus (`cargo verus verify -p baleya-lock`); plain cargo compiles
+# the code and erases them.
+[dependencies]
+vstd = "=0.0.0-2026-12-13-1030"
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)'] }

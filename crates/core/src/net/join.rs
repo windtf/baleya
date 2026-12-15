@@ -619,25 +619,29 @@ mod tests {
             name: "Alex".into(),
             machine: "m".into(),
         };
-        let hostlock::Take::Taken(lock) = hostlock::take(&store, &me, Timing::default())
-            .await
-            .unwrap()
-        else {
-            panic!("free");
+        let generation = crate::ids::Generation::from(1);
+        let beat = |state: HostState| {
+            let store = store.clone();
+            async move {
+                hostlock::write_heartbeat(&store, &hostlock::Heartbeat { generation, state })
+                    .await
+                    .unwrap()
+            }
         };
+        assert!(hostlock::create(&store, &me, generation).await.unwrap());
+        beat(HostState::Starting).await;
         assert!(message(realm_host("Island", &store).await).starts_with("Alex is starting"));
-        lock.set_state(HostState::Running {
+        beat(HostState::Running {
             tunnel: TunnelHost::parse("big-red-fox").unwrap(),
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(
             message(realm_host("Island", &store).await),
             "big-red-fox.trycloudflare.com"
         );
-        lock.set_state(HostState::Saving).await.unwrap();
+        beat(HostState::Saving).await;
         assert!(message(realm_host("Island", &store).await).contains("saving the world"));
-        lock.release().await.unwrap();
+        beat(HostState::Released).await;
         assert!(message(realm_host("Island", &store).await).starts_with("Nobody is hosting"));
     }
 

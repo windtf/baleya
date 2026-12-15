@@ -12,6 +12,7 @@
 //! something the model does not allow, or the model is out of date.
 
 use crate::ids::{Generation, ManifestId};
+use baleya_lock::SnapId;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -52,12 +53,59 @@ pub(crate) struct About {
     pub parent: Option<ManifestId>,
 }
 
-impl About {
-    pub fn lock(generation: Generation) -> Self {
-        Self {
-            generation,
-            ..Self::default()
-        }
+/// Records the steps a lock machine logged; `at` turns its clock into an
+/// instant.
+pub(crate) fn machine_steps(log: Vec<baleya_lock::Logged>, host: &str, at: impl Fn(u64) -> Instant) {
+    for step in log {
+        let about = About {
+            generation: Generation::from(step.lock),
+            snapshot: step.snap.map(manifest_id),
+            parent: step.parent.map(manifest_id),
+        };
+        step_at(at(step.at), action_name(step.action), host, about);
+    }
+}
+
+pub(crate) fn snap_id(id: ManifestId) -> SnapId {
+    SnapId {
+        lock: id.generation.number(),
+        seq: id.seq,
+    }
+}
+
+pub(crate) fn manifest_id(id: SnapId) -> ManifestId {
+    ManifestId {
+        generation: Generation::from(id.lock),
+        seq: id.seq,
+    }
+}
+
+/// The name of a machine step, as `TraceHostLock.tla` knows it.
+fn action_name(action: baleya_lock::Action) -> &'static str {
+    use baleya_lock::Action as A;
+    match action {
+        A::Take => "Take",
+        A::Retake => "Retake",
+        A::RetakeHeld => "RetakeHeld",
+        A::Took => "Took",
+        A::Refused => "Refused",
+        A::LockDropped => "LockDropped",
+        A::GaveUp => "GaveUp",
+        A::Load => "Load",
+        A::Beat => "Beat",
+        A::BeatOk => "BeatOk",
+        A::BeatDropped => "BeatDropped",
+        A::Said => "Said",
+        A::Lost => "Lost",
+        A::Publish => "Publish",
+        A::Published => "Published",
+        A::PublishTaken => "PublishTaken",
+        A::PublishDropped => "PublishDropped",
+        A::Stop => "Stop",
+        A::Release => "Release",
+        A::ReleaseLost => "ReleaseLost",
+        A::Released => "Released",
+        A::SelfFence => "SelfFence",
     }
 }
 

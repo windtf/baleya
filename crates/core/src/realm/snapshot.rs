@@ -31,11 +31,9 @@
 use crate::Launcher;
 use crate::ids::{Digest, Generation, ManifestId};
 use crate::progress::{self, Reporter};
-use crate::realm::hostlock::{Beat, HostLock, LockInfo};
 use crate::realm::region;
 use crate::realm::store::SharedStore;
-use crate::realm::trace::{self, About};
-use crate::remote::RemoteError;
+
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -70,6 +68,10 @@ pub struct Manifest {
     /// Who made it.
     pub by: String,
     pub at: Option<jiff::Timestamp>,
+    /// The snapshot this one was built on (`000043-00000007`), so anyone can
+    /// check that each newest snapshot builds on the one before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     /// Every file, by its path in the server folder (with `/`).
     pub files: BTreeMap<String, FileEntry>,
 }
@@ -537,19 +539,18 @@ pub async fn latest(store: &SharedStore) -> Result<Option<Manifest>> {
     Ok(None)
 }
 
-/// Uploads a staged snapshot and publishes its manifest, as the holder of
-/// `lock`. Refuses with [`UploadError::LockLost`] if the lock was taken
-/// over. `launcher` lets jars be looked up on Modrinth; without it every new
-/// file is uploaded.
-pub async fn upload(
+/// Uploads the new files of a staged snapshot. Nothing is published yet:
+/// [`publish`] makes it the realm's, once the host lock says it may.
+/// `launcher` lets jars be looked up on Modrinth; without it every new file
+/// is uploaded.
+pub async fn upload_files(
     store: &SharedStore,
-    lock: &HostLock,
     dir: &Path,
-    state: &mut LocalState,
+    state: &LocalState,
     staged: Staged,
     launcher: Option<&Launcher>,
     reporter: &Reporter,
-) -> Result<Uploaded, UploadError> {
+) -> Result<Uploaded> {
     let Staged {
         mut files,
         new,
@@ -711,145 +712,74 @@ pub async fn upload(
         }
     }
 
-    // Publish, only while still the host, with a lease young enough that
-    // this lands before anyone else may take over.
-    let host = &lock.info().machine;
-    let about = About::lock(lock.generation());
-    match lock.check().await? {
-        Beat::Held => {}
-        Beat::Lost(by) => {
-            trace::step("Lost", host, about);
-            return Err(UploadError::LockLost(by));
-        }
-        Beat::Expired => {
-            trace::step("SelfFence", host, about);
-            return Err(UploadError::Expired);
-        }
-    }
-    let generation = lock.generation();
-    let mut seq = manifest_ids(store)
-        .await?
-        .iter()
-        .filter(|id| id.generation == generation)
-        .map(|id| id.seq)
-        .max()
-        .unwrap_or(0);
-    let manifest = loop {
-        seq += 1;
-        let manifest = Manifest {
-            format: if files.values().any(|f| !f.patches.is_empty()) {
-                2
-            } else {
-                1
-            },
-            generation,
-            seq,
-            by: lock.info().name.clone(),
-            at: Some(store.now()),
-            files: files.clone(),
-        };
-        let path = manifest_path(manifest.id());
-        let about = About {
-            snapshot: Some(manifest.id()),
-            parent: state.remote.as_ref().map(Manifest::id),
-            ..about
-        };
-        trace::step("Publish", host, about);
-        let created = store
-            .create_new(
-                &path,
-                serde_json::to_vec(&manifest).map_err(anyhow::Error::from)?,
-            )
-            .await;
-        match created {
-            Ok(true) => {
-                trace::step("Published", host, about);
-                break manifest;
-            }
-            // Only this computer numbers snapshots under its lock, so the
-            // name is taken only if an earlier try landed after all.
-            Ok(false) => trace::step("PublishTaken", host, about),
-            Err(error) => {
-                trace::step("PublishDropped", host, about);
-                return Err(error.into());
-            }
-        }
-    };
-    state.remote = Some(manifest.clone());
-    state.save(dir)?;
-    for (path, sha256, packed) in synced {
-        match packed {
-            Some(packed) => save_synced(dir, &path, &sha256, &packed)?,
-            None => {
-                let _ = std::fs::remove_file(synced_path(dir, &path));
-            }
-        }
-    }
-    let _ = std::fs::remove_dir_all(&staging);
     Ok(Uploaded {
-        manifest,
+        files,
+        synced,
+        staging,
         sent: sent.into_inner(),
     })
 }
 
-/// Why an upload did not publish.
-#[derive(Debug)]
-pub enum UploadError {
-    /// Someone took over hosting, so this copy must not be published. Not
-    /// worth retrying: the new host's copy wins.
-    LockLost(LockInfo),
-    /// The lock could not be confirmed in time, so others may soon take
-    /// over: publishing now could land after they have read the realm. Not
-    /// worth retrying under this lock; see [`crate::realm::hostlock::retake`].
-    Expired,
-    /// Anything else: the network, the disk, OneDrive. Worth retrying.
-    Failed(anyhow::Error),
+/// What [`publish`] did.
+pub enum Published {
+    /// The realm's snapshots now include this one.
+    Written(Manifest),
+    /// That name is taken: an earlier try landed after all.
+    Taken,
 }
 
-impl From<anyhow::Error> for UploadError {
-    fn from(error: anyhow::Error) -> Self {
-        Self::Failed(error)
+/// Publishes uploaded files as snapshot `id`, built on `parent`. The
+/// manifest is created, never overwritten. Only the host lock decides
+/// whether and when: see `baleya_lock`.
+pub async fn publish(
+    store: &SharedStore,
+    uploaded: &Uploaded,
+    id: ManifestId,
+    parent: Option<ManifestId>,
+    by: &str,
+    dir: &Path,
+    state: &mut LocalState,
+) -> Result<Published> {
+    let files = &uploaded.files;
+    let manifest = Manifest {
+        format: if files.values().any(|f| !f.patches.is_empty()) {
+            2
+        } else {
+            1
+        },
+        generation: id.generation,
+        seq: id.seq,
+        by: by.to_string(),
+        at: Some(store.now()),
+        parent: parent.map(|p| p.file_name().trim_end_matches(".json").to_string()),
+        files: files.clone(),
+    };
+    let created = store
+        .create_new(&manifest_path(id), serde_json::to_vec(&manifest)?)
+        .await?;
+    if !created {
+        return Ok(Published::Taken);
     }
-}
-
-impl std::fmt::Display for UploadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::LockLost(by) => write!(
-                f,
-                "{} took over hosting (lock {}), so this copy was not saved",
-                by.name, by.generation
-            ),
-            Self::Expired => write!(
-                f,
-                "this computer could not reach the realm in time, so this copy was not saved yet"
-            ),
-            Self::Failed(error) => write!(f, "{error:#}"),
+    state.remote = Some(manifest.clone());
+    state.save(dir)?;
+    for (path, sha256, packed) in &uploaded.synced {
+        match packed {
+            Some(packed) => save_synced(dir, path, sha256, packed)?,
+            None => {
+                let _ = std::fs::remove_file(synced_path(dir, path));
+            }
         }
     }
+    let _ = std::fs::remove_dir_all(&uploaded.staging);
+    Ok(Published::Written(manifest))
 }
 
-impl std::error::Error for UploadError {}
-
-/// The failure keeps its kind inside: see [`UploadError::worth_retrying`].
-impl From<RemoteError> for UploadError {
-    fn from(error: RemoteError) -> Self {
-        Self::Failed(error.into())
-    }
-}
-
-impl UploadError {
-    /// Whether trying the upload again might work: only when the store
-    /// could not be reached. Never after losing the lock, and never for a
-    /// refusal or a local failure, such as a full disk.
-    pub fn worth_retrying(&self) -> bool {
-        matches!(self, Self::Failed(error) if RemoteError::is_worth_retrying(error))
-    }
-}
-
-/// A published snapshot.
+/// Files uploaded for a snapshot not yet published.
 pub struct Uploaded {
-    pub manifest: Manifest,
+    files: BTreeMap<String, FileEntry>,
+    /// Regions as now stored, to keep once published.
+    synced: Vec<(String, String, Option<Vec<u8>>)>,
+    staging: PathBuf,
     /// Bytes sent to the store.
     pub sent: u64,
 }
@@ -1156,11 +1086,8 @@ async fn fetch(
 /// them for a snapshot it has not published yet. Only the holder of the
 /// lock may prune, since it alone knows no other host is uploading; a host
 /// that lost the lock prunes nothing.
-pub async fn prune(lock: &HostLock, keep: usize) -> Result<()> {
-    if lock.check().await? != Beat::Held {
-        return Ok(());
-    }
-    let store = lock.store();
+pub async fn prune(store: &SharedStore, keep: usize) -> Result<()> {
+    let keep = keep.max(1);
     let manifests = manifest_ids(store).await?;
     let cut = manifests.len().saturating_sub(keep);
     for &id in &manifests[..cut] {
@@ -1190,7 +1117,10 @@ pub async fn prune(lock: &HostLock, keep: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::realm::hostlock::{self, Me, Take, Timing};
+    use crate::realm::hostlock::{Me, Timing};
+    use crate::realm::testing::LockDriver;
+    use crate::remote::RemoteError;
+    use baleya_lock::Outcome;
     use crate::realm::store::LocalStore;
     use std::sync::Arc;
 
@@ -1220,17 +1150,20 @@ mod tests {
         }
     }
 
-    async fn host(store: &SharedStore, machine: &str) -> hostlock::Lease {
-        let me = Me {
+    fn me(machine: &str) -> Me {
+        Me {
             account: crate::ids::AccountId::new(machine),
             name: machine.into(),
             machine: machine.into(),
-        };
-        match hostlock::take(store, &me, Timing::default()).await.unwrap() {
-            Take::Taken(lock) => lock,
-            Take::Held { .. } => panic!("held"),
         }
     }
+
+    /// Short enough that a quiet host's lock goes stale within a test.
+    const SHORT: Timing = Timing {
+        beat_every: std::time::Duration::from_millis(100),
+        stale_after: std::time::Duration::from_secs(2),
+        max_delay: std::time::Duration::from_millis(500),
+    };
 
     fn write(dir: &Path, path: &str, text: &str) {
         let full = dir.join(path);
@@ -1255,20 +1188,21 @@ mod tests {
         let region = crate::realm::region::tests::sample();
         std::fs::create_dir_all(a.path().join("world/region")).unwrap();
         std::fs::write(a.path().join("world/region/r.0.0.mca"), &region).unwrap();
-        let lock = host(&store, "a").await;
+        let mut host_a = LockDriver::with_world(&store, &me("a"), SHORT, a.path());
+        host_a.host().await.expect("the realm was free");
+        let first = host_a.save().await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].manifest.files.len(), 4);
+        assert_eq!(first[0].manifest.id().file_name(), "000001-00000001.json");
+        assert_eq!(first[0].manifest.parent, None);
         let mut state = LocalState::load(a.path());
-        let staged = stage(a.path(), &mut state).await.unwrap();
-        assert_eq!(staged.files.len(), 4);
-        let first = upload(&store, &lock, a.path(), &mut state, staged, None, &quiet)
-            .await
-            .unwrap();
-        assert_eq!(first.manifest.id().file_name(), "000001-00000001.json");
         assert!(!changed_since(a.path(), &state));
 
         // Nothing changed: nothing new to upload.
         let staged = stage(a.path(), &mut state).await.unwrap();
         assert!(staged.unchanged_from(state.remote.as_ref()));
         assert_eq!(staged.new_bytes(), 0);
+        assert!(host_a.save().await.is_empty());
 
         // A changes a file and removes one.
         write(a.path(), "world/level.dat", "level 2");
@@ -1276,16 +1210,18 @@ mod tests {
         assert!(changed_since(a.path(), &state));
         let staged = stage(a.path(), &mut state).await.unwrap();
         assert_eq!(staged.new_bytes(), "level 2".len() as u64);
-        upload(&store, &lock, a.path(), &mut state, staged, None, &quiet)
-            .await
-            .unwrap();
-        let a_lock = lock.shared();
-        lock.release().await.unwrap();
+        let second = host_a.save().await;
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].manifest.parent.as_deref(), Some("000001-00000001"));
 
-        // B hosts: gets A's server, and loses a stray file of its own.
+        // A's computer goes to sleep while hosting; B takes over once A's
+        // lock goes stale. B gets A's server, and loses a stray file of its
+        // own.
+        tokio::time::sleep(SHORT.stale_after + std::time::Duration::from_millis(200)).await;
         write(b.path(), "stray.txt", "stray");
         write(b.path(), "eula.txt", "eula=true");
-        let lock_b = host(&store, "b").await;
+        let mut host_b = LockDriver::with_world(&store, &me("b"), SHORT, b.path());
+        host_b.host().await.expect("a quiet host's lock is free to take");
         let pulled = pull(&store, b.path(), None, &quiet)
             .await
             .unwrap()
@@ -1318,7 +1254,7 @@ mod tests {
         let state_b = LocalState::load(b.path());
         assert!(!changed_since(b.path(), &state_b));
 
-        // B's copy changes after its last save (say B crashed): hosting
+        // B's copy changes after its last save (say B crashed): pulling
         // again keeps B's newer copy instead of the older upload.
         write(b.path(), "world/level.dat", "level 3, not uploaded");
         pull(&store, b.path(), None, &quiet).await.unwrap();
@@ -1327,29 +1263,27 @@ mod tests {
             "level 3, not uploaded"
         );
 
-        // A slept through B's takeover: its upload is refused.
+        // A wakes, having slept through B's takeover: it saves nothing over
+        // B's world, prunes nothing, and sets its own copy aside.
         write(a.path(), "world/level.dat", "stale");
-        let staged = stage(a.path(), &mut state).await.unwrap();
-        let refused = upload(&store, &a_lock, a.path(), &mut state, staged, None, &quiet).await;
-        match refused {
-            Err(UploadError::LockLost(by)) => assert_eq!(by, *lock_b.info()),
-            Err(UploadError::Failed(error)) => panic!("refused for the wrong reason: {error:#}"),
-            Err(UploadError::Expired) => panic!("refused for the wrong reason: expired"),
-            Ok(_) => panic!("a stale host uploaded"),
-        }
-        assert_eq!(latest(&store).await.unwrap().unwrap().generation, 1.into());
+        assert_eq!(host_a.ended().await, Outcome::SetAside);
+        assert_eq!(host_a.published.len(), 2);
+        let newest = latest(&store).await.unwrap().unwrap();
+        assert_eq!(newest.id().file_name(), "000001-00000002.json");
 
-        // A host that lost the lock prunes nothing.
-        prune(&a_lock, 0).await.unwrap();
-        assert!(latest(&store).await.unwrap().is_some());
+        // B stops: its world is saved on top of A's last snapshot.
+        assert_eq!(host_b.stop().await, Outcome::Done);
+        let last = &host_b.published[0].manifest;
+        assert_eq!(last.id().file_name(), "000002-00000001.json");
+        assert_eq!(last.parent.as_deref(), Some("000001-00000002"));
 
         // Pruning keeps what the newest snapshot needs.
-        prune(&lock_b, 1).await.unwrap();
+        prune(&store, 1).await.unwrap();
         let c = tempfile::tempdir().unwrap();
         pull(&store, c.path(), None, &quiet).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(c.path().join("world/level.dat")).unwrap(),
-            "level 2"
+            "level 3, not uploaded"
         );
     }
     #[tokio::test]
@@ -1368,12 +1302,9 @@ mod tests {
         let a = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(a.path().join("world/region")).unwrap();
         std::fs::write(a.path().join(path), crate::realm::region::tests::sample()).unwrap();
-        let lock = host(&store, "a").await;
-        let mut state = LocalState::load(a.path());
-        let staged = stage(a.path(), &mut state).await.unwrap();
-        let first = upload(&store, &lock, a.path(), &mut state, staged, None, &quiet)
-            .await
-            .unwrap();
+        let mut host = LockDriver::with_world(&store, &me("a"), Timing::default(), a.path());
+        host.host().await.expect("the realm was free");
+        let first = host.save().await.remove(0);
         let whole = first.manifest.files[path].clone();
         assert!(whole.patches.is_empty());
         assert_eq!(whole.packed, Some(first.sent));
@@ -1381,10 +1312,7 @@ mod tests {
 
         // One chunk changes: only a patch goes up.
         std::fs::write(a.path().join(path), sample_changed(1)).unwrap();
-        let staged = stage(a.path(), &mut state).await.unwrap();
-        let second = upload(&store, &lock, a.path(), &mut state, staged, None, &quiet)
-            .await
-            .unwrap();
+        let second = host.save().await.remove(0);
         let patched = &second.manifest.files[path];
         assert_eq!(patched.base.as_ref(), Some(&whole.sha256));
         assert_eq!(patched.patches.len(), 1);
@@ -1395,23 +1323,20 @@ mod tests {
             first.sent
         );
         assert_eq!(second.manifest.format, 2);
-        lock.release().await.unwrap();
+        assert_eq!(host.stop().await, Outcome::Done);
 
         // B gets the patched region, then patches it again.
         let b = tempfile::tempdir().unwrap();
-        let lock = host(&store, "b").await;
-        pull(&store, b.path(), None, &quiet).await.unwrap();
+        let mut host = LockDriver::with_world(&store, &me("b"), Timing::default(), b.path());
+        host.host().await.expect("A let go");
         same(b.path(), &sample_changed(1));
         std::fs::write(b.path().join(path), sample_changed(2)).unwrap();
-        let mut state = LocalState::load(b.path());
-        let staged = stage(b.path(), &mut state).await.unwrap();
-        let third = upload(&store, &lock, b.path(), &mut state, staged, None, &quiet)
-            .await
-            .unwrap();
+        let third = host.save().await.remove(0);
         assert_eq!(third.manifest.files[path].patches.len(), 2);
+        assert_eq!(host.stop().await, Outcome::Done);
 
         // Pruning keeps the base and both patches.
-        prune(&lock, 1).await.unwrap();
+        prune(&store, 1).await.unwrap();
         let c = tempfile::tempdir().unwrap();
         pull(&store, c.path(), None, &quiet).await.unwrap();
         same(c.path(), &sample_changed(2));
@@ -1445,6 +1370,7 @@ mod tests {
             seq,
             by: "a".into(),
             at: None,
+            parent: None,
             files: BTreeMap::new(),
         };
         let put = |m: &Manifest| {
@@ -1466,16 +1392,11 @@ mod tests {
     #[test]
     fn only_an_unreachable_store_is_worth_another_upload() {
         let offline: anyhow::Error = RemoteError::Unreachable(anyhow::anyhow!("offline")).into();
-        assert!(UploadError::Failed(offline.context("could not upload")).worth_retrying());
+        assert!(RemoteError::is_worth_retrying(&offline.context("could not upload")));
         let denied: anyhow::Error = RemoteError::Denied(anyhow::anyhow!("removed")).into();
-        assert!(!UploadError::Failed(denied).worth_retrying());
-        assert!(!UploadError::Failed(anyhow::anyhow!("disk full")).worth_retrying());
-        let by = LockInfo {
-            generation: 2.into(),
-            account: crate::ids::AccountId::new("b"),
-            name: "B".into(),
-            machine: "b".into(),
-        };
-        assert!(!UploadError::LockLost(by).worth_retrying());
+        assert!(!RemoteError::is_worth_retrying(&denied));
+        assert!(!RemoteError::is_worth_retrying(&anyhow::anyhow!("disk full")));
+        // A lost lock is never tried again either: the lock machine sets
+        // the world aside instead (see `a_world_moves_between_hosts`).
     }
 }

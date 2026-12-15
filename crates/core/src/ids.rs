@@ -248,7 +248,7 @@ impl fmt::Display for ServerId {
     }
 }
 
-#[cfg(test)]
+/// A lock number the host lock machine names.
 impl From<u64> for Generation {
     fn from(n: u64) -> Self {
         Self(n)

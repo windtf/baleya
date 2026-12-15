@@ -19,13 +19,10 @@
 
 use crate::ids::{AccountId, Generation, TunnelHost};
 use crate::realm::store::{Entry, SharedStore};
-use crate::realm::trace::{self, About};
-use crate::remote::RemoteError;
 use anyhow::{Context, Result};
+use baleya_lock::Newest;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
 
 const LOCKS: &str = "locks";
 const HEARTBEATS: &str = "heartbeat";
@@ -71,6 +68,16 @@ impl Timing {
     /// serving within a second of the lease running out.
     pub fn watch_every(&self) -> Duration {
         (self.expires_after() / 20).clamp(Duration::from_millis(10), Duration::from_secs(1))
+    }
+
+    /// The same, in milliseconds, for the machine.
+    pub fn machine(&self) -> baleya_lock::Timing {
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        baleya_lock::Timing {
+            beat_every: ms(self.beat_every),
+            stale_after: ms(self.stale_after),
+            max_delay: ms(self.max_delay),
+        }
     }
 }
 
@@ -195,553 +202,164 @@ pub async fn holder(store: &SharedStore, timing: Timing) -> Result<Holder> {
     Ok(read_holder(store, timing).await?.0)
 }
 
-/// The result of trying to host.
-pub enum Take {
-    /// You hold the lock, and its heartbeat already runs. See [`Lease`].
-    Taken(Lease),
-    /// Someone else is hosting.
-    Held {
-        lock: LockInfo,
-        heartbeat: Option<Heartbeat>,
-    },
-}
-
-/// Tries to take a realm's lock for this computer.
-///
-/// A computer may always take back its own lock, as after a crash. If that
-/// lock was still live, an upload sent just before the crash may still be
-/// on its way; so this waits until any such upload has landed
-/// ([`Timing::settle`]) before handing over the lease, and nothing reads
-/// the realm too early.
-pub async fn take(store: &SharedStore, me: &Me, timing: Timing) -> Result<Take> {
-    for _ in 0..3 {
-        let (holder, highest) = read_holder(store, timing).await?;
-        let mut taking_back = false;
-        if let Holder::Host { lock, heartbeat } = holder {
-            // Our own lock from before a crash: take it back.
-            let ours = lock.machine == me.machine && lock.account == me.account;
-            if !ours {
-                return Ok(Take::Held { lock, heartbeat });
-            }
-            taking_back = true;
-        }
-        trace::step("Take", &me.machine, About::lock(highest.next()));
-        let Some(lease) = create(store, me, timing, highest.next()).await? else {
-            // Someone took this number a moment ago; look again.
-            continue;
-        };
-        if taking_back {
-            tokio::time::sleep(timing.settle()).await;
-        }
-        return Ok(Take::Taken(lease));
+/// The newest lock, as the host lock machine reads it: who took it, and
+/// whether it is live (neither released nor stale, on the store's clock).
+pub async fn newest(store: &SharedStore, me: &Me, timing: Timing) -> Result<Option<Newest>> {
+    let (holder, generation) = read_holder(store, timing).await?;
+    if generation == Generation::NONE {
+        return Ok(None);
     }
-    anyhow::bail!("others kept taking the lock at the same moment; try again")
+    let (lock, live) = match holder {
+        Holder::Host { lock, .. } => (lock, true),
+        Holder::Nobody { last } => (last.context("the newest lock has no taker")?, false),
+    };
+    let ours = lock.machine == me.machine && lock.account == me.account;
+    // Only whether it is live counts; ages past `stale_after` read as one.
+    let stale = timing.machine().stale_after;
+    Ok(Some(Newest {
+        lock: generation.number(),
+        ours,
+        released: false,
+        age: if live { 0 } else { stale.saturating_add(1) },
+    }))
 }
 
-/// Takes the next lock after a lease expired ([`Ended::Expired`]), so the
-/// world kept on this computer can be uploaded. Only if nobody took a lock
-/// since `expired`: if someone did, they may have published a newer world,
-/// and this one must not be uploaded over it. Then the answer is
-/// [`Take::Held`] with their lock.
-pub async fn retake(
-    store: &SharedStore,
-    me: &Me,
-    timing: Timing,
-    expired: Generation,
-) -> Result<Take> {
+/// The newest lock's number, without reading who took it.
+pub async fn newest_number(store: &SharedStore) -> Result<Option<Newest>> {
     let locks = store.list(LOCKS).await?;
-    let (newest, entry) = highest(&locks).context("the realm's locks are gone")?;
-    if newest != expired {
-        trace::step("RetakeHeld", &me.machine, About::lock(newest));
-        let lock = read_lock(store, newest, &entry).await;
-        return Ok(Take::Held {
-            lock,
-            heartbeat: None,
-        });
-    }
-    trace::step("Retake", &me.machine, About::lock(newest.next()));
-    match create(store, me, timing, newest.next()).await? {
-        Some(lease) => {
-            // Uploads sent before the lease expired may still land.
-            tokio::time::sleep(timing.settle()).await;
-            Ok(Take::Taken(lease))
-        }
-        None => {
-            let locks = store.list(LOCKS).await?;
-            let (newest, entry) = highest(&locks).context("the realm's locks are gone")?;
-            Ok(Take::Held {
-                lock: read_lock(store, newest, &entry).await,
-                heartbeat: None,
-            })
-        }
-    }
+    Ok(highest(&locks).map(|(generation, _)| Newest {
+        lock: generation.number(),
+        ours: false,
+        released: false,
+        age: 0,
+    }))
 }
 
-/// Creates lock `generation` and starts its lease. `None` if that number
-/// was already taken.
-async fn create(
-    store: &SharedStore,
-    me: &Me,
-    timing: Timing,
-    generation: Generation,
-) -> Result<Option<Lease>> {
+/// Creates lock `generation` for this computer. `false` if that number was
+/// already taken.
+pub async fn create(store: &SharedStore, me: &Me, generation: Generation) -> Result<bool> {
     let info = LockInfo {
         generation,
         account: me.account.clone(),
         name: me.name.clone(),
         machine: me.machine.clone(),
     };
-    // The lease counts from when the request leaves, not when it lands.
-    let sent = Confirmed::now();
-    let about = About::lock(generation);
-    let created = match store
+    Ok(store
         .create_new(
             &lock_path(LOCKS, generation),
             serde_json::to_vec_pretty(&info)?,
         )
+        .await?)
+}
+
+/// Rewrites lock `generation`'s heartbeat.
+pub async fn write_heartbeat(store: &SharedStore, heartbeat: &Heartbeat) -> Result<()> {
+    store
+        .put(
+            &lock_path(HEARTBEATS, heartbeat.generation),
+            serde_json::to_vec_pretty(heartbeat)?,
+        )
         .await
-    {
-        Ok(created) => created,
-        Err(error) => {
-            trace::step("LockDropped", &me.machine, about);
-            return Err(error.into());
-        }
-    };
-    if !created {
-        trace::step("Refused", &me.machine, about);
-        return Ok(None);
-    }
-    trace::step("Took", &me.machine, about);
-    let lock = Arc::new(HostLock {
-        store: store.clone(),
-        info,
-        timing,
-        heartbeat: Mutex::new(Heartbeat {
-            generation,
-            state: HostState::Starting,
-        }),
-        confirmed: sent,
-    });
-    if let Err(error) = lock.write_heartbeat().await {
-        // The lock is ours, but nothing keeps it: it goes stale as after
-        // a crash.
-        trace::step("GaveUp", &me.machine, about);
-        return Err(error);
-    }
-    lock.clean_up_older();
-    Ok(Some(Lease::start(lock)))
+        .context("could not update the host lock")?;
+    Ok(())
 }
 
-/// When this computer last knew the lock was its own: the moment its newest
-/// confirmed heartbeat was sent. Its age is read on two clocks and the
-/// larger wins: the steady clock ignores changes to the time of day, but on
-/// some systems stops while the computer sleeps; the wall clock keeps going.
-struct Confirmed(std::sync::Mutex<(std::time::Instant, std::time::SystemTime)>);
-
-impl Confirmed {
-    fn now() -> Self {
-        Self(std::sync::Mutex::new(Self::stamp()))
-    }
-
-    fn stamp() -> (std::time::Instant, std::time::SystemTime) {
-        (std::time::Instant::now(), std::time::SystemTime::now())
-    }
-
-    fn set(&self, sent: (std::time::Instant, std::time::SystemTime)) {
-        let mut at = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if sent.0 > at.0 {
-            *at = sent;
-        }
-    }
-
-    fn age(&self) -> Duration {
-        let (steady, wall) = *self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let by_wall = std::time::SystemTime::now()
-            .duration_since(wall)
-            .unwrap_or_default();
-        steady.elapsed().max(by_wall)
-    }
-}
-
-/// The only way to hold a realm's lock. While a lease lives, its heartbeat
-/// runs in the background, so the lock never goes stale while this computer
-/// hosts. It ends in one of two ways:
-///
-/// - [`Lease::release`]: let go, so anyone may host at once.
-/// - Dropping it (or [`Lease::abandon`]): stop the heartbeat without letting
-///   go. Others wait until the lock goes stale, two minutes, and this
-///   computer can take it straight back. This is what an error or a panic
-///   does, so a failure never leaves a realm locked for good.
-pub struct Lease {
-    lock: Arc<HostLock>,
-    stop: tokio::sync::watch::Sender<bool>,
-    beats: tokio::task::JoinHandle<Beat>,
-    ended: Option<Ended>,
-}
-
-/// Why a lease's heartbeat stopped by itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Ended {
-    /// Someone took the lock over (this computer was quiet too long).
-    /// Stop hosting at once, and upload nothing.
-    Lost(LockInfo),
-    /// This computer could not confirm the lock for
-    /// [`Timing::expires_after`], so others may take over soon. Stop
-    /// serving at once and keep the world; upload it only under a new lock
-    /// ([`retake`]).
-    Expired,
-    /// The heartbeat task failed.
-    Failed,
-}
-
-/// How a lease ended when this computer let go.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Released {
-    /// Anyone may host now.
-    Released,
-    /// Someone had already taken over; nothing was released.
-    Lost(LockInfo),
-}
-
-impl Lease {
-    fn start(lock: Arc<HostLock>) -> Self {
-        let (stop, stopped) = tokio::sync::watch::channel(false);
-        let beats = tokio::spawn(lock.clone().keep_alive(stopped));
-        Self {
-            lock,
-            stop,
-            beats,
-            ended: None,
-        }
-    }
-
-    /// The lock, shared, for code that reports or uploads while the lease
-    /// lives. Holding it does not keep the lock: only the lease does.
-    pub fn shared(&self) -> Arc<HostLock> {
-        self.lock.clone()
-    }
-
-    /// Finishes only when the heartbeat stops by itself. Safe to use in
-    /// `select!`, and to call again: it gives the same answer.
-    pub async fn ended(&mut self) -> Ended {
-        if let Some(ended) = &self.ended {
-            return ended.clone();
-        }
-        let ended = match (&mut self.beats).await {
-            Ok(Beat::Lost(by)) => Ended::Lost(by),
-            Ok(Beat::Expired) => Ended::Expired,
-            Ok(Beat::Held) | Err(_) => Ended::Failed,
+/// Deletes locks and heartbeats older than `generation`.
+pub async fn delete_older(store: &SharedStore, generation: Generation) {
+    for folder in [LOCKS, HEARTBEATS] {
+        let Ok(items) = store.list(folder).await else {
+            continue;
         };
-        self.ended = Some(ended.clone());
-        ended
-    }
-
-    /// Stops the heartbeat. Says how it ended if it had stopped by itself.
-    async fn stop_beating(&mut self) -> Option<Ended> {
-        let _ = self.stop.send(true);
-        match &self.ended {
-            Some(ended) => Some(ended.clone()),
-            None => match (&mut self.beats).await {
-                Ok(Beat::Lost(by)) => Some(Ended::Lost(by)),
-                Ok(Beat::Expired) => Some(Ended::Expired),
-                _ => None,
-            },
-        }
-    }
-
-    /// Lets go, so anyone may host at once. Call after the last upload.
-    pub async fn release(mut self) -> Result<Released> {
-        match self.stop_beating().await {
-            Some(Ended::Lost(by)) => return Ok(Released::Lost(by)),
-            Some(Ended::Expired) => {
-                anyhow::bail!("the lock could not be confirmed in time, so it was not let go")
+        for item in items {
+            if Generation::from_file_name(&item.name).is_some_and(|g| g < generation) {
+                let _ = store.delete(&format!("{folder}/{}", item.name)).await;
             }
-            _ => {}
-        }
-        Ok(match self.lock.release().await? {
-            Beat::Held => Released::Released,
-            Beat::Lost(by) => Released::Lost(by),
-            Beat::Expired => {
-                anyhow::bail!("the lock could not be confirmed in time, so it was not let go")
-            }
-        })
-    }
-
-    /// Stops the heartbeat without letting go; see [`Lease`]. Returns the
-    /// newer lock if someone had taken over.
-    pub async fn abandon(mut self) -> Option<LockInfo> {
-        match self.stop_beating().await {
-            Some(Ended::Lost(by)) => Some(by),
-            _ => None,
         }
     }
 }
 
-/// A lease is used as its lock: to say what the host is doing, and to
-/// upload as its holder.
-impl std::ops::Deref for Lease {
-    type Target = HostLock;
-    fn deref(&self) -> &HostLock {
-        &self.lock
-    }
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        let _ = self.stop.send(true);
-        self.beats.abort();
-    }
-}
-
-/// A lock this computer holds.
-pub struct HostLock {
-    store: SharedStore,
-    info: LockInfo,
+/// Carries out the machine's lock orders on the store and answers with the
+/// machine's event: the one place lock files are touched while hosting.
+/// `state` is what a heartbeat says (`WriteBeat` and `Release` only).
+pub async fn carry_out(
+    store: &SharedStore,
+    me: &Me,
     timing: Timing,
-    heartbeat: Mutex<Heartbeat>,
-    confirmed: Confirmed,
-}
-
-/// Proof that a lease was young enough to act on when this was made. Only
-/// [`HostLock::fresh`] makes one. It says nothing about later, so it is
-/// made just before the step it allows, which uses it up; from then on the
-/// heartbeat watches the lease, and ends it in time ([`Ended::Expired`]).
-#[must_use]
-pub struct Fresh<'a> {
-    lock: &'a HostLock,
-}
-
-impl Fresh<'_> {
-    pub fn lock(&self) -> &HostLock {
-        self.lock
-    }
-}
-
-/// What a heartbeat found.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Beat {
-    Held,
-    /// Someone took the lock over, so this computer must stop hosting at
-    /// once and must not upload. Happens only if this computer went quiet
-    /// for longer than `stale_after` (asleep, or offline).
-    Lost(LockInfo),
-    /// The lock could not be confirmed for [`Timing::expires_after`]: others
-    /// may take over soon, so this computer must stop serving, and must not
-    /// upload under this lock.
-    Expired,
-}
-
-impl HostLock {
-    pub fn info(&self) -> &LockInfo {
-        &self.info
-    }
-
-    pub fn generation(&self) -> Generation {
-        self.info.generation
-    }
-
-    pub fn store(&self) -> &SharedStore {
-        &self.store
-    }
-
-    /// Whether the lease is too old to act on; see [`Beat::Expired`].
-    pub fn expired(&self) -> bool {
-        self.confirmed.age() >= self.timing.expires_after()
-    }
-
-    /// Proof that the lease is young enough to act on, now; `None` if it
-    /// is not. See [`Fresh`].
-    pub fn fresh(&self) -> Option<Fresh<'_>> {
-        if self.expired() {
-            self.step("SelfFence");
+    order: baleya_lock::Order,
+    state: HostState,
+) -> Option<baleya_lock::Event> {
+    use baleya_lock::{Event, Order, Why};
+    let denied = |error: &anyhow::Error| {
+        matches!(
+            crate::remote::RemoteError::find(error),
+            Some(crate::remote::RemoteError::Denied(_))
+        )
+    };
+    Some(match order {
+        Order::ListLocks { why } => {
+            let found = match why {
+                Why::Take => newest(store, me, timing).await,
+                _ => newest_number(store).await,
+            };
+            match found {
+                Ok(newest) => Event::Locks { why, newest },
+                Err(error) => Event::LocksFailed {
+                    why,
+                    denied: denied(&error),
+                },
+            }
+        }
+        Order::CreateLock { lock } => match create(store, me, Generation::from(lock)).await {
+            Ok(true) => Event::LockCreated { lock },
+            Ok(false) => Event::LockExists { lock },
+            Err(error) => {
+                tracing::warn!("could not take lock {lock}: {error:#}");
+                Event::LockFailed { lock }
+            }
+        },
+        Order::WriteBeat { lock, sent, .. } => {
+            let beat = Heartbeat {
+                generation: Generation::from(lock),
+                state,
+            };
+            match write_heartbeat(store, &beat).await {
+                Ok(()) => Event::BeatWritten { lock, sent },
+                Err(error) => {
+                    tracing::warn!("could not refresh the host lock: {error:#}");
+                    Event::BeatFailed {
+                        lock,
+                        sent,
+                        denied: denied(&error),
+                    }
+                }
+            }
+        }
+        Order::Release { lock } => {
+            let beat = Heartbeat {
+                generation: Generation::from(lock),
+                state: HostState::Released,
+            };
+            match write_heartbeat(store, &beat).await {
+                Ok(()) => Event::Released,
+                Err(error) => {
+                    tracing::warn!("could not let go of the lock: {error:#}");
+                    Event::ReleaseFailed
+                }
+            }
+        }
+        Order::DeleteOlderLocks { lock } => {
+            delete_older(store, Generation::from(lock)).await;
             return None;
         }
-        Some(Fresh { lock: self })
-    }
+        _ => return None,
+    })
+}
 
-    /// Refreshes the heartbeat, after checking the lock is still ours.
-    async fn beat(&self) -> Result<Beat> {
-        if let Some(newer) = self.newer_lock().await? {
-            return Ok(Beat::Lost(newer));
-        }
-        self.write_heartbeat().await?;
-        Ok(Beat::Held)
-    }
-
-    /// Checks the lock is still ours, and the lease young enough to act
-    /// on, without writing.
-    /// A newer lock is reported first, since it says who took over.
-    pub async fn check(&self) -> Result<Beat> {
-        match self.newer_lock().await {
-            Ok(Some(newer)) => Ok(Beat::Lost(newer)),
-            // Looked at last, closest to whatever the caller does next.
-            Ok(None) if self.expired() => Ok(Beat::Expired),
-            Ok(None) => Ok(Beat::Held),
-            Err(_) if self.expired() => Ok(Beat::Expired),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Says what the host is doing, at once. To let go, use
-    /// [`HostLock::release`].
-    pub async fn set_state(&self, state: HostState) -> Result<()> {
-        let releasing = state == HostState::Released;
-        let sent = std::time::Instant::now();
-        self.heartbeat.lock().await.state = state;
-        self.write_heartbeat().await?;
-        if !releasing {
-            trace::step_at(
-                sent,
-                "Said",
-                &self.info.machine,
-                About::lock(self.info.generation),
-            );
-        }
-        Ok(())
-    }
-
-    fn step(&self, action: &'static str) {
-        trace::step(
-            action,
-            &self.info.machine,
-            About::lock(self.info.generation),
-        );
-    }
-
-    /// Lets go: anyone may host now. Does nothing if someone took over.
-    async fn release(&self) -> Result<Beat> {
-        if self.expired() {
-            self.step("SelfFence");
-            return Ok(Beat::Expired);
-        }
-        if let Some(newer) = self.newer_lock().await? {
-            self.step("ReleaseLost");
-            return Ok(Beat::Lost(newer));
-        }
-        self.step("Release");
-        self.set_state(HostState::Released).await?;
-        self.step("Released");
-        Ok(Beat::Held)
-    }
-
-    /// Beats every `beat_every` until the lock is lost, `stop` fires, or
-    /// OneDrive refuses (then it returns `Held`, which a [`Lease`] reports
-    /// as [`Ended::Failed`]). Network errors are retried; if they last past
-    /// [`Timing::expires_after`], the lease expires ([`Beat::Expired`])
-    /// before anyone else may take the lock.
-    async fn keep_alive(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) -> Beat {
-        let mut tick = tokio::time::interval(self.timing.beat_every);
-        tick.tick().await;
-        // Looks at the lease's age often, also while a heartbeat request
-        // hangs, so an expired lease is noticed within a second, even right
-        // after the computer wakes from sleep.
-        let mut watch = tokio::time::interval(self.timing.watch_every());
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {}
-                _ = watch.tick() => {
-                    if self.expired() {
-                        self.step("SelfFence");
-                        return Beat::Expired;
-                    }
-                    continue;
-                }
-                _ = stop.changed() => return Beat::Held,
-            }
-            let sent = Confirmed::stamp();
-            let beat = self.beat();
-            tokio::pin!(beat);
-            let about = About::lock(self.info.generation);
-            let step_sent = |action| trace::step_at(sent.0, action, &self.info.machine, about);
-            let result = loop {
-                tokio::select! {
-                    result = &mut beat => break result,
-                    _ = watch.tick() => {
-                        if self.expired() {
-                            step_sent("Beat");
-                            self.step("SelfFence");
-                            return Beat::Expired;
-                        }
-                    }
-                    _ = stop.changed() => {
-                        step_sent("Beat");
-                        self.step("BeatAbandoned");
-                        return Beat::Held;
-                    }
-                }
-            };
-            match &result {
-                Ok(Beat::Held) => {
-                    step_sent("Beat");
-                    self.step("BeatOk");
-                }
-                Ok(Beat::Lost(_)) => self.step("Lost"),
-                Ok(Beat::Expired) => {}
-                Err(_) => {
-                    step_sent("Beat");
-                    self.step("BeatDropped");
-                }
-            }
-            match result {
-                Ok(Beat::Held) => self.confirmed.set(sent),
-                Ok(other) => return other,
-                // Refused (signed out, or removed from the realm): beating
-                // again will not help. The lease ends as failed.
-                Err(error) if matches!(RemoteError::find(&error), Some(RemoteError::Denied(_))) => {
-                    tracing::warn!("the host lock can no longer be refreshed: {error:#}");
-                    return Beat::Held;
-                }
-                // Out of reach: keep trying. If it lasts past
-                // `expires_after`, the lease expires.
-                Err(error) => tracing::warn!("could not refresh the host lock: {error:#}"),
-            }
-        }
-    }
-
-    async fn write_heartbeat(&self) -> Result<()> {
-        let heartbeat = self.heartbeat.lock().await.clone();
-        self.store
-            .put(
-                &lock_path(HEARTBEATS, self.info.generation),
-                serde_json::to_vec_pretty(&heartbeat)?,
-            )
-            .await
-            .context("could not update the host lock")?;
-        Ok(())
-    }
-
-    /// A lock newer than ours, if someone took over.
-    async fn newer_lock(&self) -> Result<Option<LockInfo>> {
-        let locks = self.store.list(LOCKS).await?;
-        let Some((generation, entry)) = highest(&locks) else {
-            return Ok(None);
-        };
-        if generation <= self.info.generation {
-            return Ok(None);
-        }
-        // A newer lock file is proof enough that someone took over, even
-        // if it cannot be read.
-        Ok(Some(read_lock(&self.store, generation, &entry).await))
-    }
-
-    /// Deletes earlier locks and heartbeats, in the background.
-    fn clean_up_older(self: &Arc<Self>) {
-        let this = self.clone();
-        tokio::spawn(async move {
-            for folder in [LOCKS, HEARTBEATS] {
-                let Ok(items) = this.store.list(folder).await else {
-                    continue;
-                };
-                for item in items {
-                    if Generation::from_file_name(&item.name)
-                        .is_some_and(|g| g < this.info.generation)
-                    {
-                        let _ = this.store.delete(&format!("{folder}/{}", item.name)).await;
-                    }
-                }
-            }
-        });
-    }
+/// Who took the newest lock, if any.
+pub async fn newest_info(store: &SharedStore) -> Option<LockInfo> {
+    let locks = store.list(LOCKS).await.ok()?;
+    let (generation, entry) = highest(&locks)?;
+    Some(read_lock(store, generation, &entry).await)
 }
 
 /// Who holds the lock, and the highest lock number.
@@ -848,6 +466,10 @@ pub fn machine_id(dirs: &crate::paths::Dirs) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::realm::testing::LockDriver;
+    use crate::remote::RemoteError;
+    use baleya_lock::{News, Outcome};
+    use std::sync::Arc;
 
     #[test]
     fn machine_id_is_kept() {
@@ -938,6 +560,10 @@ mod tests {
         }
     }
 
+    fn driver(store: &SharedStore, machine: &str, timing: Timing) -> LockDriver {
+        LockDriver::new(store, &me(machine), timing)
+    }
+
     #[tokio::test]
     async fn the_host_is_who_the_store_says_not_who_the_lock_says() {
         let dir = tempfile::tempdir().unwrap();
@@ -948,9 +574,8 @@ mod tests {
             name: "Bob".into(),
             machine: "m1".into(),
         };
-        let Take::Taken(_lock) = take(&store, &liar, timing).await.unwrap() else {
-            panic!("the realm was free");
-        };
+        let mut host = LockDriver::new(&store, &liar, timing);
+        host.host().await.expect("the realm was free");
         let Holder::Host { lock, .. } = holder(&store, timing).await.unwrap() else {
             panic!("someone hosts");
         };
@@ -969,63 +594,53 @@ mod tests {
         };
         let attempts = (0..10).map(|i| {
             let store = store.clone();
-            tokio::spawn(async move { take(&store, &me(&format!("m{i}")), timing).await })
+            tokio::spawn(async move {
+                let machine = format!("m{i}");
+                let mut host = driver(&store, &machine, timing);
+                let took = host.host().await;
+                (machine, host, took)
+            })
         });
         let mut winners = Vec::new();
         for attempt in futures_util::future::join_all(attempts).await {
-            if let Take::Taken(lock) = attempt.unwrap().unwrap() {
-                winners.push(lock);
+            match attempt.unwrap() {
+                (machine, host, Ok(_)) => winners.push((machine, host)),
+                (_, _, Err(outcome)) => assert_eq!(outcome, Outcome::Held),
             }
         }
         assert_eq!(winners.len(), 1);
-        let first = winners.remove(0);
+        let (machine, mut first) = winners.remove(0);
+        // The winner keeps hosting meanwhile.
+        let first = tokio::spawn(async move { first.ended().await });
 
-        // Others are refused; the same computer takes its own lock back.
-        assert!(matches!(
-            take(&store, &me("other"), timing).await.unwrap(),
-            Take::Held { .. }
-        ));
-        let Take::Taken(again) = take(&store, &me(&first.info().machine), timing)
-            .await
-            .unwrap()
-        else {
-            panic!("a computer may take back its own lock");
-        };
-        assert_eq!(
-            first.check().await.unwrap(),
-            Beat::Lost(again.info().clone())
-        );
+        // Others are refused; the same computer takes its own lock back,
+        // and its old run learns it lost.
+        assert_eq!(driver(&store, "other", timing).host().await, Err(Outcome::Held));
+        let mut again = driver(&store, &machine, timing);
+        again.host().await.expect("a computer may take back its own lock");
+        assert_eq!(first.await.unwrap(), Outcome::Lost);
 
         // Released: anyone may host.
-        again.release().await.unwrap();
+        assert_eq!(again.stop().await, Outcome::Done);
         assert!(matches!(
             holder(&store, timing).await.unwrap(),
             Holder::Nobody { .. }
         ));
-        let Take::Taken(quiet) = take(&store, &me("quiet"), timing).await.unwrap() else {
-            panic!("a released realm is free");
-        };
+        let mut quiet = driver(&store, "quiet", timing);
+        quiet.host().await.expect("a released realm is free");
 
-        // While a lease lives, its heartbeat keeps the lock past
+        // While a host runs, its heartbeat keeps the lock past
         // `stale_after`.
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert!(matches!(
-            take(&store, &me("eager"), timing).await.unwrap(),
-            Take::Held { .. }
-        ));
+        quiet.run_for(Duration::from_millis(2500)).await;
+        assert_eq!(driver(&store, "eager", timing).host().await, Err(Outcome::Held));
 
-        // A host that goes quiet (its lease dropped, as after a crash)
-        // loses the lock, and learns so when it looks again.
-        let quiet_lock = quiet.shared();
-        drop(quiet);
+        // A host that goes quiet (as after a crash) loses the lock, and
+        // learns so when it looks again.
         tokio::time::sleep(Duration::from_millis(2500)).await;
-        let Take::Taken(eager) = take(&store, &me("eager"), timing).await.unwrap() else {
-            panic!("a quiet host's lock is free to take");
-        };
-        assert_eq!(
-            quiet_lock.check().await.unwrap(),
-            Beat::Lost(eager.info().clone())
-        );
+        let mut eager = driver(&store, "eager", timing);
+        eager.host().await.expect("a quiet host's lock is free to take");
+        assert_eq!(quiet.ended().await, Outcome::SetAside);
+        assert!(!quiet.told(News::BackInTouch));
     }
 
     #[tokio::test]
@@ -1037,15 +652,12 @@ mod tests {
             stale_after: Duration::from_secs(1),
             max_delay: Duration::from_millis(200),
         };
-        let Take::Taken(first) = take(&store, &me("first"), timing).await.unwrap() else {
-            panic!("the realm was free");
-        };
-        let first_lock = first.shared();
-        drop(first);
+        // The first host goes quiet once hosting.
+        let mut first = driver(&store, "first", timing);
+        let generation = first.host().await.expect("the realm was free");
 
         // Its heartbeat and lock file are damaged: the realm is still
         // hosted until it goes stale, and free after.
-        let generation = first_lock.generation();
         store
             .put(&lock_path(HEARTBEATS, generation), b"{not json".to_vec())
             .await
@@ -1056,18 +668,16 @@ mod tests {
             Holder::Host { .. }
         ));
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        let Take::Taken(second) = take(&store, &me("second"), timing).await.unwrap() else {
-            panic!("a damaged, stale lock must not block the realm");
-        };
+        let mut second = driver(&store, "second", timing);
+        let taken = second
+            .host()
+            .await
+            .expect("a damaged, stale lock must not block the realm");
 
         // A newer lock that cannot be read still means "you lost".
-        std::fs::write(
-            dir.path().join(lock_path(LOCKS, second.generation())),
-            b"{not json",
-        )
-        .unwrap();
-        assert!(matches!(first_lock.check().await.unwrap(), Beat::Lost(_)));
-        assert_eq!(second.release().await.unwrap(), Released::Released);
+        std::fs::write(dir.path().join(lock_path(LOCKS, taken)), b"{not json").unwrap();
+        assert_eq!(first.ended().await, Outcome::SetAside);
+        assert_eq!(second.stop().await, Outcome::Done);
     }
 
     #[tokio::test]
@@ -1079,23 +689,27 @@ mod tests {
             stale_after: Duration::from_secs(1),
             max_delay: Duration::from_millis(200),
         };
-        let Take::Taken(mut first) = take(&store, &me("m"), timing).await.unwrap() else {
-            panic!("the realm was free");
-        };
+        let mut first = driver(&store, "m", timing);
+        first.host().await.expect("the realm was free");
+        let first = tokio::spawn(async move {
+            let outcome = first.ended().await;
+            (first, outcome)
+        });
         // The same computer, restarted, takes its own lock back.
-        let Take::Taken(second) = take(&store, &me("m"), timing).await.unwrap() else {
-            panic!("a computer may take back its own lock");
+        let mut second = driver(&store, "m", timing);
+        let taken = second
+            .host()
+            .await
+            .expect("a computer may take back its own lock");
+        let (first, outcome) = first.await.unwrap();
+        assert_eq!(outcome, Outcome::Lost);
+        assert!(first.generation() < taken);
+        // The first run let go of nothing: the second still hosts.
+        let Holder::Host { lock, .. } = holder(&store, timing).await.unwrap() else {
+            panic!("the second run hosts");
         };
-        assert_eq!(first.ended().await, Ended::Lost(second.info().clone()));
-        assert_eq!(
-            first.release().await.unwrap(),
-            Released::Lost(second.info().clone())
-        );
-        assert!(matches!(
-            holder(&store, timing).await.unwrap(),
-            Holder::Host { .. }
-        ));
-        assert_eq!(second.release().await.unwrap(), Released::Released);
+        assert_eq!(lock.generation, taken);
+        assert_eq!(second.stop().await, Outcome::Done);
     }
 
     /// A store whose connection can be cut, like a laptop that loses its
@@ -1170,40 +784,32 @@ mod tests {
     };
 
     /// The fix for "two hosts at once": a host out of touch stops before
-    /// anyone else may take over, and then uploads only under a new lock.
+    /// anyone else may take over, and then saves only under a new lock.
     #[tokio::test]
     async fn a_host_out_of_touch_stops_before_anyone_may_take_over() {
         let dir = tempfile::tempdir().unwrap();
         let (a_store, cut) = cuttable(dir.path());
         let others: SharedStore = Arc::new(crate::realm::store::LocalStore::new(dir.path()));
-        let Take::Taken(mut lease) = take(&a_store, &me("a"), SHORT).await.unwrap() else {
-            panic!("the realm was free");
-        };
-        let expired_lock = lease.shared();
+        let mut a = driver(&a_store, "a", SHORT);
+        let expired = a.host().await.expect("the realm was free");
 
         cut.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(lease.ended().await, Ended::Expired);
+        a.server_stopped().await;
+        assert!(a.told(News::Expired));
         // It stopped while others still see it hosting: nobody could have
         // taken over yet.
-        assert!(matches!(
-            take(&others, &me("b"), SHORT).await.unwrap(),
-            Take::Held { .. }
-        ));
-        // Nothing more goes out under the expired lock.
-        assert_eq!(expired_lock.check().await.unwrap(), Beat::Expired);
-        assert!(lease.release().await.is_err());
+        assert_eq!(driver(&others, "b", SHORT).host().await, Err(Outcome::Held));
 
-        // Back in touch, and nobody took over: it takes the next lock.
+        // Back in touch, and nobody took over: it takes the next lock,
+        // saves, and lets go.
         cut.store(false, std::sync::atomic::Ordering::Relaxed);
-        let Take::Taken(again) = retake(&a_store, &me("a"), SHORT, expired_lock.generation())
-            .await
-            .unwrap()
-        else {
-            panic!("nobody else took a lock");
+        assert_eq!(a.ended().await, Outcome::Done);
+        assert!(a.told(News::BackInTouch));
+        assert_eq!(a.generation(), expired.next());
+        let Holder::Nobody { last: Some(last) } = holder(&others, SHORT).await.unwrap() else {
+            panic!("A let go");
         };
-        assert_eq!(again.generation(), expired_lock.generation().next());
-        assert_eq!(again.check().await.unwrap(), Beat::Held);
-        assert_eq!(again.release().await.unwrap(), Released::Released);
+        assert_eq!(last.generation, expired.next());
     }
 
     #[tokio::test]
@@ -1211,22 +817,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (a_store, cut) = cuttable(dir.path());
         let others: SharedStore = Arc::new(crate::realm::store::LocalStore::new(dir.path()));
-        let Take::Taken(mut lease) = take(&a_store, &me("a"), SHORT).await.unwrap() else {
-            panic!("the realm was free");
-        };
-        let expired = lease.generation();
+        let mut a = driver(&a_store, "a", SHORT);
+        let expired = a.host().await.expect("the realm was free");
         cut.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(lease.ended().await, Ended::Expired);
+        a.server_stopped().await;
         tokio::time::sleep(SHORT.stale_after).await;
-        let Take::Taken(b) = take(&others, &me("b"), SHORT).await.unwrap() else {
-            panic!("a quiet host's lock is free to take");
-        };
+        let mut b = driver(&others, "b", SHORT);
+        let taken = b.host().await.expect("a quiet host's lock is free to take");
 
+        // B's world must not be saved over: A sets its own copy aside.
         cut.store(false, std::sync::atomic::Ordering::Relaxed);
-        match retake(&a_store, &me("a"), SHORT, expired).await.unwrap() {
-            Take::Held { lock, .. } => assert_eq!(lock, *b.info()),
-            Take::Taken(_) => panic!("B's world must not be uploaded over"),
-        }
+        assert_eq!(a.ended().await, Outcome::SetAside);
+        assert_eq!(a.generation(), expired);
+        let Holder::Host { lock, .. } = holder(&others, SHORT).await.unwrap() else {
+            panic!("B hosts");
+        };
+        assert_eq!(lock.generation, taken);
     }
 
     /// Taking back its own live lock, after a crash, a computer waits until
@@ -1235,14 +841,15 @@ mod tests {
     async fn taking_back_a_live_lock_waits_for_old_uploads() {
         let dir = tempfile::tempdir().unwrap();
         let store: SharedStore = Arc::new(crate::realm::store::LocalStore::new(dir.path()));
-        let Take::Taken(first) = take(&store, &me("m"), SHORT).await.unwrap() else {
-            panic!("the realm was free");
-        };
+        let mut first = driver(&store, "m", SHORT);
+        first.host().await.expect("the realm was free");
+        // It crashes.
         drop(first);
         let started = std::time::Instant::now();
-        let Take::Taken(_again) = take(&store, &me("m"), SHORT).await.unwrap() else {
-            panic!("a computer may take back its own lock");
-        };
+        driver(&store, "m", SHORT)
+            .host()
+            .await
+            .expect("a computer may take back its own lock");
         assert!(started.elapsed() >= SHORT.settle());
     }
 }

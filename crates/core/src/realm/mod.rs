@@ -16,6 +16,8 @@ pub mod hostlock;
 pub mod region;
 pub mod snapshot;
 pub mod store;
+#[doc(hidden)]
+pub mod testing;
 pub mod trace;
 
 use crate::Launcher;
