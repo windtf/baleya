@@ -425,10 +425,25 @@ async fn refuse(
             let text = format!("§1\0127\0Baleya\0{message}\00\00");
             client.write_all(&legacy_kick(&text)).await?;
         }
-        Kind::Status => return answer_status(client, received, &message).await,
+        Kind::Status => answer_status(client, received, &message).await?,
     }
     client.flush().await?;
+    hang_up(client).await;
     Ok(())
+}
+
+/// Closes a connection so the other side reads everything sent first.
+/// Closing with the game's next packet unread would reset the connection,
+/// and Windows throws away unread data on a reset: the player would see
+/// "Connection reset" instead of the message. So say we are done, then read
+/// until the game hangs up, for at most a few seconds.
+async fn hang_up(client: &mut TcpStream) {
+    let _ = client.shutdown().await;
+    let mut sink = [0u8; 1024];
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while matches!(client.read(&mut sink).await, Ok(n) if n > 0) {}
+    })
+    .await;
 }
 
 /// Shows `message` as the server's description in the server list, then
@@ -633,6 +648,59 @@ mod tests {
         let mut got = vec![0u8; hello.len()];
         upstream.read_exact(&mut got).await.unwrap();
         assert_eq!(got, hello, "the handshake arrives as the game sent it");
+    }
+
+    /// A turned-away player must read why. The game sends its next packet
+    /// before the answer comes; if the proxy closed with that packet
+    /// unread, the system would reset the connection, and Windows throws
+    /// away the message with it.
+    #[tokio::test]
+    async fn a_turned_away_player_reads_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: SharedStore = Arc::new(crate::realm::store::LocalStore::new(dir.path()));
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let target = JoinTarget::default();
+        target.point(Destination::Realm {
+            name: "Island".into(),
+            store,
+        });
+        tokio::spawn(serve(proxy, target));
+
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        // A modern login handshake, then, a moment later, Login Start.
+        client
+            .write_all(&frame(
+                0x00,
+                &[
+                    0xFF, 0x05, 9, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't', 0x63,
+                    0xDD, 0x02,
+                ],
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut login = mc_string("Builder");
+        login.extend([0u8; 16]);
+        client.write_all(&frame(0x00, &login)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut answer = Vec::new();
+        client
+            .read_to_end(&mut answer)
+            .await
+            .expect("the proxy closes cleanly, without a reset");
+        assert!(String::from_utf8_lossy(&answer).contains("Nobody is hosting Island"));
+        // The proxy still reads what the game sends: no reset. (Linux keeps
+        // the message even after a reset, so look for the reset itself:
+        // writing to a reset connection fails.)
+        for _ in 0..3 {
+            client
+                .write_all(b"more")
+                .await
+                .expect("the proxy did not reset the connection");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     #[test]
