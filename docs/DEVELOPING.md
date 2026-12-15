@@ -170,8 +170,17 @@ byte for byte, that a chunk patch rebuilds the right file, that old
 Minecraft handshakes parse, that a snapshot moves a world between hosts.
 `cargo test` runs these in a few seconds.
 
-Other tests run the real thing: `crates/core/tests/` hosts a real server
-and takes the host lock on real OneDrive, and
-`.github/workflows/tunnel.yml` sends real Minecraft clients through a real
-Cloudflare tunnel. They are ignored by default; run them with
-`cargo test -p baleya-core --test <name> -- --ignored`.
+Other tests run the real thing. They are ignored by default; run them
+with `cargo test -p baleya-core --test <name> -- --ignored`.
+
+- `realm_host`: a realm moves between two computers with a real server.
+  In `a_players_build_survives_a_change_of_host`, a real headless
+  Minecraft client (mineflayer) joins the first host and places a gold
+  block; the second host starts from the realm alone, and the client
+  finds the block in the same place. It needs Node.js and, once,
+  `npm ci` in `tests/clients`. CI runs it on Linux and Windows
+  (`.github/workflows/realm.yml`).
+- `hostlock_live`: the host lock on real OneDrive (needs a signed-in
+  account in `BALEYA_HOME`).
+- `tunnel_live`, and `.github/workflows/tunnel.yml`: real Minecraft
+  clients, from 1.4.7 to 1.21.1, join through a real Cloudflare tunnel.

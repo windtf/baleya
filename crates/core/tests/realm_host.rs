@@ -4,6 +4,10 @@
 //! ```sh
 //! cargo test -p baleya-core --test realm_host -- --ignored --nocapture
 //! ```
+//!
+//! `a_players_build_survives_a_change_of_host` also plays the game with a
+//! real headless client (mineflayer), so it needs Node.js and, once,
+//! `npm ci` in `tests/clients`.
 
 use baleya_core::realm::host::{self, HostEvent, HostOptions, Start};
 use baleya_core::realm::hostlock::{Me, Timing};
@@ -138,6 +142,117 @@ async fn a_realm_moves_between_two_computers() {
     let ops = std::fs::read_to_string(hosting_b.dir().join("ops.json")).unwrap();
     assert!(ops.contains("Alex"));
     assert!(realm::local_dir(&b, &realm).is_some());
+    hosting_b.stop();
+    until(&mut events_b, |e| matches!(e, HostEvent::Ended(_))).await;
+}
+
+/// Runs the headless player in `tests/clients/realm.mjs` against a server
+/// on this computer, and returns what it printed. Panics if it failed.
+async fn player(port: u16, version: &str, args: &[&str]) -> String {
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/clients/realm.mjs");
+    let mut command = std::process::Command::new("node");
+    command
+        .arg(script)
+        .args(["127.0.0.1", &port.to_string(), version])
+        .args(args);
+    let output = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .unwrap()
+        .expect("Node.js runs the player; install it, and run `npm ci` in tests/clients");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    println!(
+        "player says:\n{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success() && stdout.contains("PASS"),
+        "the player failed"
+    );
+    stdout
+}
+
+/// What Baleya promises in one test: a friend builds on one computer, and
+/// the build is there when another computer hosts next. A real Minecraft
+/// client joins each server and plays.
+#[tokio::test]
+#[ignore = "downloads Java and Minecraft; needs Node.js"]
+async fn a_players_build_survives_a_change_of_host() {
+    let version = "1.21.1";
+    let remote = tempfile::tempdir().unwrap();
+    let realm = Realm::on_disk("Build realm", remote.path());
+    let home_a = tempfile::tempdir().unwrap();
+    let home_b = tempfile::tempdir().unwrap();
+    let a = Launcher::with_dirs(Dirs::new(home_a.path())).unwrap();
+    let b = Launcher::with_dirs(Dirs::new(home_b.path())).unwrap();
+
+    let config = instance::create(
+        &a,
+        NewServer {
+            name: "Build realm".into(),
+            game_version: version.into(),
+            loader: Loader::Vanilla,
+            loader_version: None,
+            memory_mb: 1024,
+            accept_eula: true,
+        },
+        &progress::silent(),
+    )
+    .await
+    .unwrap();
+    // A flat, creative world that lets an offline test player build
+    // anywhere. The settings travel with the realm.
+    std::fs::write(
+        config.dir(&a).join("server.properties"),
+        r"online-mode=false
+enforce-secure-profile=false
+gamemode=creative
+level-type=minecraft\:flat
+generate-structures=false
+spawn-protection=0
+spawn-monsters=false
+",
+    )
+    .unwrap();
+    host::publish(&a, &realm, &me("a"), &config.id, &progress::silent())
+        .await
+        .unwrap();
+
+    // On A, the player places a gold block.
+    let Start::Hosting(hosting_a, mut events_a) =
+        host::start(&a, &realm, &me("a"), options()).await.unwrap()
+    else {
+        panic!("the realm should be free");
+    };
+    let HostEvent::Ready { port } =
+        until(&mut events_a, |e| matches!(e, HostEvent::Ready { .. })).await
+    else {
+        unreachable!()
+    };
+    let built = player(port, version, &["build"]).await;
+    let at: Vec<&str> = built
+        .lines()
+        .find_map(|line| line.strip_prefix("PLACED "))
+        .expect("the player says where it built")
+        .split(' ')
+        .collect();
+    hosting_a.stop();
+    until(&mut events_a, |e| matches!(e, HostEvent::Ended(_))).await;
+
+    // On B, from the realm alone, the block is still there.
+    let Start::Hosting(hosting_b, mut events_b) =
+        host::start(&b, &realm, &me("b"), options()).await.unwrap()
+    else {
+        panic!("A released the realm");
+    };
+    let HostEvent::Ready { port } =
+        until(&mut events_b, |e| matches!(e, HostEvent::Ready { .. })).await
+    else {
+        unreachable!()
+    };
+    let mut check = vec!["check"];
+    check.extend(&at);
+    player(port, version, &check).await;
     hosting_b.stop();
     until(&mut events_b, |e| matches!(e, HostEvent::Ended(_))).await;
 }
