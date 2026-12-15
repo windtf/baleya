@@ -18,5 +18,5 @@ async fn main() {
     .await
     .expect("create a quick tunnel");
     println!("HOST https://{}", host.tunnel_host);
-    tokio::time::sleep(Duration::from_secs(240)).await;
+    tokio::time::sleep(Duration::from_secs(900)).await;
 }
