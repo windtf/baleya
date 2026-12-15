@@ -45,6 +45,10 @@ pub enum HostEvent {
     Ready { port: u16 },
     /// Friends can join through this tunnel.
     Tunnel(String),
+    /// The tunnel is down, for this reason; Baleya tries again.
+    TunnelDown(String),
+    /// The server stopped; the world is uploading.
+    Saving,
     /// A snapshot was uploaded; `bytes` were sent.
     Saved { files: usize, bytes: u64 },
     /// Saving failed; Baleya tries again later.
@@ -299,11 +303,6 @@ impl Session {
         };
         let _ = self.server.send(Some(server.clone()));
 
-        let mut tunnel: Option<tunnel::HostTunnel> = None;
-        let mut tunnel_tries = 0u32;
-        let mut tunnel_retry: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
-        // Set when the tunnel cannot be opened: hosting then ends.
-        let mut no_tunnel: Option<String> = None;
         let (tunnel_tx, mut tunnel_events) = mpsc::unbounded_channel::<tunnel::TunnelEvent>();
         let mut saves = 0u64;
         let (saved_tx, saved_rx) = watch::channel(0u64);
@@ -311,11 +310,9 @@ impl Session {
         tick.tick().await;
         let mut last_push = Instant::now();
         let mut state = LocalState::load(&self.dir);
-        let mut exited = false;
-        // No saving while the server starts: it writes the new world then.
-        let mut ready = false;
+        let mut phase = Phase::Starting;
 
-        let outcome: Result<Option<Beat>> = loop {
+        let ending = loop {
             tokio::select! {
                 event = console.recv() => match event {
                     Some(ServerEvent::Output(line)) => {
@@ -326,93 +323,80 @@ impl Session {
                         self.say(HostEvent::Console(line));
                     }
                     Some(ServerEvent::Ready) => {
-                        ready = true;
                         last_push = Instant::now();
-                        let port = network::port(&self.dir);
-                        self.say(HostEvent::Ready { port });
-                        if self.options.tunnel {
-                            // Running is published once the tunnel connects.
-                            self.status("Opening the tunnel for friends");
-                            tunnel_tries += 1;
-                            let events = tunnel_tx.clone();
-                            match tunnel::open(port, move |e| { let _ = events.send(e); }).await {
-                                Ok(opened) => tunnel = Some(opened),
-                                Err(error) => {
-                                    if tunnel_tries >= TUNNEL_TRIES {
-                                        no_tunnel = Some(format!("{error:#}"));
-                                        break Ok(None);
-                                    }
-                                    self.status(retrying(&format!("{error:#}")));
-                                    tunnel_retry = Some(Box::pin(tokio::time::sleep(TUNNEL_RETRY)));
-                                }
-                            }
-                        }
+                        self.say(HostEvent::Ready { port: network::port(&self.dir) });
                         // Without a tunnel the realm stays "starting" for
                         // others: nobody else could join it.
+                        let tunnel = if self.options.tunnel {
+                            self.status("Opening the tunnel for friends");
+                            match self.open_tunnel(0, &tunnel_tx).await {
+                                Ok(tunnel) => tunnel,
+                                Err(why) => break Ending::NoTunnel(why),
+                            }
+                        } else {
+                            Tunnel::Off
+                        };
+                        phase = Phase::Up(tunnel);
                     }
                     Some(ServerEvent::Exited(code)) => {
-                        exited = true;
-                        if code.is_some_and(|c| c != 0) {
-                            self.status(format!("The server stopped (exit code {})", code.unwrap_or_default()));
+                        if let Some(code) = code.filter(|c| *c != 0) {
+                            self.status(format!("The server stopped (exit code {code})"));
                         }
-                        break Ok(None);
+                        break Ending::Exited;
                     }
-                    None => { exited = true; break Ok(None); }
+                    None => break Ending::Exited,
                 },
                 changed = stop.changed() => {
-                    let stopping = changed.is_err() || *stop.borrow();
-                    if stopping {
-                        break Ok(None);
+                    if changed.is_err() || *stop.borrow() {
+                        break Ending::Stopped;
                     }
                 }
-                lost = &mut alive => break Ok(Some(lost.unwrap_or(Beat::Held))),
-                Some(event) = tunnel_events.recv() => match event {
-                    tunnel::TunnelEvent::Connected => {
-                        if let Some(host) = tunnel.as_ref().map(|t| t.tunnel_host.clone()) {
-                            tunnel_tries = 0;
+                lost = &mut alive => break match lost {
+                    Ok(Beat::Lost(by)) => Ending::Lost(by),
+                    _ => Ending::HeartbeatEnded,
+                },
+                Some(event) = tunnel_events.recv() => {
+                    let Phase::Up(tunnel) = &mut phase else { continue };
+                    let current = std::mem::replace(tunnel, Tunnel::Off);
+                    *tunnel = match (current, event) {
+                        (Tunnel::Opening { tunnel: opened, .. }, tunnel::TunnelEvent::Connected) => {
+                            let host = opened.tunnel_host.clone();
                             let _ = self.lock.set_state(HostState::Running { tunnel: host.clone() }).await;
                             self.say(HostEvent::Tunnel(host));
+                            Tunnel::Connected(opened)
                         }
-                    }
-                    tunnel::TunnelEvent::Failed(error) => {
-                        // Nobody can join until it is back.
-                        let _ = self.lock.set_state(HostState::Starting).await;
-                        if let Some(t) = tunnel.take() {
-                            t.close().await;
-                        }
-                        if tunnel_tries >= TUNNEL_TRIES {
-                            no_tunnel = Some(error);
-                            break Ok(None);
-                        }
-                        self.status(retrying(&error));
-                        tunnel_retry = Some(Box::pin(tokio::time::sleep(TUNNEL_RETRY)));
-                    }
-                },
-                _ = async { tunnel_retry.as_mut().expect("checked").await }, if tunnel_retry.is_some() => {
-                    tunnel_retry = None;
-                    tunnel_tries += 1;
-                    let port = network::port(&self.dir);
-                    let events = tunnel_tx.clone();
-                    match tunnel::open(port, move |e| { let _ = events.send(e); }).await {
-                        Ok(opened) => tunnel = Some(opened),
-                        Err(error) => {
-                            if tunnel_tries >= TUNNEL_TRIES {
-                                no_tunnel = Some(format!("{error:#}"));
-                                break Ok(None);
+                        (current, tunnel::TunnelEvent::Failed(error)) => {
+                            // Nobody can join until it is back.
+                            let _ = self.lock.set_state(HostState::Starting).await;
+                            let tries = current.tries();
+                            current.close().await;
+                            match self.retry_tunnel(tries, error) {
+                                Ok(waiting) => waiting,
+                                Err(why) => break Ending::NoTunnel(why),
                             }
-                            self.status(retrying(&format!("{error:#}")));
-                            tunnel_retry = Some(Box::pin(tokio::time::sleep(TUNNEL_RETRY)));
                         }
+                        (current, tunnel::TunnelEvent::Connected) => current,
+                    };
+                }
+                _ = phase.retry_due() => {
+                    if let Phase::Up(tunnel) = &mut phase {
+                        let tries = tunnel.tries();
+                        *tunnel = match self.open_tunnel(tries, &tunnel_tx).await {
+                            Ok(next) => next,
+                            Err(why) => break Ending::NoTunnel(why),
+                        };
                     }
                 }
                 _ = tick.tick() => {
-                    if ready
+                    // No saving while the server starts: it writes the new
+                    // world then.
+                    if matches!(phase, Phase::Up(_))
                         && last_push.elapsed() >= self.options.min_gap
                         && snapshot::changed_since(&self.dir, &state)
                     {
                         last_push = Instant::now();
                         match self.save_running(&server, &mut state, saved_rx.clone(), &mut console, &saved_tx, &mut saves).await {
-                            Ok(Some(lost)) => break Ok(Some(lost)),
+                            Ok(Some(by)) => break Ending::Lost(by),
                             Ok(None) => {}
                             Err(error) => self.say(HostEvent::SaveFailed(format!("{error:#}"))),
                         }
@@ -420,19 +404,19 @@ impl Session {
                 }
             }
         };
+        if let Phase::Up(tunnel) = phase {
+            tunnel.close().await;
+        }
 
-        if let Ok(Some(Beat::Lost(by))) = &outcome {
+        if let Ending::Lost(by) = ending {
             server.kill();
             server.wait().await;
-            if let Some(t) = tunnel.take() {
-                t.close().await;
-            }
             let _ = self.server.send(None);
-            return self.lost(Beat::Lost(by.clone()));
+            return self.lost(Beat::Lost(by));
         }
 
         // Stop the server, then upload with the lock held.
-        if !exited {
+        if !matches!(ending, Ending::Exited) {
             self.status("Stopping the server");
             let _ = server.stop().await;
             while let Some(event) = console.recv().await {
@@ -444,14 +428,15 @@ impl Session {
             }
         }
         let _ = self.server.send(None);
-        if let Some(t) = tunnel.take() {
-            t.close().await;
-        }
         let _ = self.lock.set_state(HostState::Saving).await;
+        self.say(HostEvent::Saving);
         self.status("Saving the world");
         let saved = self.save_stopped(&mut state).await;
         let _ = beat_stop.send(true);
-        if let Ok(Beat::Lost(by)) = alive.await {
+        // The heartbeat task is still running, unless it ended the loop.
+        if !matches!(ending, Ending::HeartbeatEnded)
+            && let Ok(Beat::Lost(by)) = alive.await
+        {
             return self.lost(Beat::Lost(by));
         }
         if let Err(error) = &saved {
@@ -465,7 +450,7 @@ impl Session {
         }
         let _ = snapshot::prune(&self.realm.store, 10).await;
         self.lock.release().await?;
-        if let Some(why) = no_tunnel {
+        if let Ending::NoTunnel(why) = ending {
             bail!(
                 "hosting stopped, because friends could not join: {}. \
                  Check your internet connection and try again.",
@@ -473,7 +458,40 @@ impl Session {
             );
         }
         self.status("Done");
-        outcome.map(|_| ())
+        Ok(())
+    }
+
+    /// Opens the tunnel, as try number `tries + 1` since it last worked.
+    /// `Err` says why, once every try has failed.
+    async fn open_tunnel(
+        &self,
+        tries: u32,
+        events: &mpsc::UnboundedSender<tunnel::TunnelEvent>,
+    ) -> Result<Tunnel, String> {
+        let tries = tries + 1;
+        let events = events.clone();
+        let port = network::port(&self.dir);
+        match tunnel::open(port, move |e| {
+            let _ = events.send(e);
+        })
+        .await
+        {
+            Ok(tunnel) => Ok(Tunnel::Opening { tunnel, tries }),
+            Err(error) => self.retry_tunnel(tries, format!("{error:#}")),
+        }
+    }
+
+    /// After a failed try: wait and try again, or give up after the last.
+    fn retry_tunnel(&self, tries: u32, error: String) -> Result<Tunnel, String> {
+        if tries >= TUNNEL_TRIES {
+            return Err(error);
+        }
+        self.status(retrying(&error));
+        self.say(HostEvent::TunnelDown(error));
+        Ok(Tunnel::Waiting {
+            tries,
+            retry: Box::pin(tokio::time::sleep(TUNNEL_RETRY)),
+        })
     }
 
     fn lost(&self, beat: Beat) -> Result<()> {
@@ -523,7 +541,7 @@ impl Session {
         console: &mut mpsc::UnboundedReceiver<ServerEvent>,
         saved_tx: &watch::Sender<u64>,
         saves: &mut u64,
-    ) -> Result<Option<Beat>> {
+    ) -> Result<Option<LockInfo>> {
         let before = *saved.borrow_and_update();
         server.send("save-off").await?;
         server.send("save-all flush").await?;
@@ -580,7 +598,7 @@ impl Session {
             }
             Err(error) => {
                 if let Ok(Beat::Lost(by)) = self.lock.check().await {
-                    return Ok(Some(Beat::Lost(by)));
+                    return Ok(Some(by));
                 }
                 Err(error)
             }
@@ -629,6 +647,74 @@ impl Session {
         }
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("could not save")))
     }
+}
+
+/// Where hosting is, while the server runs.
+enum Phase {
+    /// The server is starting. Nothing is saved yet: it writes the new
+    /// world now.
+    Starting,
+    /// The server accepts players; friends join through the tunnel.
+    Up(Tunnel),
+}
+
+impl Phase {
+    /// Finishes when a tunnel retry is due; never, if none is waiting.
+    async fn retry_due(&mut self) {
+        match self {
+            Phase::Up(Tunnel::Waiting { retry, .. }) => retry.await,
+            _ => std::future::pending().await,
+        }
+    }
+}
+
+/// The tunnel friends join through.
+enum Tunnel {
+    /// Hosting without a tunnel (tests and `--no-tunnel`).
+    Off,
+    /// Opened; Cloudflare has not confirmed it yet. `tries` counts the
+    /// attempts since the tunnel last worked.
+    Opening {
+        tunnel: tunnel::HostTunnel,
+        tries: u32,
+    },
+    /// Friends can join.
+    Connected(tunnel::HostTunnel),
+    /// Down; the next try starts when `retry` finishes.
+    Waiting {
+        tries: u32,
+        retry: std::pin::Pin<Box<tokio::time::Sleep>>,
+    },
+}
+
+impl Tunnel {
+    /// Failed attempts since the tunnel last worked.
+    fn tries(&self) -> u32 {
+        match self {
+            Tunnel::Opening { tries, .. } | Tunnel::Waiting { tries, .. } => *tries,
+            Tunnel::Off | Tunnel::Connected(_) => 0,
+        }
+    }
+
+    async fn close(self) {
+        if let Tunnel::Opening { tunnel, .. } | Tunnel::Connected(tunnel) = self {
+            tunnel.close().await;
+        }
+    }
+}
+
+/// Why hosting ended.
+enum Ending {
+    /// Asked to stop.
+    Stopped,
+    /// The server exited by itself.
+    Exited,
+    /// Someone took the lock over; nothing may be uploaded.
+    Lost(LockInfo),
+    /// The heartbeat task ended without losing the lock (it failed).
+    HeartbeatEnded,
+    /// Every try at the tunnel failed, for this reason.
+    NoTunnel(String),
 }
 
 /// The line shown while the tunnel is down and another try is coming.

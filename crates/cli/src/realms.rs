@@ -237,6 +237,8 @@ pub async fn realm(launcher: &Launcher, action: RealmAction) -> Result<()> {
                                 eprintln!(">> saved ({files} files, {} KB sent)", bytes / 1000)
                             }
                             HostEvent::SaveFailed(error) => eprintln!(">> could not save: {error}"),
+                            // Their status lines say the same.
+                            HostEvent::TunnelDown(_) | HostEvent::Saving => {}
                             HostEvent::Lost(by) => eprintln!(">> {} took over hosting", by.name),
                             HostEvent::Ended(result) => {
                                 // Exit at once: the console reader blocks on

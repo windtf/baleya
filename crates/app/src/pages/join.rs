@@ -1,6 +1,7 @@
 //! The Join a realm dialog: paste the code a friend sent to add their realm.
 
 use crate::state::AppState;
+use crate::widgets::Submit;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -12,8 +13,7 @@ use gpui_kit::*;
 pub struct JoinForm {
     state: Entity<AppState>,
     code: Entity<InputState>,
-    busy: bool,
-    error: Option<SharedString>,
+    submit: Submit,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -28,27 +28,25 @@ impl JoinForm {
         Self {
             state,
             code,
-            busy: false,
-            error: None,
+            submit: Submit::Idle,
             _subscriptions: vec![on_enter],
         }
     }
 
     fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.code.read(cx).value().trim().to_string();
-        if text.is_empty() || self.busy {
+        if text.is_empty() || self.submit.is_busy() {
             return;
         }
         let code = match text.parse::<baleya_core::realm::RealmCode>() {
             Ok(code) => code,
             Err(error) => {
-                self.error = Some(crate::format::sentence(&error.to_string()).into());
+                self.submit = Submit::Failed(crate::format::sentence(&error.to_string()).into());
                 cx.notify();
                 return;
             }
         };
-        self.busy = true;
-        self.error = None;
+        self.submit = Submit::Busy;
         cx.notify();
         let this = cx.entity().downgrade();
         let window_handle = window.window_handle();
@@ -56,8 +54,7 @@ impl JoinForm {
             s.join_realm(code, cx, move |error, cx| {
                 let joined = error.is_none();
                 let _ = this.update(cx, |this, cx| {
-                    this.busy = false;
-                    this.error = error;
+                    this.submit = Submit::done(error);
                     cx.notify();
                 });
                 if joined {
@@ -78,7 +75,7 @@ impl Render for JoinForm {
                  their realm joins your list on every computer you sign in on.",
             ))
             .child(Input::new(&self.code))
-            .when_some(self.error.clone(), |this, error| {
+            .when_some(self.submit.error(), |this, error| {
                 this.child(div().text_sm().text_color(theme.danger).child(error))
             })
             .child(
@@ -94,8 +91,12 @@ impl Render for JoinForm {
                         Button::new("join-submit")
                             .primary()
                             .icon(Icon::new(Lucide::Users))
-                            .label(if self.busy { "Joining…" } else { "Join" })
-                            .disabled(self.busy)
+                            .label(if self.submit.is_busy() {
+                                "Joining…"
+                            } else {
+                                "Join"
+                            })
+                            .disabled(self.submit.is_busy())
                             .on_click(cx.listener(|this, _, window, cx| this.join(window, cx))),
                     ),
             )

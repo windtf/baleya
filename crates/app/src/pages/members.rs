@@ -2,6 +2,7 @@
 
 use crate::runtime;
 use crate::state::AppState;
+use crate::widgets::Submit;
 use baleya_core::realm::{self, Members, Realm};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -18,8 +19,7 @@ pub struct MembersForm {
     realm: Realm,
     email: Entity<InputState>,
     members: Option<Members>,
-    busy: bool,
-    error: Option<SharedString>,
+    submit: Submit,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -44,8 +44,7 @@ impl MembersForm {
             realm,
             email,
             members: None,
-            busy: false,
-            error: None,
+            submit: Submit::Idle,
             _subscriptions: vec![on_enter],
         };
         this.reload(cx);
@@ -63,20 +62,16 @@ impl MembersForm {
             Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
         >,
     ) {
-        if self.busy {
+        if self.submit.is_busy() {
             return;
         }
-        self.busy = true;
-        self.error = None;
+        self.submit = Submit::Busy;
         cx.notify();
         let done = runtime::run(change(self.drive.clone(), self.realm.clone()));
         cx.spawn(async move |this, cx| {
             let result = done.await;
             let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                if let Err(error) = result {
-                    this.error = Some(format!("{error:#}").into());
-                }
+                this.submit = Submit::done(result.err().map(|e| format!("{e:#}").into()));
                 this.reload(cx);
             });
         })
@@ -91,7 +86,7 @@ impl MembersForm {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(members) => this.members = Some(members),
-                    Err(error) => this.error = Some(format!("{error:#}").into()),
+                    Err(error) => this.submit = Submit::Failed(format!("{error:#}").into()),
                 }
                 cx.notify();
             });
@@ -113,7 +108,7 @@ impl MembersForm {
 impl Render for MembersForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let busy = self.busy;
+        let busy = self.submit.is_busy();
         let code = realm::RealmCode::of(&self.realm)
             .ok()
             .map(|code| code.to_string());
@@ -244,7 +239,7 @@ impl Render for MembersForm {
                             .on_click(cx.listener(|this, _, _, cx| this.invite(cx))),
                     ),
             )
-            .when_some(self.error.clone(), |this, error| {
+            .when_some(self.submit.error(), |this, error| {
                 this.child(div().text_sm().text_color(theme.danger).child(error))
             })
             .child(list)

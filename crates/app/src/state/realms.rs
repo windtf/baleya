@@ -168,7 +168,7 @@ impl AppState {
     }
 
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
-        if self.sessions.values().any(|s| s.status.is_live()) {
+        if self.sessions.values().any(|s| s.live().is_some()) {
             self.notify_error("Stop your servers before signing out");
             cx.notify();
             return;
@@ -276,12 +276,11 @@ impl AppState {
 
     pub fn realm_status(&self, view: &RealmView) -> RealmStatus {
         if let Some(id) = &view.local
-            && let Some(session) = self.sessions.get(id)
-            && session.status.is_live()
+            && let Some(live) = self.sessions.get(id).and_then(Session::live)
         {
-            return match session.status {
-                RunStatus::Starting | RunStatus::Opening => RealmStatus::YouStarting,
-                _ => RealmStatus::You,
+            return match live.stage {
+                Stage::Starting | Stage::Opening => RealmStatus::YouStarting,
+                Stage::Running | Stage::Stopping | Stage::Saving => RealmStatus::You,
             };
         }
         match &view.holder {
@@ -312,8 +311,7 @@ impl AppState {
             .local
             .as_ref()
             .and_then(|id| self.sessions.get(id))
-            .filter(|s| s.status.is_live())
-            .and_then(|s| s.port());
+            .and_then(Session::port);
         match hosting_here {
             Some(port) => self.join_target.point(Destination::Local(port)),
             None => self.join_target.point(Destination::Realm {
@@ -404,11 +402,7 @@ impl AppState {
             view.local = Some(id.clone());
         }
         let session = self.sessions.entry(id.clone()).or_insert_with(Session::new);
-        session.status = RunStatus::Starting;
-        session.players.clear();
-        session.started_at = Some(Instant::now());
-        session.tunnel = TunnelState::Opening;
-        session.runner = Runner::Realm(hosting);
+        session.start(Runner::Realm(hosting), TunnelState::Opening);
         session.lines.push_back("Getting the realm ready…".into());
         self.reload_servers(cx);
         cx.notify();
@@ -449,53 +443,55 @@ impl AppState {
                 session.lines.pop_front();
             }
         };
+        let Some(live) = session.live_mut() else {
+            return;
+        };
         match event {
             HostEvent::Console(text) => {
                 match stats::player_event(&text) {
                     Some(PlayerEvent::Joined(name)) => {
-                        session.players.insert(name);
+                        live.players.insert(name);
                     }
                     Some(PlayerEvent::Left(name)) => {
-                        session.players.remove(&name);
+                        live.players.remove(&name);
                     }
                     None => {}
                 }
                 line(session, text);
             }
-            HostEvent::Status(text) => {
-                if text.starts_with("The tunnel for friends is down") {
-                    session.tunnel = TunnelState::Failed(text.clone().into());
-                    if session.status == RunStatus::Running {
-                        session.status = RunStatus::Opening;
-                    }
-                }
-                if text == "Saving the world" {
-                    session.status = RunStatus::Saving;
-                    session.tunnel = TunnelState::Off;
-                }
-                line(session, format!("» {text}"));
-            }
+            HostEvent::Status(text) => line(session, format!("» {text}")),
             HostEvent::Progress(progress) => {
                 if let Some(fraction) = progress.fraction {
-                    session.progress = Some((progress.message.into(), fraction));
+                    live.progress = Some((progress.message.into(), fraction));
                 }
             }
             HostEvent::Ready { port } => {
                 // Running only once friends can join too.
-                session.status = RunStatus::Opening;
-                session.port = Some(port);
-                session.progress = None;
+                live.stage = Stage::Opening;
+                live.port = Some(port);
+                live.progress = None;
                 // You play your own realm straight, without Cloudflare.
                 self.join_target.point(Destination::Local(port));
                 self.playing = Some(key.to_string());
                 self.reload_servers(cx);
             }
             HostEvent::Tunnel(host) => {
-                session.status = RunStatus::Running;
-                session.tunnel = TunnelState::Ready(host.into());
+                live.stage = Stage::Running;
+                live.tunnel = TunnelState::Ready(host.into());
+            }
+            HostEvent::TunnelDown(error) => {
+                live.tunnel = TunnelState::Failed(error.into());
+                if live.stage == Stage::Running {
+                    live.stage = Stage::Opening;
+                }
+            }
+            HostEvent::Saving => {
+                live.stage = Stage::Saving;
+                live.tunnel = TunnelState::Off;
+                live.players.clear();
             }
             HostEvent::Saved { bytes, .. } => {
-                session.progress = None;
+                live.progress = None;
                 if bytes > 0 {
                     line(
                         session,
@@ -504,27 +500,20 @@ impl AppState {
                 }
             }
             HostEvent::SaveFailed(error) => {
-                session.progress = None;
+                live.progress = None;
                 line(session, format!("» Could not save to OneDrive: {error}"));
             }
-            HostEvent::Lost(by) => {
-                line(
-                    session,
-                    format!(
-                        "» {} took over hosting while this computer was away",
-                        by.name
-                    ),
-                );
-            }
+            HostEvent::Lost(by) => line(
+                session,
+                format!(
+                    "» {} took over hosting while this computer was away",
+                    by.name
+                ),
+            ),
             HostEvent::Ended(result) => {
                 // Hosting can end in an error (no tunnel, a failed upload)
                 // while the server itself stopped cleanly: that is no crash.
-                session.status = RunStatus::Stopped;
-                session.finish();
-                session.players.clear();
-                session.started_at = None;
-                session.tunnel = TunnelState::Off;
-                session.progress = None;
+                session.end(false);
                 match result {
                     Ok(()) => line(
                         session,

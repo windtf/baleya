@@ -3,7 +3,7 @@
 
 use crate::appearance::Appearance;
 use crate::pages::{discover::DiscoverPage, server::ServerPage};
-use crate::state::{AppState, Page, RunStatus, UpdateState};
+use crate::state::{AppState, JobState, Page, RunStatus, UpdateState};
 use crate::widgets;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -415,7 +415,7 @@ impl Workspace {
                                     .truncate()
                                     .child(job.title.clone()),
                             )
-                            .when(job.error.is_some(), |this| {
+                            .when(matches!(job.state, JobState::Failed(_)), |this| {
                                 this.child(
                                     Button::new(SharedString::from(format!("dismiss-{id}")))
                                         .ghost()
@@ -427,25 +427,25 @@ impl Workspace {
                                 )
                             }),
                     )
-                    .map(|this| match &job.error {
-                        Some(error) => this.child(
+                    .map(|this| match &job.state {
+                        JobState::Failed(error) => this.child(
                             div()
                                 .text_xs()
                                 .text_color(theme.danger)
                                 .line_clamp(3)
                                 .child(error.clone()),
                         ),
-                        None => this
+                        JobState::Running(progress) => this
                             .child(
                                 Progress::new(SharedString::from(format!("job-{id}")))
-                                    .value(job.progress.fraction.map_or(0.0, |f| f * 100.0)),
+                                    .value(progress.fraction.map_or(0.0, |f| f * 100.0)),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .truncate()
-                                    .child(job.progress.message.clone()),
+                                    .child(progress.message.clone()),
                             ),
                     })
             }))

@@ -223,3 +223,31 @@ pub fn logo(size: gpui_kit::Pixels, cx: &gpui_kit::App) -> gpui_kit::Div {
             gpui_kit::rgb(crate::assets::LOGO_TEAL).into(),
         ))
 }
+
+/// Where a dialog's last action is: none running, one under way, or one
+/// that failed. A dialog is never busy and failed at once.
+#[derive(Clone, Default)]
+pub enum Submit {
+    #[default]
+    Idle,
+    Busy,
+    Failed(SharedString),
+}
+
+impl Submit {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Submit::Busy)
+    }
+
+    pub fn error(&self) -> Option<SharedString> {
+        match self {
+            Submit::Failed(error) => Some(error.clone()),
+            Submit::Idle | Submit::Busy => None,
+        }
+    }
+
+    /// Ends the action, failed or not.
+    pub fn done(error: Option<SharedString>) -> Self {
+        error.map_or(Submit::Idle, Submit::Failed)
+    }
+}

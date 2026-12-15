@@ -143,7 +143,7 @@ fn realm_card(
         .local
         .as_ref()
         .and_then(|id| s.sessions.get(id))
-        .and_then(|session| session.progress.clone());
+        .and_then(|session| session.live()?.progress.clone());
     let run_status = view
         .local
         .as_ref()

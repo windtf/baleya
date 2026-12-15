@@ -141,8 +141,16 @@ crates/app    baleya: the GPUI desktop app
   - `HostState::Running` carries its tunnel, so no heartbeat can say a
     realm is running when nobody could join it.
   - `realm::RealmCode` is parsed once, where it is pasted.
-  - In the app, a server's `Runner` is either a local server or a hosted
-    realm, never both.
+  - `host::run` is a small state machine. The server is starting or up;
+    once up, its tunnel is off, opening, connected, or waiting to retry,
+    and each state holds only what it needs (a retry timer exists only
+    while waiting). The loop ends for one named reason, and that reason
+    alone decides whether to save, hand back, or bail.
+  - In the app, a server is stopped (and maybe crashed) or live. Only a
+    live server has a stage, a start time, players and a `Runner`, and a
+    `Runner` is a local server or a hosted realm, never both.
+  - A job is running with progress or failed with a message, and a dialog
+    is idle, busy, or failed, so no screen can show both.
 - `handshake`: reads the first packet of every Minecraft protocol: 1.7 and
   later, 1.3 to 1.6, 1.2.5 and the old server-list pings.
 - `stats`: CPU and memory of the server process, via

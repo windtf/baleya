@@ -1155,15 +1155,13 @@ impl ServerPage {
     fn info_strip(&self, status: RunStatus, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let state = self.state.read(cx);
-        let session = state.sessions.get(&self.id);
+        let run = state.sessions.get(&self.id).and_then(|s| s.live());
         let memory_mb = state.server(&self.id).map_or(0, |c| c.memory_mb);
-        let players = session.map_or(0, |s| s.players.len());
-        let names = session
-            .map(|s| s.players.iter().cloned().collect::<Vec<_>>().join(", "))
+        let players = run.map_or(0, |r| r.players.len());
+        let names = run
+            .map(|r| r.players.iter().cloned().collect::<Vec<_>>().join(", "))
             .unwrap_or_default();
-        let uptime = session
-            .and_then(|s| s.started_at)
-            .map_or("—".to_string(), |t| format::duration(t.elapsed()));
+        let uptime = run.map_or("—".to_string(), |r| format::duration(r.since.elapsed()));
 
         let live = status.is_live();
         let stats = live.then(|| {
