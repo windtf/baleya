@@ -2,8 +2,10 @@ name: Realm (live)
 
 # Hosts a realm on one computer, plays it with a real headless Minecraft
 # client, and hosts it again on a second computer: the build must still be
-# there. Uses a real server; the realm lives in a folder, so no account is
-# needed.
+# there. One test plays straight on the server; the other joins the way
+# friends do, through the join proxy and real Cloudflare tunnels, and must
+# follow the realm to its new host. Uses real servers; the realm lives in a
+# folder, so no account is needed.
 on:
   push:
     # Only main: on branches, run it by hand when needed.
@@ -12,6 +14,7 @@ on:
       - crates/core/src/realm/**
       - crates/core/src/server/**
       - crates/core/src/http.rs
+      - crates/core/src/net/**
       - crates/core/tests/realm_host.rs
       - tests/clients/**
       - .github/workflows/realm.yml

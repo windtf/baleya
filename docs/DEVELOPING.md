@@ -177,8 +177,14 @@ with `cargo test -p baleya-core --test <name> -- --ignored`.
   In `a_players_build_survives_a_change_of_host`, a real headless
   Minecraft client (mineflayer) joins the first host and places a gold
   block; the second host starts from the realm alone, and the client
-  finds the block in the same place. It needs Node.js and, once,
-  `npm ci` in `tests/clients`. CI runs it on Linux and Windows
+  finds the block in the same place.
+  `a_friend_follows_the_realm_through_the_tunnel` makes the whole trip a
+  friend makes: the client joins through the join proxy, which reads the
+  realm's lock and goes through the host's real Cloudflare tunnel. It
+  builds on one host and finds the build on the next, at the same
+  address, and is told when nobody hosts. These need Node.js and, once,
+  `npm ci` in `tests/clients`; the tunnel test also needs Cloudflare's
+  port 7844. CI runs them on Linux and Windows
   (`.github/workflows/realm.yml`).
 - `hostlock_live`: the host lock on real OneDrive (needs a signed-in
   account in `BALEYA_HOME`).

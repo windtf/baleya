@@ -1,10 +1,12 @@
-// A real headless player for the realm test (crates/core/tests/realm_play.rs).
+// A real headless player for the realm tests (crates/core/tests/realm_host.rs).
 // On a creative, flat world without spawn protection:
 //
 //   node realm.mjs <host> <port> <version> build
 //     joins, places a gold block next to itself, prints "PLACED x y z".
 //   node realm.mjs <host> <port> <version> check <x> <y> <z>
 //     joins and checks the block at x y z is gold.
+//   node realm.mjs <host> <port> <version> kicked <words...>
+//     expects to be turned away with a message that contains the words.
 //
 // Prints PASS and exits 0 only if all of it worked.
 import mineflayer from 'mineflayer';
@@ -14,17 +16,30 @@ import vec3 from 'vec3';
 const [host, portText, version, mode, ...at] = process.argv.slice(2);
 const port = Number(portText);
 
+let passed = false;
 function fail(why) {
+  if (passed) return;
   console.error(`FAIL: ${why}`);
   process.exit(1);
 }
 setTimeout(() => fail('took longer than 120 seconds'), 120_000).unref();
 
 const bot = mineflayer.createBot({ host, port, version, username: 'Builder', auth: 'offline' });
-bot.on('kicked', (reason) => fail(`kicked: ${typeof reason === 'string' ? reason : JSON.stringify(reason)}`));
+bot.on('kicked', (reason) => {
+  const text = typeof reason === 'string' ? reason : JSON.stringify(reason);
+  if (mode === 'kicked' && text.includes(at.join(' '))) {
+    passed = true;
+    console.log(`KICKED: ${text}`);
+    console.log('PASS');
+    setTimeout(() => process.exit(0), 100);
+  } else {
+    fail(`kicked: ${text}`);
+  }
+});
 bot.on('error', (e) => fail(`error: ${e.message}`));
 
 function done(message) {
+  passed = true;
   console.log(message);
   console.log('PASS');
   bot.quit();
@@ -53,6 +68,8 @@ bot.once('spawn', async () => {
       }
       if (bot.blockAt(target)?.name !== 'gold_block') fail('the server did not keep the block');
       done(`PLACED ${target.x} ${target.y} ${target.z}`);
+    } else if (mode === 'kicked') {
+      fail('joined, but expected to be turned away');
     } else if (mode === 'check') {
       const target = vec3(Number(at[0]), Number(at[1]), Number(at[2]));
       const block = bot.blockAt(target);
