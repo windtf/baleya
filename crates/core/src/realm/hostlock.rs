@@ -17,7 +17,7 @@
 //! been refreshed for two minutes. Age is measured on OneDrive's clock, not
 //! the players' computers' clocks.
 
-use crate::ids::{AccountId, Generation};
+use crate::ids::{AccountId, Generation, TunnelHost};
 use crate::realm::store::{Entry, SharedStore};
 use crate::remote::RemoteError;
 use anyhow::{Context, Result};
@@ -77,7 +77,7 @@ pub enum HostState {
     /// tunnel.
     Starting,
     /// Friends join through `tunnel`.
-    Running { tunnel: String },
+    Running { tunnel: TunnelHost },
     /// Stopped; uploading the world before letting go.
     Saving,
     /// Done; anyone may host now.
@@ -94,7 +94,9 @@ pub struct Heartbeat {
 
 /// A heartbeat as stored, the same since Baleya 0.2.0. Its four fields
 /// allow mixes that mean nothing ("running" with no tunnel, "released" yet
-/// running); reading one turns it into the closest [`HostState`].
+/// running, a tunnel that is not a quick tunnel); reading one turns it into
+/// the closest [`HostState`]. A host that names no usable tunnel cannot be
+/// joined yet, so it reads as starting.
 #[derive(Serialize, Deserialize)]
 struct WireHeartbeat {
     generation: Generation,
@@ -115,7 +117,7 @@ impl From<Heartbeat> for WireHeartbeat {
     fn from(beat: Heartbeat) -> Self {
         let (state, tunnel, released) = match beat.state {
             HostState::Starting => (WireState::Starting, None, false),
-            HostState::Running { tunnel } => (WireState::Running, Some(tunnel), false),
+            HostState::Running { tunnel } => (WireState::Running, Some(tunnel.to_string()), false),
             HostState::Saving => (WireState::Saving, None, false),
             HostState::Released => (WireState::Saving, None, true),
         };
@@ -132,7 +134,13 @@ impl From<WireHeartbeat> for Heartbeat {
     fn from(wire: WireHeartbeat) -> Self {
         let state = match (wire.released, wire.state, wire.tunnel) {
             (true, ..) => HostState::Released,
-            (false, WireState::Running, Some(tunnel)) => HostState::Running { tunnel },
+            (false, WireState::Running, Some(tunnel)) => match TunnelHost::parse(&tunnel) {
+                Some(tunnel) => HostState::Running { tunnel },
+                None => {
+                    tracing::warn!("a heartbeat names {tunnel:?}, which is not a quick tunnel");
+                    HostState::Starting
+                }
+            },
             (false, WireState::Saving, _) => HostState::Saving,
             (false, _, _) => HostState::Starting,
         };
@@ -591,7 +599,7 @@ mod tests {
         assert_eq!(
             read(running),
             HostState::Running {
-                tunnel: "a.trycloudflare.com".into()
+                tunnel: TunnelHost::parse("a").unwrap()
             }
         );
         let beat = Heartbeat {
@@ -604,6 +612,10 @@ mod tests {
         assert_eq!(read(no_tunnel), HostState::Starting);
         let let_go = r#"{"generation":3,"state":"running","tunnel":null,"released":true}"#;
         assert_eq!(read(let_go), HostState::Released);
+        // A tunnel that is not a quick tunnel is never joined.
+        let elsewhere =
+            r#"{"generation":3,"state":"running","tunnel":"evil.example.com","released":false}"#;
+        assert_eq!(read(elsewhere), HostState::Starting);
     }
 
     fn me(machine: &str) -> Me {

@@ -12,6 +12,7 @@
 //! lock still held (players see "saving"), and then the lock is released.
 
 use crate::Launcher;
+use crate::ids::TunnelHost;
 use crate::progress::{Progress, Reporter};
 use crate::realm::hostlock::{
     self, Ended, HostLock, HostState, Lease, LockInfo, Me, Released, Take, Timing,
@@ -48,7 +49,7 @@ pub enum HostEvent {
     /// can join too.
     Ready { port: u16 },
     /// Friends can join through this tunnel.
-    Tunnel(String),
+    Tunnel(TunnelHost),
     /// The tunnel is down, for this reason; Baleya tries again.
     TunnelDown(String),
     /// The server stopped; the world is uploading.

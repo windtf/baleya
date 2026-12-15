@@ -17,6 +17,7 @@
 //! Minecraft itself, as the kick message when joining or as the server's
 //! description in the server list.
 
+pub use crate::ids::TunnelHost;
 use crate::net::handshake::{self, Kind, Parsed};
 use crate::realm::hostlock::{self, Holder, HostState, Timing};
 use crate::realm::store::SharedStore;
@@ -29,8 +30,6 @@ use tokio::net::{TcpListener, TcpStream};
 /// The port friends join on: `localhost:35565`. Not Minecraft's usual 25565,
 /// so it is never mistaken for, or blocked by, a real server.
 pub const PROXY_PORT: u16 = 35565;
-/// Where quick tunnels live.
-pub const TUNNEL_SUFFIX: &str = ".trycloudflare.com";
 
 /// Where the proxy leads.
 #[derive(Clone, Default)]
@@ -38,8 +37,8 @@ pub enum Destination {
     /// Nowhere yet.
     #[default]
     Nothing,
-    /// A Cloudflare tunnel host, such as `big-red-fox.trycloudflare.com`.
-    Tunnel(String),
+    /// A Cloudflare tunnel, such as `big-red-fox.trycloudflare.com`.
+    Tunnel(TunnelHost),
     /// A server on this computer (a realm you host): no Cloudflare.
     Local(u16),
     /// A realm: whoever hosts it now, read from its lock on each join.
@@ -66,7 +65,7 @@ impl JoinTarget {
     /// Points the proxy at a share code (or a pasted tunnel link). Returns
     /// false, and changes nothing, when it is not one.
     pub fn set(&self, code: &str) -> bool {
-        match tunnel_host(code) {
+        match TunnelHost::parse(code) {
             Some(host) => {
                 self.point(Destination::Tunnel(host));
                 true
@@ -87,8 +86,8 @@ impl JoinTarget {
         self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// The tunnel host, when it points at one directly.
-    pub fn get(&self) -> Option<String> {
+    /// The tunnel, when it points at one directly.
+    pub fn get(&self) -> Option<TunnelHost> {
         match self.destination() {
             Destination::Tunnel(host) => Some(host),
             _ => None,
@@ -98,30 +97,6 @@ impl JoinTarget {
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// The share code for a tunnel host: `big-red-fox` for
-/// `big-red-fox.trycloudflare.com`.
-pub fn share_code(tunnel_host: &str) -> String {
-    let host = tunnel_host.trim_start_matches("https://");
-    host.strip_suffix(TUNNEL_SUFFIX).unwrap_or(host).to_string()
-}
-
-/// The tunnel host for a share code. Also accepts the whole host, or a
-/// pasted `https://code.trycloudflare.com` link.
-pub fn tunnel_host(code: &str) -> Option<String> {
-    let code = code
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .to_ascii_lowercase();
-    let name = code.strip_suffix(TUNNEL_SUFFIX).unwrap_or(&code);
-    let valid = !name.is_empty()
-        && name.len() <= 63
-        && !name.starts_with('-')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    valid.then(|| format!("{name}{TUNNEL_SUFFIX}"))
-}
 
 /// Why a friend could not join, worded for the friend.
 #[derive(Debug)]
@@ -253,7 +228,7 @@ async fn to_local(mut client: TcpStream, kind: Kind, buf: &[u8], port: u16) -> R
 async fn realm_host(
     realm: &str,
     store: &SharedStore,
-) -> Result<(String, Option<String>), JoinError> {
+) -> Result<(TunnelHost, Option<String>), JoinError> {
     let holder = hostlock::holder(store, Timing::default())
         .await
         .map_err(|e| JoinError::Unexpected(format!("{e:#}")))?;
@@ -322,7 +297,7 @@ fn tls_config() -> rustls::ClientConfig {
 /// Connects to the tunnel and asks for the upgrade. Returns the stream and
 /// any bytes that arrived after the response headers.
 async fn open_tunnel(
-    host: &str,
+    host: &TunnelHost,
     tls: Arc<rustls::ClientConfig>,
 ) -> Result<(Upstream, Vec<u8>), JoinError> {
     // Every quick tunnel is served from the same Cloudflare addresses as
@@ -331,11 +306,7 @@ async fn open_tunnel(
     // that name only exists once the host has connected, and a lookup made a
     // moment too early is cached as "no such name" for a minute or more.
     // Cloudflare's answer to the request then says whether the tunnel is up.
-    let dns_name = if host.ends_with(TUNNEL_SUFFIX) {
-        &TUNNEL_SUFFIX[1..]
-    } else {
-        host
-    };
+    let dns_name = &TunnelHost::SUFFIX[1..];
     let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((dns_name, 443))
         .await
         .map_err(|e| JoinError::Unreachable(e.to_string()))?
@@ -345,7 +316,7 @@ async fn open_tunnel(
         .map_err(|_| JoinError::Unreachable("timed out".into()))?
         .map_err(|e| JoinError::Unreachable(e.to_string()))?;
     tcp.set_nodelay(true).ok();
-    let name = rustls::pki_types::ServerName::try_from(host.to_string())
+    let name = rustls::pki_types::ServerName::try_from(host.as_str().to_string())
         .map_err(|e| JoinError::Unexpected(e.to_string()))?;
     let mut stream = tokio_rustls::TlsConnector::from(tls)
         .connect(name, tcp)
@@ -556,25 +527,31 @@ mod tests {
 
     #[test]
     fn maps_share_codes() {
+        let parse = |text: &str| TunnelHost::parse(text).map(|t| t.as_str().to_string());
         assert_eq!(
-            share_code("https://big-red-fox-jumps.trycloudflare.com"),
+            TunnelHost::parse("https://big-red-fox-jumps.trycloudflare.com")
+                .unwrap()
+                .share_code(),
             "big-red-fox-jumps"
         );
         assert_eq!(
-            tunnel_host(" Big-Red-Fox-Jumps ").as_deref(),
+            parse(" Big-Red-Fox-Jumps ").as_deref(),
             Some("big-red-fox-jumps.trycloudflare.com")
         );
         assert_eq!(
-            tunnel_host("https://big-red-fox.trycloudflare.com/").as_deref(),
+            parse("https://big-red-fox.trycloudflare.com/").as_deref(),
             Some("big-red-fox.trycloudflare.com")
         );
-        assert_eq!(tunnel_host("mc.hypixel.net"), None);
-        assert_eq!(tunnel_host(""), None);
+        // Only quick tunnels: never another host.
+        assert_eq!(parse("mc.hypixel.net"), None);
+        assert_eq!(parse("evil.com/x.trycloudflare.com"), None);
+        assert_eq!(parse("a.b.trycloudflare.com"), None);
+        assert_eq!(parse(""), None);
         let target = JoinTarget::default();
         assert!(!target.set("not a code"));
         assert!(target.set("big-red-fox"));
         assert_eq!(
-            target.get().as_deref(),
+            target.get().map(|t| t.to_string()).as_deref(),
             Some("big-red-fox.trycloudflare.com")
         );
     }
@@ -590,8 +567,8 @@ mod tests {
     async fn follows_a_realm_from_host_to_host() {
         let dir = tempfile::tempdir().unwrap();
         let store: SharedStore = Arc::new(crate::realm::store::LocalStore::new(dir.path()));
-        let message = |e: Result<(String, Option<String>), JoinError>| match e {
-            Ok((host, _)) => host,
+        let message = |e: Result<(TunnelHost, Option<String>), JoinError>| match e {
+            Ok((host, _)) => host.to_string(),
             Err(e) => e.message(),
         };
         let first = message(realm_host("Island", &store).await);
@@ -610,7 +587,7 @@ mod tests {
         };
         assert!(message(realm_host("Island", &store).await).starts_with("Alex is starting"));
         lock.set_state(HostState::Running {
-            tunnel: "big-red-fox.trycloudflare.com".into(),
+            tunnel: TunnelHost::parse("big-red-fox").unwrap(),
         })
         .await
         .unwrap();

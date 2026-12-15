@@ -250,3 +250,49 @@ impl From<u64> for Generation {
         Self(n)
     }
 }
+
+/// A Cloudflare quick tunnel's address, such as
+/// `big-red-fox.trycloudflare.com`. It is always one plain name under
+/// `trycloudflare.com`, so the join proxy never connects anywhere else, even
+/// when a damaged lock or a share code names some other host.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TunnelHost(String);
+
+impl TunnelHost {
+    /// Where quick tunnels live.
+    pub const SUFFIX: &str = ".trycloudflare.com";
+
+    /// Reads a share code (`big-red-fox`), a whole host, or a pasted
+    /// `https://big-red-fox.trycloudflare.com` link. `None` for anything
+    /// else.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let name = text.strip_suffix(Self::SUFFIX).unwrap_or(&text);
+        let valid = !name.is_empty()
+            && name.len() <= 63
+            && !name.starts_with('-')
+            && !name.ends_with('-')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        valid.then(|| Self(format!("{name}{}", Self::SUFFIX)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// What friends paste into Baleya: `big-red-fox`.
+    pub fn share_code(&self) -> &str {
+        self.0.strip_suffix(Self::SUFFIX).unwrap_or(&self.0)
+    }
+}
+
+impl fmt::Display for TunnelHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}

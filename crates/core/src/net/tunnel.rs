@@ -8,7 +8,7 @@
 //! then on copies raw bytes both ways. Neither end uses WebSocket framing;
 //! Cloudflare forwards the bytes as they are.
 
-use crate::net::join;
+use crate::ids::TunnelHost;
 use crate::util::Retry;
 use anyhow::{Context, Result};
 use base64::Engine as _;
@@ -38,7 +38,7 @@ pub enum TunnelEvent {
 /// [`HostTunnel::close`].
 pub struct HostTunnel {
     /// For example `big-red-fox-jumps.trycloudflare.com`.
-    pub tunnel_host: String,
+    pub tunnel_host: TunnelHost,
     /// What friends paste into Baleya: `big-red-fox-jumps`.
     pub share_code: String,
     stop: Option<oneshot::Sender<()>>,
@@ -65,8 +65,9 @@ pub async fn open(
 ) -> Result<HostTunnel> {
     install_crypto_provider();
     let quick = create_with_retries().await?;
-    let tunnel_host = quick.hostname.trim_start_matches("https://").to_string();
-    let share_code = join::share_code(&tunnel_host);
+    let tunnel_host = TunnelHost::parse(&quick.hostname)
+        .with_context(|| format!("Cloudflare gave an unexpected address: {}", quick.hostname))?;
+    let share_code = tunnel_host.share_code().to_string();
 
     let on_event = Arc::new(on_event);
     let connected = Arc::new(AtomicBool::new(false));

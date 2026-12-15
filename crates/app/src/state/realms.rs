@@ -484,7 +484,7 @@ impl AppState {
             }
             HostEvent::Tunnel(host) => {
                 live.set_realm_stage(RealmStage::Running);
-                live.tunnel = TunnelState::Ready(host.into());
+                live.tunnel = TunnelState::Ready(host.to_string().into());
             }
             HostEvent::TunnelDown(error) => {
                 live.tunnel = TunnelState::Failed(error.into());

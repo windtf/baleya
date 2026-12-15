@@ -957,8 +957,8 @@ impl AppState {
     pub fn cancel_quit(&mut self, cx: &mut Context<Self>) {
         self.quitting = false;
         // Not now: the update waits for the next click.
-        if let UpdateState::Ready(found, _) = &self.update {
-            self.update = UpdateState::Available(found.clone());
+        if let UpdateState::Ready(verified) = &self.update {
+            self.update = UpdateState::Available(verified.release().clone());
         }
         cx.notify();
     }

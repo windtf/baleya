@@ -17,6 +17,9 @@ tracing.workspace = true
 gpui-kit = "1.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 cargo-packager-updater = "0.2.3"
+# Checks update signatures ourselves; the updater library uses it too.
+minisign-verify = "0.2"
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
@@ -51,3 +54,5 @@ depends = ["libxkbcommon0", "libxkbcommon-x11-0", "libvulkan1"]
 
 [dev-dependencies]
 tempfile = "3"
+# Signs with a throwaway key in tests.
+minisign = "0.7"

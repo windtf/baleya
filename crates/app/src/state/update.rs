@@ -1,8 +1,8 @@
 //! Finding, downloading and installing a newer Baleya.
 
 use super::AppState;
+use crate::system::update::{Release, Verified};
 use crate::{system::runtime, system::update};
-use cargo_packager_updater::Update;
 use gpui_kit::*;
 use std::sync::Arc;
 
@@ -13,13 +13,14 @@ pub enum UpdateState {
     #[default]
     None,
     /// A newer version exists.
-    Available(Arc<Update>),
+    Available(Arc<Release>),
     /// Downloading it; the share done, when known.
-    Downloading(Arc<Update>, Option<f32>),
-    /// Downloaded and checked. It installs once every server has stopped.
-    Ready(Arc<Update>, Arc<Vec<u8>>),
+    Downloading(Arc<Release>, Option<f32>),
+    /// Downloaded, and its signature checked. It installs once every server
+    /// has stopped.
+    Ready(Arc<Verified>),
     /// Something went wrong; the user can try again.
-    Failed(Arc<Update>, SharedString),
+    Failed(Arc<Release>, SharedString),
 }
 
 impl UpdateState {
@@ -27,10 +28,8 @@ impl UpdateState {
     pub fn version(&self) -> Option<&str> {
         match self {
             Self::None => None,
-            Self::Available(u)
-            | Self::Downloading(u, _)
-            | Self::Ready(u, _)
-            | Self::Failed(u, _) => Some(&u.version),
+            Self::Available(u) | Self::Downloading(u, _) | Self::Failed(u, _) => Some(u.version()),
+            Self::Ready(verified) => Some(verified.release().version()),
         }
     }
 }
@@ -74,7 +73,7 @@ impl AppState {
         let downloading = {
             let found = found.clone();
             blocking(move || {
-                update::download(&found, |done| {
+                found.download(|done| {
                     let _ = tx.send(done);
                 })
             })
@@ -101,8 +100,8 @@ impl AppState {
             let downloaded = downloading.await;
             let _ = this.update(cx, |this, cx| {
                 match downloaded {
-                    Ok(bytes) => {
-                        this.update = UpdateState::Ready(found, Arc::new(bytes));
+                    Ok(verified) => {
+                        this.update = UpdateState::Ready(Arc::new(verified));
                         if this.begin_quit(cx) {
                             this.finish_quit(cx);
                         }
@@ -121,17 +120,18 @@ impl AppState {
     /// ready, installs it and starts the new version. Returns false when the
     /// install failed, and Baleya should stay open to say so.
     pub fn finish_quit(&mut self, cx: &mut Context<Self>) -> bool {
-        let UpdateState::Ready(found, bytes) = &self.update else {
+        let UpdateState::Ready(verified) = &self.update else {
             return true;
         };
-        let (found, bytes) = (found.clone(), bytes.to_vec());
-        match update::install_and_relaunch(&found, bytes) {
+        let verified = verified.clone();
+        match verified.install_and_relaunch() {
             Ok(()) => {
                 cx.quit();
                 true
             }
             Err(error) => {
                 self.quitting = false;
+                let found = verified.release().clone();
                 self.update = UpdateState::Failed(found, format!("{error:#}").into());
                 cx.notify();
                 false

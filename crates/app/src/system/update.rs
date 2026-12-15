@@ -12,6 +12,7 @@
 use anyhow::{Context as _, Result};
 use cargo_packager_updater::{Config, Update, UpdaterBuilder, semver::Version};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Where each release's `latest.json` lives. GitHub redirects `latest` to the
@@ -49,9 +50,100 @@ fn find_installed_copy() -> Option<PathBuf> {
     }
 }
 
+/// A newer release on offer.
+///
+/// It wraps the updater library's `Update`, whose `install` takes any bytes
+/// at all. The wrapper keeps that out of reach: the only way to install is
+/// [`Release::download`], which gives back a [`Verified`] download only when
+/// the signature checks out.
+pub struct Release(Update);
+
+impl Release {
+    pub fn version(&self) -> &str {
+        &self.0.version
+    }
+
+    /// Downloads the release and checks its signature against Baleya's
+    /// public key. Blocks. `progress` gets the share done, from 0 to 1, when
+    /// the size is known.
+    pub fn download(self: &Arc<Self>, progress: impl Fn(f32)) -> Result<Verified> {
+        let done = std::cell::Cell::new(0usize);
+        let bytes = self
+            .0
+            .download_extended(
+                |chunk, total| {
+                    done.set(done.get() + chunk);
+                    if let Some(total) = total.filter(|t| *t > 0) {
+                        progress(done.get() as f32 / total as f32);
+                    }
+                },
+                || {},
+            )
+            .context("could not download the update")?;
+        // The library checks too, but install must not depend on that: a
+        // `Verified` exists only after this check.
+        Verified::check(self.clone(), bytes, &self.0.signature, PUBLIC_KEY)
+    }
+}
+
+/// A downloaded release whose signature checked out. Only
+/// [`Verified::check`] makes one, so nothing unchecked can be installed.
+pub struct Verified {
+    release: Arc<Release>,
+    bytes: Vec<u8>,
+}
+
+impl Verified {
+    /// Checks `bytes` against the release's `signature` and `public_key`
+    /// (both base64 minisign files, as in `latest.json`).
+    fn check(
+        release: Arc<Release>,
+        bytes: Vec<u8>,
+        signature: &str,
+        public_key: &str,
+    ) -> Result<Verified> {
+        check_signature(&bytes, signature, public_key)?;
+        Ok(Verified { release, bytes })
+    }
+
+    pub fn release(&self) -> &Arc<Release> {
+        &self.release
+    }
+
+    /// Installs the update and starts the new version. On Windows the
+    /// installer does both and this process exits at once. Elsewhere the
+    /// caller quits Baleya once this returns.
+    pub fn install_and_relaunch(&self) -> Result<()> {
+        self.release
+            .0
+            .install(self.bytes.clone())
+            .context("could not install the update")?;
+        // The new version is in place either way; the user can open it.
+        if let Err(error) = relaunch() {
+            tracing::warn!("could not start the new version: {error:#}");
+        }
+        Ok(())
+    }
+}
+
+/// Fails unless `signature` signs `bytes` with `public_key`.
+fn check_signature(bytes: &[u8], signature: &str, public_key: &str) -> Result<()> {
+    use base64::Engine as _;
+    let text = |b64: &str| -> Result<String> {
+        let raw = base64::engine::general_purpose::STANDARD.decode(b64.trim())?;
+        Ok(String::from_utf8(raw)?)
+    };
+    let key = minisign_verify::PublicKey::decode(&text(public_key)?)
+        .map_err(|e| anyhow::anyhow!("the update key is damaged: {e}"))?;
+    let signature = minisign_verify::Signature::decode(&text(signature)?)
+        .map_err(|e| anyhow::anyhow!("the update's signature is damaged: {e}"))?;
+    key.verify(bytes, &signature, false)
+        .map_err(|e| anyhow::anyhow!("the update is not signed by Baleya ({e})"))
+}
+
 /// Asks for a newer release. Blocks; call it off the main thread. `None`
 /// when there is none, or when this copy cannot update itself.
-pub fn check() -> Result<Option<Update>> {
+pub fn check() -> Result<Option<Release>> {
     let Some(exe) = installed_copy() else {
         return Ok(None);
     };
@@ -60,7 +152,7 @@ pub fn check() -> Result<Option<Update>> {
 }
 
 /// Asks `endpoint` for a release newer than `current`, to replace `exe`.
-fn check_at(endpoint: &str, exe: PathBuf, current: &str) -> Result<Option<Update>> {
+fn check_at(endpoint: &str, exe: PathBuf, current: &str) -> Result<Option<Release>> {
     let config = Config {
         endpoints: vec![endpoint.parse()?],
         pubkey: PUBLIC_KEY.trim().into(),
@@ -72,39 +164,7 @@ fn check_at(endpoint: &str, exe: PathBuf, current: &str) -> Result<Option<Update
         .build()?
         .check()
         .context("could not check for updates")?;
-    Ok(update)
-}
-
-/// Downloads the update and checks its signature. Blocks. `progress` gets
-/// the share done, from 0 to 1, when the size is known.
-pub fn download(update: &Update, progress: impl Fn(f32)) -> Result<Vec<u8>> {
-    let done = std::cell::Cell::new(0usize);
-    let bytes = update
-        .download_extended(
-            |chunk, total| {
-                done.set(done.get() + chunk);
-                if let Some(total) = total.filter(|t| *t > 0) {
-                    progress(done.get() as f32 / total as f32);
-                }
-            },
-            || {},
-        )
-        .context("could not download the update")?;
-    Ok(bytes)
-}
-
-/// Installs a downloaded update and starts the new version. On Windows the
-/// installer does both and this process exits at once. Elsewhere the caller
-/// quits Baleya once this returns.
-pub fn install_and_relaunch(update: &Update, bytes: Vec<u8>) -> Result<()> {
-    update
-        .install(bytes)
-        .context("could not install the update")?;
-    // The new version is in place either way; the user can open it.
-    if let Err(error) = relaunch() {
-        tracing::warn!("could not start the new version: {error:#}");
-    }
-    Ok(())
+    Ok(update.map(Release))
 }
 
 /// Starts the freshly installed copy.
@@ -127,10 +187,58 @@ fn relaunch() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    /// A throwaway key pair, and a function that signs with it, in the
+    /// base64 form `latest.json` uses.
+    fn throwaway_key() -> (String, impl Fn(&[u8]) -> String) {
+        let b64 = |text: String| base64::engine::general_purpose::STANDARD.encode(text);
+        let pair = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let public = b64(pair.pk.to_box().unwrap().into_string());
+        let sign = move |bytes: &[u8]| {
+            let signed = minisign::sign(None, &pair.sk, bytes, None, None).unwrap();
+            b64(signed.into_string())
+        };
+        (public, sign)
+    }
+
+    #[test]
+    fn only_a_correctly_signed_download_is_verified() {
+        let (key, sign) = throwaway_key();
+        let (other_key, _) = throwaway_key();
+        let update = b"the new Baleya";
+        let signature = sign(update);
+
+        assert!(check_signature(update, &signature, &key).is_ok());
+        // Changed on the way.
+        assert!(check_signature(b"the new Baleyb", &signature, &key).is_err());
+        // Signed, but by someone else.
+        assert!(check_signature(update, &signature, &other_key).is_err());
+        // A signature for some other file.
+        assert!(check_signature(update, &sign(b"something else"), &key).is_err());
+        // Garbage.
+        assert!(check_signature(update, "not base64!", &key).is_err());
+    }
+
+    #[test]
+    fn the_built_in_key_reads() {
+        let (_, sign) = throwaway_key();
+        // Fails as a signature mismatch, not as a damaged key.
+        let error = check_signature(b"x", &sign(b"x"), PUBLIC_KEY).unwrap_err();
+        assert!(
+            error.to_string().contains("not signed by Baleya"),
+            "{error}"
+        );
+    }
+}
+
 // The tests install over a stand-in AppImage, so they run on Linux only.
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
+mod live_tests {
     use super::*;
 
     /// Installs a real signed release over a stand-in AppImage. Needs a
@@ -143,26 +251,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("Baleya.AppImage");
         std::fs::write(&exe, b"old").unwrap();
-        let found = check_at(&endpoint, exe.clone(), "0.1.0")
-            .unwrap()
-            .expect("an update");
-        let bytes = download(&found, |_| {}).unwrap();
-        found.install(bytes.clone()).unwrap();
-        assert_eq!(std::fs::read(&exe).unwrap(), bytes);
+        let found = Arc::new(
+            check_at(&endpoint, exe.clone(), "0.1.0")
+                .unwrap()
+                .expect("an update"),
+        );
+        let verified = found.download(|_| {}).unwrap();
+        verified
+            .release()
+            .0
+            .install(verified.bytes.clone())
+            .unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), verified.bytes);
         // The same release is not newer than itself.
-        assert!(check_at(&endpoint, exe, &found.version).unwrap().is_none());
-    }
-
-    /// A file whose signature does not match is refused.
-    #[test]
-    #[ignore]
-    fn refuses_a_bad_signature() {
-        let endpoint = std::env::var("BALEYA_TEST_BAD_ENDPOINT").unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("Baleya.AppImage");
-        let found = check_at(&endpoint, exe, "0.1.0")
-            .unwrap()
-            .expect("an update");
-        assert!(download(&found, |_| {}).is_err());
+        assert!(check_at(&endpoint, exe, found.version()).unwrap().is_none());
     }
 }
