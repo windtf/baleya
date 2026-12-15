@@ -43,6 +43,23 @@ fn options() -> HostOptions {
 }
 
 /// Waits for an event, printing the rest.
+/// A moment, kept on both clocks. The host counts time as the larger of
+/// its steady clock and the wall clock, so that time asleep counts; on
+/// Windows the wall clock can run a little ahead. Tests about the host's
+/// timing must count the same way.
+struct Moment(std::time::Instant, std::time::SystemTime);
+
+impl Moment {
+    fn now() -> Self {
+        Self(std::time::Instant::now(), std::time::SystemTime::now())
+    }
+
+    fn elapsed(&self) -> Duration {
+        let wall = self.1.elapsed().unwrap_or_default();
+        self.0.elapsed().max(wall)
+    }
+}
+
 async fn until(
     events: &mut UnboundedReceiver<HostEvent>,
     mut want: impl FnMut(&HostEvent) -> bool,
@@ -506,7 +523,7 @@ async fn a_crashed_host_hands_over_its_last_save() {
     let pid = hosting_a.pid().expect("the server runs");
     a_runtime.shutdown_background();
     kill(pid);
-    let crashed = std::time::Instant::now();
+    let crashed = Moment::now();
 
     // Nobody may host until A's lock goes stale; then B starts from A's
     // last upload.
@@ -649,7 +666,7 @@ async fn a_host_cut_off_stops_in_time_and_saves_when_back() {
     // The network goes. A stops its server while others still see it
     // hosting: nobody could have started a second one.
     cut.store(true, Ordering::Relaxed);
-    let cut_at = std::time::Instant::now();
+    let cut_at = Moment::now();
     until(&mut events_a, |e| matches!(e, HostEvent::Expired)).await;
     assert!(cut_at.elapsed() < FAST.stale_after);
     assert!(matches!(
