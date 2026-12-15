@@ -312,7 +312,7 @@ pub async fn carry_out(
                 Why::Publish => match newest_number(store).await {
                     Ok(Some(found)) => super::snapshot::newest_id(store).await.map(|snap| {
                         Some(baleya_lock::Newest {
-                            snap: snap.map(super::trace::snap_id),
+                            snap: snap.map(super::snap_id),
                             ..found
                         })
                     }),

@@ -14,7 +14,6 @@ use baleya_core::net::join::{self, Destination, JoinTarget};
 use baleya_core::realm::host::{self, HostEvent, HostOptions, Start};
 use baleya_core::realm::hostlock::{Me, Timing};
 use baleya_core::realm::store::{Entry, Result as StoreResult, Store};
-use baleya_core::realm::trace::{self, Outside};
 use baleya_core::realm::{self, Realm, testing};
 use baleya_core::remote::RemoteError;
 use baleya_core::{
@@ -73,7 +72,8 @@ async fn until(
 async fn a_realm_moves_between_two_computers() {
     let shared_cache = std::env::var("BALEYA_TEST_HOME").ok();
     let remote = tempfile::tempdir().unwrap();
-    let realm = Realm::on_disk("Test realm", remote.path());
+    let mut realm = Realm::on_disk("Test realm", remote.path());
+    realm.store = testing::Watched::around(realm.store);
     let home_a = tempfile::tempdir().unwrap();
     let home_b = tempfile::tempdir().unwrap();
     let a = Launcher::with_dirs(Dirs::new(home_a.path())).unwrap();
@@ -226,7 +226,10 @@ struct Playground {
 
 async fn playground(name: &str, version: &str) -> Playground {
     let remote = tempfile::tempdir().unwrap();
-    let realm = Realm::on_disk(name, remote.path());
+    // Every host shares one watched store: it fails the test on a stale
+    // read, a name taken twice, or a lost save.
+    let mut realm = Realm::on_disk(name, remote.path());
+    realm.store = testing::Watched::around(realm.store);
     let home_a = tempfile::tempdir().unwrap();
     let home_b = tempfile::tempdir().unwrap();
     let a = Launcher::with_dirs(Dirs::new(home_a.path())).unwrap();
@@ -464,7 +467,6 @@ async fn host_when_free(
 #[ignore = "downloads Java and Minecraft; needs Node.js"]
 async fn a_crashed_host_hands_over_its_last_save() {
     let version = "1.21.1";
-    let recording = trace::Recording::start();
     let Playground { realm, a, b, _dirs } = playground("Crash realm", version).await;
     let fast = HostOptions {
         timing: FAST,
@@ -504,7 +506,6 @@ async fn a_crashed_host_hands_over_its_last_save() {
     let pid = hosting_a.pid().expect("the server runs");
     a_runtime.shutdown_background();
     kill(pid);
-    trace::outside(Outside::Crash, "a");
     let crashed = std::time::Instant::now();
 
     // Nobody may host until A's lock goes stale; then B starts from A's
@@ -527,7 +528,6 @@ async fn a_crashed_host_hands_over_its_last_save() {
     player(port, version, &check).await;
     hosting_b.stop();
     until(&mut events_b, |e| matches!(e, HostEvent::Ended(_))).await;
-    testing::replay_on_the_model(&recording.steps(), "crash", FAST);
 }
 
 /// Waits until the realm's newest snapshot is the world in `dir`.
@@ -553,7 +553,7 @@ async fn uploaded(realm: &Realm, dir: &std::path::Path) {
 
 /// A store whose connection the test can cut, like a host's network.
 struct Cuttable {
-    inner: baleya_core::realm::store::LocalStore,
+    inner: baleya_core::realm::store::SharedStore,
     cut: Arc<AtomicBool>,
 }
 
@@ -614,12 +614,12 @@ impl Store for Cuttable {
 #[ignore = "downloads Java and Minecraft; needs Node.js"]
 async fn a_host_cut_off_stops_in_time_and_saves_when_back() {
     let version = "1.21.1";
-    let recording = trace::Recording::start();
     let Playground { realm, a, b, _dirs } = playground("Cut realm", version).await;
     let cut = Arc::new(AtomicBool::new(false));
     let a_realm = Realm {
         store: Arc::new(Cuttable {
-            inner: baleya_core::realm::store::LocalStore::new(_dirs[0].path()),
+            // The same watched store B uses: the cut is A's alone.
+            inner: realm.store.clone(),
             cut: cut.clone(),
         }),
         ..realm.clone()
@@ -649,7 +649,6 @@ async fn a_host_cut_off_stops_in_time_and_saves_when_back() {
     // The network goes. A stops its server while others still see it
     // hosting: nobody could have started a second one.
     cut.store(true, Ordering::Relaxed);
-    trace::outside(Outside::Disconnect, "a");
     let cut_at = std::time::Instant::now();
     until(&mut events_a, |e| matches!(e, HostEvent::Expired)).await;
     assert!(cut_at.elapsed() < FAST.stale_after);
@@ -663,7 +662,6 @@ async fn a_host_cut_off_stops_in_time_and_saves_when_back() {
     // The network comes back: A takes a new lock, saves, and lets go.
     tokio::time::sleep(Duration::from_secs(2)).await;
     cut.store(false, Ordering::Relaxed);
-    trace::outside(Outside::Reconnect, "a");
     until(&mut events_a, |e| matches!(e, HostEvent::Saved { .. })).await;
     until(&mut events_a, |e| matches!(e, HostEvent::Ended(_))).await;
 
@@ -679,5 +677,4 @@ async fn a_host_cut_off_stops_in_time_and_saves_when_back() {
     player(port, version, &check).await;
     hosting_b.stop();
     until(&mut events_b, |e| matches!(e, HostEvent::Ended(_))).await;
-    testing::replay_on_the_model(&recording.steps(), "cut", FAST);
 }

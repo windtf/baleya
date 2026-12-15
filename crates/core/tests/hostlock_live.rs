@@ -13,7 +13,7 @@ use baleya_core::microsoft::onedrive::Drive;
 use baleya_core::paths::Dirs;
 use baleya_core::realm::hostlock::{self, Holder, Me, Timing};
 use baleya_core::realm::store::{OneDriveStore, SharedStore};
-use baleya_core::realm::testing::LockDriver;
+use baleya_core::realm::testing::{self, LockDriver};
 use baleya_lock::Outcome;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +29,10 @@ async fn one_host_at_a_time() {
     let app = drive.app_folder().await.unwrap().at().unwrap();
     let name = format!("lock-test-{}", std::process::id());
     let realm = drive.folder(&app, &name).await.unwrap().at().unwrap();
-    let store: SharedStore = Arc::new(OneDriveStore::new(drive.clone(), realm.clone()));
+    // Fails the test if OneDrive serves a stale read, or a lock is taken
+    // twice.
+    let store: SharedStore =
+        testing::Watched::around(Arc::new(OneDriveStore::new(drive.clone(), realm.clone())));
     let profile = drive.account().profile().clone();
     let me = move |machine: &str| Me {
         account: profile.id.clone(),

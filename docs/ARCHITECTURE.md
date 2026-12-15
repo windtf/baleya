@@ -23,7 +23,7 @@ src/content/    mods and modpacks: source, modrinth, curseforge, ftb,
 src/microsoft/  sign-in and OneDrive: account, onedrive
 src/realm/      shared worlds: realm (mod.rs), host (with host/shell, the
                 lock machine's shell, and host/work), hostlock, snapshot,
-                region, store, trace
+                region, store
 src/net/        letting friends in: tunnel, join, handshake
 src/            shared pieces: http, ids, logs, paths, progress, remote,
                 util

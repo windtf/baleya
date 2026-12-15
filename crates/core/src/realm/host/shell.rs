@@ -15,8 +15,8 @@ use crate::net::tunnel::{HostTunnel, TunnelEvent};
 use crate::progress::Reporter;
 use crate::realm::Realm;
 use crate::realm::hostlock::Me;
+use crate::realm::snap_id;
 use crate::realm::snapshot::{LocalState, Manifest, Uploaded};
-use crate::realm::trace::{self, snap_id};
 use crate::server::runner::{RunningServer, ServerEvent};
 use crate::server::{instance, network};
 use baleya_lock::{Event, LockMachine, Mode, Order, Settings, SnapId};
@@ -157,12 +157,12 @@ impl Shell {
         }
     }
 
-    /// Tells the machine, records its steps, and carries out its orders.
+    /// Tells the machine, logs its steps, and carries out its orders.
     fn tell(&mut self, event: Event) {
         let orders = self.machine.handle(self.clock.now(), event);
-        trace::machine_steps(self.machine.take_log(), &self.ctx.me.machine, |at| {
-            self.clock.instant(at)
-        });
+        for step in self.machine.take_log() {
+            tracing::debug!(target: "baleya::hostlock", ?step, "lock step");
+        }
         for order in orders {
             self.carry_out(order);
         }

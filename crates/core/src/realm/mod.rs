@@ -18,7 +18,6 @@ pub mod snapshot;
 pub mod store;
 #[doc(hidden)]
 pub mod testing;
-pub mod trace;
 
 use crate::Launcher;
 use crate::ids::Email;
@@ -453,6 +452,22 @@ pub async fn remove_foreign(drive: &Drive, realm: &Realm) -> Result<usize> {
         drive.delete_permission(at, &permission.id).await?;
     }
     Ok(found.len())
+}
+
+/// A snapshot's name, as the lock machine knows it.
+pub(crate) fn snap_id(id: crate::ids::ManifestId) -> baleya_lock::SnapId {
+    baleya_lock::SnapId {
+        lock: id.generation.number(),
+        seq: id.seq,
+    }
+}
+
+/// A snapshot the lock machine names, as the realm stores it.
+pub(crate) fn manifest_id(id: baleya_lock::SnapId) -> crate::ids::ManifestId {
+    crate::ids::ManifestId {
+        generation: crate::ids::Generation::from(id.lock),
+        seq: id.seq,
+    }
 }
 
 #[cfg(test)]

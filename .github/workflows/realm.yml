@@ -43,23 +43,5 @@ jobs:
       - name: Install mineflayer
         working-directory: tests/clients
         run: npm ci --no-audit --no-fund
-      # The crash and cut-off tests record each step the host lock takes,
-      # and TLC checks the model in specs/hostlock can take the same steps.
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 21
-      - name: Get TLC
-        shell: bash
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          echo "BALEYA_TLC_JAR=$RUNNER_TEMP/tla2tools.jar" >> "$GITHUB_ENV"
       - name: Host, play, and host again
         run: cargo test -p baleya-core --test realm_host -- --ignored --nocapture --test-threads 1
-      - name: Keep the traces
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: spec-traces-${{ matrix.os }}
-          path: target/spec-traces
-          if-no-files-found: ignore

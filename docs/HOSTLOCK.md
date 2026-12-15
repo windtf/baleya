@@ -253,67 +253,45 @@ java -cp tla2tools.jar tlc2.TLC -workers auto -deadlock \
 The model is only as good as its likeness to the code. Each action names
 the function it stands for; keep them in step when either changes.
 
-### Checking the code against the model
+### Watching the store
 
-A model can be right while the code does something else. So the code
-records each step it takes (`realm::trace`), named after the action of
-the model it stands for: `Take` when it asks for a lock, `Beat` when it
-sends a heartbeat, `SelfFence` when its lease runs out, and so on. A step
-carries the time it happened. Nothing is kept unless a test is recording.
+The proofs and the model take some things on trust about OneDrive: a file
+can be created only once, a listing or read shows every file written
+before it began, and a snapshot builds on the newest one. If OneDrive broke
+one of these, the proofs would still pass and the realm could still lose a
+save. So the live tests wrap their store in `testing::Watched`, which sees
+every request and fails the test the moment the store breaks one of them.
 
-The live tests that crash a host and cut a host off record their steps,
-and so does the simulation (`tests/hostlock_sim.rs`). `TraceHostLock.tla`
-replays them on the model, each at its own time.
-A live run cannot see OneDrive, so between steps the replay lets the
-model apply a request or lose it whenever it could have. The simulation's
-store can see, so it records when each request lands or is lost, and its
-replay does exactly that. Without the guessing, a replay of thousands of
-steps takes a second; with it, TLC could search for hours. If the model
-cannot take some step, TLC says which, and the code and the model have
-parted ways.
-CI does this on every run of `.github/workflows/realm.yml`. The idea comes
-from trace validation, as in Specula (arXiv 2607.25333).
+The live tests used to record each step the code took and replay it on
+the TLA+ model instead. The Verus proofs now check the code itself, so the
+replay checked again what was already proved, and it could not see the
+store at all. It was dropped. While it ran, it found two things. The
+model had drifted from the code (see "What the simulation found"). And
+the model had a rule the code did not check: a host starts its server
+only while its lease is fresh. If the lease ran out while the realm
+downloaded, the lock may already be someone else's. Now the machine checks
+it, and proof B checks the machine: the only way to start a server is
+`send_start`, whose precondition is a fresh lease.
 
-To see that the check can fail, we broke recorded traces by hand: a
-takeover before the old lock went stale, a host loading an older snapshot
-than the newest, a host that did not fence when its lease ran out. The
-model refused each one at the step we broke.
+Places where the code and the model differ on purpose:
 
-Comparing the two also turned up a rule the model had and the code did
-not check: a host starts its server only while its lease is fresh. If the
-lease ran out while the realm downloaded, the lock may already be someone
-else's. The heartbeat would have stopped the server within a second, but
-now the machine checks it, and proof B checks the machine: the only way
-to start a server is `send_start`, whose precondition is a fresh lease.
-
-Places where the code and the model differ on purpose, each written into
-`TraceHostLock.tla` where it matters:
-
-- The code also rewrites its heartbeat to say what the server is doing
-  (a `Said` step). The model leaves this out: it only makes the lock look
-  fresher, and the lease still counts from the last heartbeat.
+- The code also rewrites its heartbeat to say what the server is doing.
+  The model leaves this out: it only makes the lock look fresher, and the
+  lease still counts from the last heartbeat.
 - The code lists the locks, then asks for a number; the model does both at
-  once. If someone takes that number in between, the request is bound to
-  fail, and the replay lets it be sent.
+  once. If someone takes that number in between, the request fails.
 - A request whose answer was lost may still have landed. The code cannot
   tell, so it acts as if it failed: it uploads the world again, or gives
   up on the lock and lets it go stale.
-- Before publishing, the code reads the newest snapshot and builds on it.
 - In the model, a host hears the answer to its heartbeat the moment it
   lands. The code hears later, and until it does, it counts its lease from
-  the heartbeat before. So it may fence before the model would, and the
-  replay allows that: fencing early is always safe.
-- A host may read the locks or the realm just before its connection
-  drops. It then starts its server, which needs no network, or sends a
-  lock, snapshot or release request offline, which fails at once.
+  the heartbeat before. So it may fence before the model would: fencing
+  early is always safe.
 - The model fences a millisecond early, to allow for clocks cut to whole
-  milliseconds. The code may still act on a lease one millisecond younger
-  than the fence time, so the replay tests freshness as the code does.
+  milliseconds.
 - The code looks at its lease's age every `watch_every`, not at every
-  moment, so the replay lets it fence that much late. The real margin
-  covers this: a lease expires `max_delay` before the lock goes stale.
-- Times are whole milliseconds, so the replay allows an age one
-  millisecond short.
+  moment, so it may fence that much late. The real margin covers this: a
+  lease expires `max_delay` before the lock goes stale.
 
 ## The proofs
 
@@ -371,7 +349,7 @@ TLC (`.github/workflows/spec.yml`), on every push and pull request.
 with faults chosen at random from a seed: requests land late or never,
 answers get lost, computers crash, sleep and lose their connection. After
 every step it checks both promises, and that no machine asks to be woken
-again at once. Then it replays each run on the TLA+ model. Its first runs
+again at once. Its first runs
 found five bugs that the proofs did not, because each was about doing
 something sensible, not about breaking a rule:
 
@@ -391,7 +369,8 @@ something sensible, not about breaking a rule:
   and the player was told the world was kept here. Everything was uploaded
   by then; hosting is simply done.
 
-Replaying the runs found that the TLA+ model had drifted from the code.
+Replaying the runs on the TLA+ model (since dropped; see "Watching the
+store") found that the model had drifted from the code.
 A host that fenced still counted a heartbeat, or a snapshot, it had sent
 under its old lock, so after it took a new lock it could never send
 another. The code forgets them, and uploads the world again when a
@@ -416,13 +395,13 @@ Now `HostLock.tla` does too, and TLC finds both promises still hold.
   prune; a damaged newest snapshot falls back; a newer one is never skipped.
 - `tests/hostlock_live.rs` (real OneDrive): three rounds of ten computers
   racing, each with exactly one winner; a quiet host loses its lock and
-  learns so.
+  learns so. OneDrive is watched, so a slip in its promises fails the test.
 - `tests/realm_host.rs` (real servers, a headless player): a full host,
   save and hand-back; a build survives a change of host; a friend follows
   the realm through real tunnels; a crashed host hands over its last save;
-  a host cut off stops in time and saves when back. The last two also
-  replay their steps on the model.
+  a host cut off stops in time and saves when back. Each runs on a
+  watched store.
 - `tests/hostlock_sim.rs`: real lock machines on a pretend OneDrive, with
-  random faults; each run is replayed on the model (see above).
+  random faults; both promises are checked after every step.
 - `crates/lock`: the Verus proofs and their negative controls.
 - `specs/hostlock`: the model, checked by TLC (see above).

@@ -12,15 +12,12 @@
 //! The promises:
 //! at most one server serves under a fresh lease (a server still stopping
 //! after its lease ran out can no longer publish anything), and every new
-//! snapshot builds on the newest one. Then it replays each run on the TLA+ model (as the live crash and
-//! cut tests do) when `BALEYA_TLC_JAR` names `tla2tools.jar`.
+//! snapshot builds on the newest one.
 //!
 //! `BALEYA_SIM_RUNS` sets how many seeds run (default 20); `BALEYA_SIM_SEED`
 //! runs one seed only, to chase a failure.
 
 use baleya_core::realm::hostlock::Timing;
-use baleya_core::realm::testing;
-use baleya_core::realm::trace::{self, Outside, Request, Step};
 use baleya_lock::{Event, LockMachine, Mode, Newest, Order, Settings, SnapId, Why};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -113,6 +110,16 @@ enum Write {
     Snap(SnapId, Option<SnapId>, u64),
 }
 
+/// What happens to a computer from outside.
+#[derive(Clone, Copy, Debug)]
+enum Outside {
+    Crash,
+    Sleep,
+    Wake,
+    Disconnect,
+    Reconnect,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Happening {
     /// A request reaches the store.
@@ -122,14 +129,7 @@ enum Happening {
         host: usize,
         life: u64,
         write: Write,
-        sent: u64,
         answer: Option<(u64, Event)>,
-    },
-    /// A request that never lands; its host is about to hear so.
-    Lose {
-        host: usize,
-        write: Write,
-        sent: u64,
     },
     /// An event reaches a host.
     Tell {
@@ -196,7 +196,8 @@ struct World {
     hosts: Vec<Host>,
     queue: BinaryHeap<Reverse<(u64, u64, usize)>>,
     happenings: Vec<Happening>,
-    steps: Vec<Step>,
+    /// Steps the machines took, for the summary.
+    steps: usize,
     settings: Settings,
     /// Edits made so far, to name each world.
     edits: u64,
@@ -234,7 +235,7 @@ impl World {
             hosts,
             queue: BinaryHeap::new(),
             happenings: Vec::new(),
-            steps: Vec::new(),
+            steps: 0,
             settings,
             edits: 0,
             log: Vec::new(),
@@ -258,9 +259,7 @@ impl World {
 
     fn outside(&mut self, host: usize, what: Outside) {
         let name = self.hosts[host].name.clone();
-        self.steps.push(what.at(&name, self.t));
-        self.log
-            .push(format!("{:>7} {name} {}", self.t, what.name()));
+        self.log.push(format!("{:>7} {name} {what:?}", self.t));
     }
 
     /// Tells a host something, and carries out its orders.
@@ -278,12 +277,12 @@ impl World {
         let done = machine.outcome();
         let name = h.name.clone();
         self.log.push(format!("{:>7} {name} <- {event:?}", self.t));
-        for step in trace::logged_steps(logged, &name) {
+        for step in logged {
             self.log.push(format!(
-                "{:>7} {name} step {} {}",
-                self.t, step.action, step.generation
+                "{:>7} {name} step {:?} lock {}",
+                self.t, step.action, step.lock
             ));
-            self.steps.push(step);
+            self.steps += 1;
         }
         for order in orders {
             self.log.push(format!("{:>7} {name} -> {order:?}", self.t));
@@ -309,9 +308,7 @@ impl World {
     /// answer may be lost even when it lands.
     fn request(&mut self, host: usize, write: Write, ok: Event, failed: Event) {
         let life = self.hosts[host].life;
-        let sent = self.t;
         let tell_failed = |world: &mut Self, at: u64| {
-            world.at(at, Happening::Lose { host, write, sent });
             world.at(
                 at,
                 Happening::Tell {
@@ -338,7 +335,6 @@ impl World {
                         host,
                         life,
                         write,
-                        sent,
                         answer: None,
                     },
                 );
@@ -357,24 +353,10 @@ impl World {
                     host,
                     life,
                     write,
-                    sent,
                     answer: Some((answer_at, ok)),
                 },
             ),
         }
-    }
-
-    /// Records, for the replay, that a request landed or never will.
-    fn store_step(&mut self, host: usize, write: Write, landed: bool, sent: u64) {
-        let (kind, lock) = match write {
-            Write::Lock(lock) => (Request::Lock, lock),
-            Write::Beat(lock) => (Request::Beat, lock),
-            Write::Release(lock) => (Request::Release, lock),
-            Write::Snap(id, _, _) => (Request::Snap, id.lock),
-        };
-        let name = self.hosts[host].name.clone();
-        self.steps
-            .push(Step::store(self.t, &name, kind, landed, lock, sent));
     }
 
     fn carry_out(&mut self, host: usize, order: Order) {
@@ -625,17 +607,14 @@ impl World {
                 host,
                 life,
                 write,
-                sent,
                 answer,
             } => {
-                self.store_step(host, write, true, sent);
                 let said = self.land(host, write);
                 if let Some((at, ok)) = answer {
                     let event = said.unwrap_or(ok);
                     self.at(at, Happening::Tell { host, life, event });
                 }
             }
-            Happening::Lose { host, write, sent } => self.store_step(host, write, false, sent),
             Happening::Tell { host, life, event } => {
                 if self.hosts[host].life == life {
                     if let Event::ServerStarted = event {
@@ -847,9 +826,8 @@ fn lock_machines_keep_their_promises_through_random_faults() {
         let locks = world.store.locks.len();
         println!(
             "seed {seed}: {} steps, {locks} locks, {snaps} snapshots",
-            world.steps.len()
+            world.steps
         );
         assert!(locks > 0, "seed {seed}: nobody ever hosted");
-        testing::replay_on_the_model(&world.steps, &format!("sim-{seed}"), TIMING);
     }
 }

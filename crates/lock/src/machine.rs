@@ -476,9 +476,9 @@ pub enum Tunnel {
     Waiting { until: u64 },
 }
 
-/// A step of the model, as the machine takes it: what `realm::trace`
-/// records, and `specs/hostlock/TraceHostLock.tla` replays. The names are
-/// the actions of `HostLock.tla`, or the answers to its requests.
+/// A step of the model, as the machine takes it, for the host's debug log.
+/// The names are the actions of `HostLock.tla`, or the answers to its
+/// requests.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub enum Action {

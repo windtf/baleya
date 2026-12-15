@@ -10,7 +10,7 @@ use crate::progress;
 use crate::realm::hostlock::{self, HostState, Me, Timing};
 use crate::realm::snapshot::{self, LocalState, Manifest, Published, Uploaded};
 use crate::realm::store::SharedStore;
-use crate::realm::trace::{self, manifest_id, snap_id};
+use crate::realm::{manifest_id, snap_id};
 use baleya_lock::{Event, LockMachine, Mode, News, Order, Outcome, Settings};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -212,10 +212,8 @@ impl LockDriver {
         if let Some(lock) = self.machine.generation() {
             self.lock = lock;
         }
-        let origin = self.origin.0;
-        trace::machine_steps(self.machine.take_log(), &self.me.machine, |at| {
-            origin + Duration::from_millis(at)
-        });
+        // The steps only matter to a reader of the log.
+        drop(self.machine.take_log());
         self.orders.extend(orders);
     }
 
@@ -340,63 +338,270 @@ async fn stage(store: &SharedStore, world: &mut World, force: bool) -> anyhow::R
     Ok(true)
 }
 
-/// Checks the steps the code took against the host lock's model
-/// (specs/hostlock/TraceHostLock.tla). Writes the trace to
-/// `target/spec-traces/<name>`; runs TLC on it if `BALEYA_TLC_JAR` names
-/// `tla2tools.jar` (Java must be on the path).
-pub fn replay_on_the_model(steps: &[trace::Step], name: &str, timing: Timing) {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = root.join("target/spec-traces").join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    for file in ["HostLock.tla", "TraceHostLock.tla"] {
-        std::fs::copy(root.join("specs/hostlock").join(file), dir.join(file)).unwrap();
+/// A store that watches every call a test makes through it, and fails the
+/// test the moment the store breaks its contract or a host breaks a
+/// promise:
+///
+/// - a read misses a file that was written before the read began (the store
+///   served a stale view);
+/// - a name that already exists is created a second time (two hosts took
+///   the same lock, or published the same snapshot);
+/// - a snapshot that becomes the newest is not built on the one that was
+///   the newest (a lost save).
+///
+/// Wrap one store and share the result among every host of a test, so it
+/// sees all of their writes.
+pub struct Watched {
+    inner: SharedStore,
+    seen: std::sync::Mutex<Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    /// Counts calls, to tell which write finished before which read began.
+    clock: u64,
+    /// Files that exist, by path, with when their write finished.
+    written: std::collections::HashMap<String, u64>,
+    newest: Option<crate::ids::ManifestId>,
+}
+
+impl Watched {
+    pub fn around(inner: SharedStore) -> SharedStore {
+        std::sync::Arc::new(Self {
+            inner,
+            seen: std::sync::Mutex::new(Seen::default()),
+        })
     }
-    std::fs::write(dir.join("Trace.tla"), trace::to_tla(steps, "Trace", timing)).unwrap();
-    std::fs::write(
-        dir.join("TraceHostLock.cfg"),
-        "SPECIFICATION Spec\nINVARIANTS Unfinished OneServer NoFork\n",
-    )
-    .unwrap();
-    let Ok(jar) = std::env::var("BALEYA_TLC_JAR") else {
-        println!("trace in {}; set BALEYA_TLC_JAR to check it", dir.display());
-        return;
-    };
-    let out = std::process::Command::new("java")
-        .args(["-cp", &jar, "tlc2.TLC", "-deadlock", "-workers", "1"])
-        .args(["-config", "TraceHostLock.cfg", "-metadir"])
-        .arg(dir.join("states"))
-        .arg("TraceHostLock.tla")
-        .current_dir(&dir)
-        .output()
-        .expect("could not run java");
-    let _ = std::fs::remove_dir_all(dir.join("states"));
-    let said = String::from_utf8_lossy(&out.stdout);
-    std::fs::write(dir.join("tlc.out"), said.as_bytes()).unwrap();
-    if said.contains("Invariant Unfinished is violated") {
-        println!(
-            "the model can take every step of the trace ({} steps)",
-            steps.len()
-        );
-        return;
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
     }
-    let matched = said.lines().rfind(|l| l.contains("\"matched\""));
-    let next = matched
-        .and_then(|l| l.split(',').nth(1))
-        .and_then(|n| n.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    panic!(
-        "the model cannot take step {} of the trace: {:?}\n(last matched: {})\nTLC said:\n{}\nsee {}",
-        next + 1,
-        steps.get(next),
-        matched.unwrap_or("none"),
-        said.lines()
-            .rev()
-            .take(15)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n"),
-        dir.display()
-    );
+
+    /// When a call begins.
+    fn begin(&self) -> u64 {
+        let mut seen = self.seen();
+        seen.clock += 1;
+        seen.clock
+    }
+
+    /// A write of `path` finished.
+    fn written(&self, path: &str) {
+        let mut seen = self.seen();
+        seen.clock += 1;
+        let now = seen.clock;
+        seen.written.insert(path.to_string(), now);
+    }
+
+    /// A new file was created at `path`; `bytes` are what it holds.
+    fn created(&self, path: &str, bytes: &[u8]) {
+        if self.seen().written.contains_key(path) {
+            panic!("the store: {path} was created twice");
+        }
+        if let Some(name) = path.strip_prefix(&format!("{}/", snapshot::MANIFESTS)) {
+            self.published(path, name, bytes);
+        }
+        self.written(path);
+    }
+
+    /// The parent a new snapshot names must be the newest one, if the new
+    /// one sorts after it.
+    fn published(&self, path: &str, name: &str, bytes: &[u8]) {
+        let Some(id) = crate::ids::ManifestId::from_file_name(name) else {
+            return;
+        };
+        // A damaged manifest (some tests write one on purpose) names no
+        // parent anyone builds on.
+        let Ok(manifest) = serde_json::from_slice::<Manifest>(bytes) else {
+            return;
+        };
+        let parent = manifest
+            .parent
+            .and_then(|p| crate::ids::ManifestId::from_file_name(&format!("{p}.json")));
+        let mut seen = self.seen();
+        if seen.newest.is_none_or(|newest| id > newest) {
+            if parent != seen.newest {
+                panic!(
+                    "a lost save: {path} builds on {parent:?}, but the newest snapshot is {:?}",
+                    seen.newest
+                );
+            }
+            seen.newest = Some(id);
+        }
+    }
+
+    /// A read that began at `began` found `found` in place of `path`.
+    fn read(&self, began: u64, path: &str, found: bool) {
+        let seen = self.seen();
+        if !found && seen.written.get(path).is_some_and(|&at| at < began) {
+            panic!("the store: a read missed {path}, written before the read began");
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::realm::store::Store for Watched {
+    fn now(&self) -> jiff::Timestamp {
+        self.inner.now()
+    }
+
+    async fn list(
+        &self,
+        dir: &str,
+    ) -> crate::realm::store::Result<Vec<crate::realm::store::Entry>> {
+        let began = self.begin();
+        let entries = self.inner.list(dir).await?;
+        let names: std::collections::HashSet<&str> =
+            entries.iter().map(|e| e.name.as_str()).collect();
+        let written: Vec<String> = self
+            .seen()
+            .written
+            .keys()
+            .filter(|p| p.rsplit_once('/').is_some_and(|(d, _)| d == dir))
+            .cloned()
+            .collect();
+        for path in written {
+            let name = path.rsplit_once('/').map_or("", |(_, n)| n);
+            self.read(began, &path, names.contains(name));
+        }
+        Ok(entries)
+    }
+
+    async fn stat(
+        &self,
+        path: &str,
+    ) -> crate::realm::store::Result<Option<crate::realm::store::Entry>> {
+        let began = self.begin();
+        let entry = self.inner.stat(path).await?;
+        self.read(began, path, entry.is_some());
+        Ok(entry)
+    }
+
+    async fn read(&self, path: &str) -> crate::realm::store::Result<Option<Vec<u8>>> {
+        let began = self.begin();
+        let bytes = self.inner.read(path).await?;
+        Watched::read(self, began, path, bytes.is_some());
+        Ok(bytes)
+    }
+
+    async fn create_new(&self, path: &str, bytes: Vec<u8>) -> crate::realm::store::Result<bool> {
+        let created = self.inner.create_new(path, bytes.clone()).await?;
+        if created {
+            self.created(path, &bytes);
+        }
+        Ok(created)
+    }
+
+    async fn put(&self, path: &str, bytes: Vec<u8>) -> crate::realm::store::Result<()> {
+        self.inner.put(path, bytes).await?;
+        self.written(path);
+        Ok(())
+    }
+
+    async fn upload_new(&self, path: &str, file: &Path) -> crate::realm::store::Result<bool> {
+        let created = self.inner.upload_new(path, file).await?;
+        if created {
+            // Only a manifest's bytes are checked; blobs can be large.
+            let manifest = path.starts_with(&format!("{}/", snapshot::MANIFESTS));
+            let bytes = if manifest {
+                std::fs::read(file).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            self.created(path, &bytes);
+        }
+        Ok(created)
+    }
+
+    async fn download(&self, path: &str, to: &Path) -> crate::realm::store::Result<()> {
+        self.inner.download(path, to).await
+    }
+
+    /// A file being deleted may or may not be seen until the delete
+    /// finishes, so it is forgotten as the delete begins.
+    async fn delete(&self, path: &str) -> crate::realm::store::Result<()> {
+        self.seen().written.remove(path);
+        self.inner.delete(path).await
+    }
+}
+
+#[cfg(test)]
+mod watched_tests {
+    use super::*;
+    use crate::ids::ManifestId;
+    use crate::realm::store::{Entry, LocalStore, Result, Store};
+    use std::sync::Arc;
+
+    fn manifest(lock: u64, parent: Option<ManifestId>) -> (String, Vec<u8>) {
+        let id = ManifestId {
+            generation: Generation::from(lock),
+            seq: 1,
+        };
+        let manifest = Manifest {
+            parent: parent.map(|p| p.file_name().trim_end_matches(".json").to_string()),
+            ..Manifest::default()
+        };
+        (
+            format!("{}/{}", snapshot::MANIFESTS, id.file_name()),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+    }
+
+    /// A snapshot that skips the newest one is a lost save.
+    #[tokio::test]
+    #[should_panic(expected = "a lost save")]
+    async fn a_snapshot_that_skips_the_newest_fails_the_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Watched::around(Arc::new(LocalStore::new(dir.path())));
+        let (first, bytes) = manifest(1, None);
+        store.create_new(&first, bytes).await.unwrap();
+        // Built on nothing, though snapshot 1 is the newest.
+        let (second, bytes) = manifest(2, None);
+        store.create_new(&second, bytes).await.unwrap();
+    }
+
+    /// A store that forgets what it lists, as a stale cache would.
+    struct Forgetful(LocalStore);
+
+    #[async_trait::async_trait]
+    impl Store for Forgetful {
+        fn now(&self) -> jiff::Timestamp {
+            self.0.now()
+        }
+        async fn list(&self, _: &str) -> Result<Vec<Entry>> {
+            Ok(Vec::new())
+        }
+        async fn stat(&self, path: &str) -> Result<Option<Entry>> {
+            self.0.stat(path).await
+        }
+        async fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
+            self.0.read(path).await
+        }
+        async fn create_new(&self, path: &str, bytes: Vec<u8>) -> Result<bool> {
+            self.0.create_new(path, bytes).await
+        }
+        async fn put(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
+            self.0.put(path, bytes).await
+        }
+        async fn upload_new(&self, path: &str, file: &Path) -> Result<bool> {
+            self.0.upload_new(path, file).await
+        }
+        async fn download(&self, path: &str, to: &Path) -> Result<()> {
+            self.0.download(path, to).await
+        }
+        async fn delete(&self, path: &str) -> Result<()> {
+            self.0.delete(path).await
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "a read missed")]
+    async fn a_stale_listing_fails_the_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Watched::around(Arc::new(Forgetful(LocalStore::new(dir.path()))));
+        store
+            .put("locks/000001.json", b"{}".to_vec())
+            .await
+            .unwrap();
+        store.list("locks").await.unwrap();
+    }
 }
