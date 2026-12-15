@@ -453,7 +453,8 @@ fn replay_on_the_model(recording: &trace::Recording, name: &str, timing: Timing)
     );
 }
 
-/// Ends a process at once, as a crash or a power cut would.
+/// Ends a process at once, as a crash or a power cut would. On Windows the
+/// server may already be gone: it dies with the runtime that started it.
 fn kill(pid: u32) {
     #[cfg(unix)]
     let status = std::process::Command::new("kill")
@@ -463,7 +464,23 @@ fn kill(pid: u32) {
     let status = std::process::Command::new("taskkill")
         .args(["/F", "/PID", &pid.to_string()])
         .status();
-    assert!(status.unwrap().success(), "could not kill {pid}");
+    if !status.unwrap().success() {
+        assert!(!alive(pid), "could not kill {pid}");
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    let alive = std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .is_ok_and(|s| s.success());
+    #[cfg(windows)]
+    let alive = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()));
+    alive
 }
 
 /// Hosts the realm, trying until the realm is free.
