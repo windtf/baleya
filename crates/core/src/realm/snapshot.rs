@@ -34,6 +34,7 @@ use crate::progress::{self, Reporter};
 use crate::realm::hostlock::{Beat, HostLock, LockInfo};
 use crate::realm::region;
 use crate::realm::store::SharedStore;
+use crate::remote::RemoteError;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -794,6 +795,22 @@ impl std::fmt::Display for UploadError {
 
 impl std::error::Error for UploadError {}
 
+/// The failure keeps its kind inside: see [`UploadError::worth_retrying`].
+impl From<RemoteError> for UploadError {
+    fn from(error: RemoteError) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl UploadError {
+    /// Whether trying the upload again might work: only when the store
+    /// could not be reached. Never after losing the lock, and never for a
+    /// refusal or a local failure, such as a full disk.
+    pub fn worth_retrying(&self) -> bool {
+        matches!(self, Self::Failed(error) if RemoteError::is_worth_retrying(error))
+    }
+}
+
 /// A published snapshot.
 pub struct Uploaded {
     pub manifest: Manifest,
@@ -1337,5 +1354,21 @@ mod tests {
 
         put(&manifest(3, FORMAT + 1)).await;
         assert!(latest(&store).await.is_err());
+    }
+
+    #[test]
+    fn only_an_unreachable_store_is_worth_another_upload() {
+        let offline: anyhow::Error = RemoteError::Unreachable(anyhow::anyhow!("offline")).into();
+        assert!(UploadError::Failed(offline.context("could not upload")).worth_retrying());
+        let denied: anyhow::Error = RemoteError::Denied(anyhow::anyhow!("removed")).into();
+        assert!(!UploadError::Failed(denied).worth_retrying());
+        assert!(!UploadError::Failed(anyhow::anyhow!("disk full")).worth_retrying());
+        let by = LockInfo {
+            generation: 2.into(),
+            account: crate::ids::AccountId::new("b"),
+            name: "B".into(),
+            machine: "b".into(),
+        };
+        assert!(!UploadError::LockLost(by).worth_retrying());
     }
 }

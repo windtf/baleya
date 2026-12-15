@@ -11,6 +11,7 @@ pub mod http;
 pub mod ids;
 pub mod paths;
 pub mod progress;
+pub mod remote;
 pub mod util;
 
 /// Making and running a server on this computer.

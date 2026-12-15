@@ -1,9 +1,14 @@
-use anyhow::{Context, Result, bail};
+use crate::remote::RemoteError;
+use crate::util::Retry;
+use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use sha1::Digest as _;
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+
+/// Tries at a download: three, half a second and then a second apart.
+const DOWNLOAD: Retry = Retry::doubling(3, Duration::from_millis(500));
 
 pub const APP_NAME: &str = "baleya";
 pub const APP_CONTACT: &str = "github.com/windtf/baleya";
@@ -145,16 +150,19 @@ impl Http {
         Ok(self.get(url).await?.text().await?)
     }
 
-    async fn get(&self, url: &str) -> Result<reqwest::Response> {
+    async fn get(&self, url: &str) -> Result<reqwest::Response, RemoteError> {
         let response = self
             .client
             .get(url)
             .send()
             .await
-            .with_context(|| format!("could not reach {url}"))?;
+            .map_err(|e| RemoteError::unreachable(e, &format!("could not reach {url}")))?;
         let status = response.status();
         if !status.is_success() {
-            bail!("{url} returned HTTP {status}");
+            return Err(RemoteError::from_status(
+                status,
+                format!("{url} returned HTTP {status}"),
+            ));
         }
         Ok(response)
     }
@@ -163,7 +171,9 @@ impl Http {
     ///
     /// Skips the download when `dest` already exists with the right hash.
     /// Writes to a `.part` file first, so a failed download never leaves a
-    /// truncated file at `dest`. Retries network failures twice.
+    /// truncated file at `dest`. Tries up to three times, but only while
+    /// the server is out of reach or the file arrives damaged: a missing
+    /// file or a full disk is reported at once.
     pub async fn download(
         &self,
         url: &str,
@@ -179,23 +189,21 @@ impl Http {
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let mut last_error = None;
-        for attempt in 0..3 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
-            }
-            match self.download_once(url, dest, hash, on_progress).await {
+        let mut failed = 0;
+        loop {
+            let error = match self.download_once(url, dest, hash, on_progress).await {
                 Ok(()) => return Ok(()),
-                Err(error) => {
-                    tracing::warn!(
-                        "download of {url} failed (attempt {}): {error:#}",
-                        attempt + 1
-                    );
-                    last_error = Some(error);
+                Err(error) => error,
+            };
+            failed += 1;
+            match DOWNLOAD.after(failed).filter(|_| error.worth_retrying()) {
+                Some(wait) => {
+                    tracing::warn!("download of {url} failed (try {failed}): {error}");
+                    tokio::time::sleep(wait).await;
                 }
+                None => return Err(error.into()),
             }
         }
-        Err(last_error.unwrap())
     }
 
     async fn download_once(
@@ -204,7 +212,7 @@ impl Http {
         dest: &Path,
         hash: Option<&Hash>,
         on_progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
-    ) -> Result<()> {
+    ) -> Result<(), RemoteError> {
         let mut response = self.get(url).await?;
         let total = response.content_length();
         let part = part_path(dest);
@@ -225,10 +233,11 @@ impl Http {
             let actual = hasher.finish();
             if &actual != hash.expected() {
                 let _ = tokio::fs::remove_file(&part).await;
-                bail!(
+                // Most likely damaged on the way: worth another try.
+                return Err(RemoteError::Unreachable(anyhow::anyhow!(
                     "{url} failed its hash check (expected {}, got {actual})",
                     hash.expected()
-                );
+                )));
             }
         }
         tokio::fs::rename(&part, dest).await?;
@@ -240,4 +249,66 @@ fn part_path(dest: &Path) -> std::path::PathBuf {
     let mut name = dest.file_name().unwrap_or_default().to_os_string();
     name.push(".part");
     dest.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+
+    /// A web server on this computer that answers every request with
+    /// `status`, and counts the requests.
+    async fn server(status: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file.jar", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut request = [0u8; 1024];
+                let _ = socket.read(&mut request).await;
+                let reply =
+                    format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        (url, count)
+    }
+
+    #[tokio::test]
+    async fn downloads_retry_only_what_could_work_next_time() {
+        // reqwest would send local requests through a configured proxy.
+        let http = Http {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("file.jar");
+
+        let (missing, asked) = server("404 Not Found").await;
+        assert!(
+            http.download(&missing, &dest, None, &|_, _| {})
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "a missing file is asked for once"
+        );
+
+        let (busy, asked) = server("503 Service Unavailable").await;
+        let error = http
+            .download(&busy, &dest, None, &|_, _| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            3,
+            "a busy server is tried three times"
+        );
+        assert!(RemoteError::is_worth_retrying(&error));
+    }
 }

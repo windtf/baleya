@@ -11,6 +11,7 @@
 //! Tokens are kept in `<root>/account.json`, readable only by the user.
 
 use crate::paths::Dirs;
+use crate::remote::RemoteError;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -113,7 +114,7 @@ impl Account {
     }
 
     /// A valid access token for Microsoft Graph.
-    pub async fn access_token(&self) -> Result<String> {
+    pub async fn access_token(&self) -> Result<String, RemoteError> {
         let mut saved = self.saved.lock().await;
         if saved.tokens.expires_at > now() + REFRESH_MARGIN {
             return Ok(saved.tokens.access_token.clone());
@@ -127,10 +128,13 @@ impl Account {
         )
         .await
         .map_err(|e| match e {
-            TokenError::Refused(why) => {
-                anyhow!("your Microsoft sign-in has expired or was revoked; sign in again ({why})")
+            TokenError::Refused(why) => RemoteError::Denied(anyhow!(
+                "your Microsoft sign-in has expired or was revoked; sign in again ({why})"
+            )),
+            TokenError::Other(e) if e.chain().any(|c| c.is::<reqwest::Error>()) => {
+                RemoteError::unreachable(e, "could not reach Microsoft to refresh your sign-in")
             }
-            TokenError::Other(e) => e,
+            TokenError::Other(e) => RemoteError::Failed(e),
         })?;
         saved.tokens = tokens;
         save(&self.file, &saved)?;

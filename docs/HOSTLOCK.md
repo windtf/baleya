@@ -146,6 +146,7 @@ a newly taken lock; Baleya does not do this yet.
 | The host crashes or is force-quit | The lock goes stale in two minutes; the same computer can take it back at once. |
 | The host's laptop sleeps | Others may take over after two minutes. On waking, its next heartbeat or upload finds the newer lock, and it stops without uploading. |
 | The network drops for under two minutes | Heartbeats fail and are retried; nobody can take over; nothing is lost. |
+| OneDrive refuses: the host signed out, or was removed from the realm | Trying again cannot help, so the heartbeat stops and hosting ends. The last upload is refused too, so the lock is kept, not released, and goes stale in two minutes. |
 | Two friends click Host at the same moment | One creates the next lock file; the other is told who is hosting. |
 | A heartbeat file is damaged | It counts as a heartbeat written when the file last changed, so the lock still goes stale. |
 | A lock file is damaged | It still counts as a lock, taken by whoever OneDrive says created it, or by "Someone". It goes stale like any other. A damaged newer lock still tells the old host it lost. |

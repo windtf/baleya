@@ -267,7 +267,7 @@ pub async fn delete(drive: &Drive, realm: &Realm) -> Result<()> {
         bail!("only the owner can delete a realm");
     }
     let at = realm.at.as_ref().context("not a OneDrive realm")?;
-    drive.delete(at).await
+    Ok(drive.delete(at).await?)
 }
 
 #[derive(Serialize, Deserialize)]

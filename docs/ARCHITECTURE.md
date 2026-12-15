@@ -22,7 +22,7 @@ src/microsoft/  sign-in and OneDrive: account, onedrive
 src/realm/      shared worlds: realm (mod.rs), host, hostlock, snapshot,
                 region, store
 src/net/        letting friends in: tunnel, join, handshake
-src/            shared pieces: http, ids, paths, progress, util
+src/            shared pieces: http, ids, paths, progress, remote, util
 ```
 
 The modules, in the order a server needs them:
@@ -174,6 +174,13 @@ The modules, in the order a server needs them:
     over hosting, so the host knows to stop at once rather than retry.
   - `util::Retry` holds every retry rule: how many tries, and how long to
     wait between them.
+  - `remote::RemoteError` sorts every network failure by what to do next:
+    *unreachable* (busy or offline: try again), *denied* (signed out or
+    removed from a realm: the user must act) or *failed* (anything else).
+    The kind is set where the failure starts (an HTTP status, a dropped
+    connection, an expired sign-in), and retry code reads it instead of
+    guessing from the message. So a missing file or a full disk is
+    reported at once, not tried six times.
   - A job is running with progress or failed with a message, and a dialog
     is idle, busy, or failed, so no screen can show both.
 - `handshake`: reads the first packet of every Minecraft protocol: 1.7 and

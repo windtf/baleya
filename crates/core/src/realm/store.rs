@@ -10,10 +10,15 @@
 //! - [`LocalStore`]: a folder on disk, for tests.
 
 use crate::microsoft::onedrive::{Drive, ItemRef};
-use anyhow::{Context, Result};
+use crate::remote::RemoteError;
+use anyhow::Context;
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Every store call says what kind of failure it met, so callers know
+/// whether trying again could help; see [`RemoteError`].
+pub type Result<T, E = RemoteError> = std::result::Result<T, E>;
 
 /// A file or folder in a store.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,7 +251,9 @@ fn create_whole(to: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) -> 
     match linked {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("could not write {}", to.display())),
+        Err(e) => Err(anyhow::Error::new(e)
+            .context(format!("could not write {}", to.display()))
+            .into()),
     }
 }
 

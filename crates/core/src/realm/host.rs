@@ -627,12 +627,13 @@ impl Session {
                     });
                     return Ok(());
                 }
-                Err(error @ UploadError::LockLost(_)) => return Err(error.into()),
-                Err(UploadError::Failed(error)) => error,
+                Err(error) => error,
             };
+            // Only a store out of reach is worth waiting for. A lost lock, a
+            // refusal or a full disk will not fix itself.
             failed += 1;
-            let Some(wait) = LAST_SAVE.after(failed) else {
-                return Err(error);
+            let Some(wait) = LAST_SAVE.after(failed).filter(|_| error.worth_retrying()) else {
+                return Err(error.into());
             };
             tracing::warn!("saving failed, trying again: {error:#}");
             tokio::time::sleep(wait).await;

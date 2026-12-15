@@ -9,6 +9,7 @@
 //! Cloudflare forwards the bytes as they are.
 
 use crate::net::join;
+use crate::util::Retry;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use libcfd::{
@@ -155,15 +156,18 @@ struct ApiError {
     message: String,
 }
 
-/// Asks Cloudflare for a quick tunnel. A busy Cloudflare (5xx) or a real rate
-/// limit (429) is tried again, waiting longer each time.
+/// Asks Cloudflare for a quick tunnel. While Cloudflare is busy (5xx) or
+/// rate limiting (429), tries again, waiting longer each time: 2, 4, 8, 16
+/// and 32 seconds. Not reaching it at all fails at once: hosting already
+/// tries the whole tunnel again (`host::TUNNEL`), and waiting here too
+/// would keep a player on a blocked network waiting for minutes.
 async fn create_with_retries() -> Result<QuickTunnel> {
+    const CREATE: Retry = Retry::doubling(6, Duration::from_secs(2));
     let client = reqwest::Client::builder()
         .user_agent(CLOUDFLARED_AGENT)
         .timeout(Duration::from_secs(15))
         .build()?;
-    let waits = [2, 4, 8, 16, 30];
-    let mut attempt = 0;
+    let mut failed = 0;
     loop {
         let reply = client
             .post(QUICK_TUNNEL_API)
@@ -172,9 +176,10 @@ async fn create_with_retries() -> Result<QuickTunnel> {
             .await
             .context("could not reach Cloudflare")?;
         let status = reply.status();
-        if (status.as_u16() == 429 || status.is_server_error()) && attempt < waits.len() {
-            tokio::time::sleep(Duration::from_secs(waits[attempt])).await;
-            attempt += 1;
+        let busy = status.as_u16() == 429 || status.is_server_error();
+        failed += 1;
+        if let (true, Some(wait)) = (busy, CREATE.after(failed)) {
+            tokio::time::sleep(wait).await;
             continue;
         }
         let body = reply

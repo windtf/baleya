@@ -4,13 +4,17 @@
 //! realm in your own OneDrive and one a friend shared with you.
 
 use crate::microsoft::account::Account;
+use crate::remote::RemoteError;
 use crate::util::Retry;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, anyhow};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Every OneDrive call says what kind of failure it met; see [`RemoteError`].
+type Result<T, E = RemoteError> = std::result::Result<T, E>;
 
 const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 /// Tries while OneDrive is busy or a transfer breaks: six in all, 1, 2, 4,
@@ -165,8 +169,8 @@ impl Drive {
         }
     }
 
-    /// Sends a Graph request, retrying when OneDrive asks us to slow down
-    /// or briefly fails. Returns the response whatever its status.
+    /// Sends a Graph request, retrying while OneDrive is busy or out of
+    /// reach. Returns the response whatever its status.
     async fn send(
         &self,
         method: Method,
@@ -178,36 +182,47 @@ impl Drive {
         } else {
             format!("{GRAPH}{path}")
         };
-        let mut attempt = 0;
+        let mut failed = 0;
         loop {
-            let token = self.account.access_token().await?;
-            let mut request = self.http.request(method.clone(), &url).bearer_auth(token);
-            if let Some((content_type, bytes)) = &body {
-                request = request
-                    .header(reqwest::header::CONTENT_TYPE, *content_type)
-                    .body(bytes.clone());
-            }
-            let response = request.send().await.context("could not reach OneDrive")?;
-            self.read_clock(&response);
-            let status = response.status();
-            let busy = status == StatusCode::TOO_MANY_REQUESTS
-                || status == StatusCode::SERVICE_UNAVAILABLE
-                || status == StatusCode::BAD_GATEWAY
-                || status == StatusCode::GATEWAY_TIMEOUT;
-            attempt += 1;
-            if let (true, Some(wait)) = (busy, BUSY.after(attempt)) {
-                // OneDrive may say how long to wait.
-                let asked = response
+            let sent = self.send_once(&method, &url, &body).await;
+            // OneDrive may say how long to wait.
+            let asked = match &sent {
+                Ok(response) if is_busy(response.status()) => response
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok())
-                    .map(Duration::from_secs);
-                tokio::time::sleep(asked.unwrap_or(wait).min(Duration::from_secs(60))).await;
-                continue;
-            }
-            return Ok(response);
+                    .map(Duration::from_secs),
+                Err(error) if error.worth_retrying() => None,
+                _ => return sent,
+            };
+            failed += 1;
+            let Some(wait) = BUSY.after(failed) else {
+                return sent;
+            };
+            tokio::time::sleep(asked.unwrap_or(wait).min(Duration::from_secs(60))).await;
         }
+    }
+
+    async fn send_once(
+        &self,
+        method: &Method,
+        url: &str,
+        body: &Option<(&'static str, Vec<u8>)>,
+    ) -> Result<reqwest::Response> {
+        let token = self.account.access_token().await?;
+        let mut request = self.http.request(method.clone(), url).bearer_auth(token);
+        if let Some((content_type, bytes)) = body {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, *content_type)
+                .body(bytes.clone());
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| RemoteError::unreachable(e, "could not reach OneDrive"))?;
+        self.read_clock(&response);
+        Ok(response)
     }
 
     fn read_clock(&self, response: &reqwest::Response) {
@@ -231,12 +246,9 @@ impl Drive {
         let response = self.send(method, path, body).await?;
         let status = response.status();
         if !status.is_success() {
-            bail!("{}", graph_error(status, response).await);
+            return Err(graph_error(status, response).await);
         }
-        response
-            .json()
-            .await
-            .context("unexpected answer from OneDrive")
+        Ok(response.json().await?)
     }
 
     /// Baleya's app folder in your OneDrive (`Apps/Baleya`), where your
@@ -268,7 +280,7 @@ impl Drive {
         match response.status() {
             StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => Ok(None),
             s if s.is_success() => Ok(Some(response.json().await?)),
-            s => bail!("{}", graph_error(s, response).await),
+            s => Err(graph_error(s, response).await),
         }
     }
 
@@ -280,7 +292,7 @@ impl Drive {
         match response.status() {
             StatusCode::NOT_FOUND => Ok(None),
             s if s.is_success() => Ok(Some(response.json().await?)),
-            s => bail!("{}", graph_error(s, response).await),
+            s => Err(graph_error(s, response).await),
         }
     }
 
@@ -329,11 +341,10 @@ impl Drive {
         match response.status() {
             s if s.is_success() => Ok(response.json().await?),
             // Someone made it a moment ago.
-            StatusCode::CONFLICT => self
-                .child(parent, name)
-                .await?
-                .ok_or_else(|| anyhow!("OneDrive says {name} exists but cannot find it")),
-            s => bail!("{}", graph_error(s, response).await),
+            StatusCode::CONFLICT => self.child(parent, name).await?.ok_or_else(|| {
+                RemoteError::Failed(anyhow!("OneDrive says {name} exists but cannot find it"))
+            }),
+            s => Err(graph_error(s, response).await),
         }
     }
 
@@ -361,7 +372,7 @@ impl Drive {
         match response.status() {
             s if s.is_success() => Ok(Some(response.json().await?)),
             StatusCode::CONFLICT => Ok(None),
-            s => bail!("{}", graph_error(s, response).await),
+            s => Err(graph_error(s, response).await),
         }
     }
 
@@ -399,9 +410,13 @@ impl Drive {
             .get(&url)
             .send()
             .await
-            .context("could not reach OneDrive")?;
+            .map_err(|e| RemoteError::unreachable(e, "could not reach OneDrive"))?;
         if !response.status().is_success() {
-            bail!("could not download {}: {}", file.name, response.status());
+            let status = response.status();
+            return Err(RemoteError::from_status(
+                status,
+                format!("could not download {}: {status}", file.name),
+            ));
         }
         Ok(response.bytes().await?.to_vec())
     }
@@ -417,7 +432,7 @@ impl Drive {
             .await?;
         match response.status() {
             s if s.is_success() || s == StatusCode::NOT_FOUND => Ok(()),
-            s => bail!("{}", graph_error(s, response).await),
+            s => Err(graph_error(s, response).await),
         }
     }
 
@@ -435,7 +450,7 @@ impl Drive {
         match response.status() {
             StatusCode::NOT_FOUND => Ok(None),
             s if s.is_success() => Ok(Some(response.json().await?)),
-            s => bail!("{}", graph_error(s, response).await),
+            s => Err(graph_error(s, response).await),
         }
     }
 
@@ -454,7 +469,7 @@ impl Drive {
         }
         if !response.status().is_success() {
             let status = response.status();
-            bail!("{}", graph_error(status, response).await);
+            return Err(graph_error(status, response).await);
         }
         #[derive(Deserialize)]
         struct Page {
@@ -495,7 +510,7 @@ impl Drive {
         match response.status() {
             s if s.is_success() => Ok(Some(response.json().await?)),
             StatusCode::CONFLICT => Ok(None),
-            s => bail!("{}", graph_error(s, response).await),
+            s => Err(graph_error(s, response).await),
         }
     }
 
@@ -551,7 +566,7 @@ impl Drive {
             .await?;
         match response.status() {
             StatusCode::CONFLICT => return Ok(false),
-            s if !s.is_success() => bail!("{}", graph_error(s, response).await),
+            s if !s.is_success() => return Err(graph_error(s, response).await),
             _ => {}
         }
         let session: Session = response
@@ -591,14 +606,24 @@ impl Drive {
                         match (BUSY.after(attempt), sent) {
                             (Some(wait), _) => tokio::time::sleep(wait).await,
                             (None, Ok(r)) => break r,
-                            (None, Err(e)) => return Err(e).context("could not reach OneDrive"),
+                            (None, Err(e)) => {
+                                return Err(RemoteError::unreachable(
+                                    e,
+                                    "could not reach OneDrive",
+                                ));
+                            }
                         }
                     }
                 }
             };
             match response.status() {
                 StatusCode::CONFLICT => return Ok(false),
-                s if !s.is_success() => bail!("could not upload {path}: {s}"),
+                s if !s.is_success() => {
+                    return Err(RemoteError::from_status(
+                        s,
+                        format!("could not upload {path}: {s}"),
+                    ));
+                }
                 _ => {}
             }
             offset += len;
@@ -634,15 +659,22 @@ impl Drive {
                     .get(&url)
                     .send()
                     .await
-                    .context("could not reach OneDrive")?;
+                    .map_err(|e| RemoteError::unreachable(e, "could not reach OneDrive"))?;
                 if !response.status().is_success() {
-                    bail!("could not download {}: {}", file.name, response.status());
+                    let status = response.status();
+                    return Err(RemoteError::from_status(
+                        status,
+                        format!("could not download {}: {status}", file.name),
+                    ));
                 }
                 let mut out = tokio::fs::File::create(&tmp).await?;
                 let mut stream = response.bytes_stream();
                 while let Some(chunk) = stream.next().await {
-                    out.write_all(&chunk.context("the download was cut off")?)
-                        .await?;
+                    out.write_all(
+                        &chunk
+                            .map_err(|e| RemoteError::unreachable(e, "the download was cut off"))?,
+                    )
+                    .await?;
                 }
                 out.flush().await?;
                 Ok(())
@@ -652,7 +684,8 @@ impl Drive {
                 Ok(()) => break,
                 Err(e) => {
                     attempt += 1;
-                    match BUSY.after(attempt) {
+                    // A missing file or a full disk will not fix itself.
+                    match BUSY.after(attempt).filter(|_| e.worth_retrying()) {
                         Some(wait) => tokio::time::sleep(wait).await,
                         None => {
                             let _ = tokio::fs::remove_file(&tmp).await;
@@ -766,7 +799,7 @@ impl Drive {
             .await?;
         match response.status() {
             s if s.is_success() || s == StatusCode::NOT_FOUND => Ok(()),
-            s => bail!("{}", graph_error(s, response).await),
+            s => Err(graph_error(s, response).await),
         }
     }
 }
@@ -789,7 +822,20 @@ fn child_path(folder: &ItemRef, name: &str, rest: &str) -> String {
     )
 }
 
-async fn graph_error(status: StatusCode, response: reqwest::Response) -> String {
+/// Whether OneDrive asks us to slow down or is briefly down.
+fn is_busy(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::SERVICE_UNAVAILABLE
+        || status == StatusCode::BAD_GATEWAY
+        || status == StatusCode::GATEWAY_TIMEOUT
+}
+
+/// A failed Graph answer, sorted by its status.
+async fn graph_error(status: StatusCode, response: reqwest::Response) -> RemoteError {
+    RemoteError::from_status(status, graph_message(status, response).await)
+}
+
+async fn graph_message(status: StatusCode, response: reqwest::Response) -> String {
     #[derive(Deserialize)]
     struct Wrapper {
         error: Inner,

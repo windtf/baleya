@@ -19,6 +19,7 @@
 
 use crate::ids::{AccountId, Generation};
 use crate::realm::store::{Entry, SharedStore};
+use crate::remote::RemoteError;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -392,8 +393,9 @@ impl HostLock {
         Ok(Beat::Held)
     }
 
-    /// Beats every `beat_every` until the lock is lost or `stop` fires.
-    /// Returns how it ended. Network errors are retried: if they last past
+    /// Beats every `beat_every` until the lock is lost, `stop` fires, or
+    /// OneDrive refuses (then it returns `Held`, which a [`Lease`] reports
+    /// as [`Ended::Failed`]). Network errors are retried: if they last past
     /// `stale_after`, others may take the lock, which the next successful
     /// beat reports as [`Beat::Lost`].
     async fn keep_alive(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) -> Beat {
@@ -407,6 +409,14 @@ impl HostLock {
             match self.beat().await {
                 Ok(Beat::Held) => {}
                 Ok(lost) => return lost,
+                // Refused (signed out, or removed from the realm): beating
+                // again will not help. The lease ends as failed.
+                Err(error) if matches!(RemoteError::find(&error), Some(RemoteError::Denied(_))) => {
+                    tracing::warn!("the host lock can no longer be refreshed: {error:#}");
+                    return Beat::Held;
+                }
+                // Out of reach: keep trying. If it lasts past `stale_after`,
+                // others may take over, which the next beat reports.
                 Err(error) => tracing::warn!("could not refresh the host lock: {error:#}"),
             }
         }
@@ -604,6 +614,8 @@ mod tests {
         }
     }
 
+    use crate::realm::store::Result as StoreResult;
+
     /// A store that, like OneDrive, records who created each file: here
     /// always the same account.
     struct Signed(crate::realm::store::LocalStore);
@@ -613,7 +625,7 @@ mod tests {
         fn now(&self) -> jiff::Timestamp {
             self.0.now()
         }
-        async fn list(&self, dir: &str) -> Result<Vec<Entry>> {
+        async fn list(&self, dir: &str) -> StoreResult<Vec<Entry>> {
             let mut entries = self.0.list(dir).await?;
             for entry in &mut entries {
                 entry.author = Some(crate::realm::store::Author {
@@ -623,25 +635,25 @@ mod tests {
             }
             Ok(entries)
         }
-        async fn stat(&self, path: &str) -> Result<Option<Entry>> {
+        async fn stat(&self, path: &str) -> StoreResult<Option<Entry>> {
             self.0.stat(path).await
         }
-        async fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        async fn read(&self, path: &str) -> StoreResult<Option<Vec<u8>>> {
             self.0.read(path).await
         }
-        async fn create_new(&self, path: &str, bytes: Vec<u8>) -> Result<bool> {
+        async fn create_new(&self, path: &str, bytes: Vec<u8>) -> StoreResult<bool> {
             self.0.create_new(path, bytes).await
         }
-        async fn put(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
+        async fn put(&self, path: &str, bytes: Vec<u8>) -> StoreResult<()> {
             self.0.put(path, bytes).await
         }
-        async fn upload_new(&self, path: &str, file: &std::path::Path) -> Result<bool> {
+        async fn upload_new(&self, path: &str, file: &std::path::Path) -> StoreResult<bool> {
             self.0.upload_new(path, file).await
         }
-        async fn download(&self, path: &str, to: &std::path::Path) -> Result<()> {
+        async fn download(&self, path: &str, to: &std::path::Path) -> StoreResult<()> {
             self.0.download(path, to).await
         }
-        async fn delete(&self, path: &str) -> Result<()> {
+        async fn delete(&self, path: &str) -> StoreResult<()> {
             self.0.delete(path).await
         }
     }
