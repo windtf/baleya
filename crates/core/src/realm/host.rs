@@ -13,7 +13,9 @@
 
 use crate::Launcher;
 use crate::progress::{Progress, Reporter};
-use crate::realm::hostlock::{self, Beat, HostLock, HostState, LockInfo, Me, Take, Timing};
+use crate::realm::hostlock::{
+    self, Ended, HostLock, HostState, Lease, LockInfo, Me, Released, Take, Timing,
+};
 use crate::realm::snapshot::{self, LocalState, Manifest, UploadError};
 use crate::realm::{self, Realm};
 use crate::server::runner::{self, RunningServer, ServerEvent};
@@ -153,8 +155,8 @@ pub async fn start(
     me: &Me,
     options: HostOptions,
 ) -> Result<Start> {
-    let lock = match hostlock::take(&realm.store, me, options.timing).await? {
-        Take::Taken(lock) => lock,
+    let lease = match hostlock::take(&realm.store, me, options.timing).await? {
+        Take::Taken(lease) => lease,
         Take::Held { lock, heartbeat } => {
             return Ok(Start::Held {
                 lock,
@@ -165,7 +167,7 @@ pub async fn start(
     let dir = match realm::local_dir_or_new(launcher, realm) {
         Ok(dir) => dir,
         Err(error) => {
-            let _ = lock.release().await;
+            let _ = lease.release().await;
             return Err(error);
         }
     };
@@ -177,13 +179,13 @@ pub async fn start(
         stop,
         server,
         done,
-        lock: lock.clone(),
+        lock: lease.shared(),
         dir: dir.clone(),
     };
     let session = Session {
         launcher: launcher.clone(),
         realm: realm.clone(),
-        lock,
+        lock: lease.shared(),
         dir,
         options,
         events: events.clone(),
@@ -191,7 +193,7 @@ pub async fn start(
     };
     // Boxed as `Send` here, where the compiler can see it is.
     let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> =
-        Box::pin(session.run(stop_rx));
+        Box::pin(session.run(lease, stop_rx));
     tokio::spawn(async move {
         let ended = run.await;
         let _ = events.send(HostEvent::Ended(ended.map_err(|e| format!("{e:#}"))));
@@ -209,8 +211,8 @@ pub async fn publish(
     server_id: &crate::ids::ServerId,
     reporter: &Reporter,
 ) -> Result<Manifest> {
-    let lock = match hostlock::take(&realm.store, me, Timing::default()).await? {
-        Take::Taken(lock) => lock,
+    let lease = match hostlock::take(&realm.store, me, Timing::default()).await? {
+        Take::Taken(lease) => lease,
         Take::Held { lock, .. } => bail!("{} is hosting this realm", lock.name),
     };
     let result = async {
@@ -218,13 +220,13 @@ pub async fn publish(
             bail!("this realm already has a server");
         }
         let dir = realm::link(launcher, server_id, realm)?;
-        lock.set_state(HostState::Saving).await?;
+        lease.set_state(HostState::Saving).await?;
         let mut state = LocalState::load(&dir);
         state.remote = None;
         let staged = snapshot::stage(&dir, &mut state).await?;
         snapshot::upload(
             &realm.store,
-            &lock,
+            &lease,
             &dir,
             &mut state,
             staged,
@@ -236,7 +238,7 @@ pub async fn publish(
         .map_err(anyhow::Error::from)
     }
     .await;
-    lock.release().await?;
+    lease.release().await?;
     result
 }
 
@@ -291,25 +293,20 @@ impl Session {
         })
     }
 
-    async fn run(self, mut stop: watch::Receiver<bool>) -> Result<()> {
-        let (beat_stop, beat_stopped) = watch::channel(false);
-        let mut alive = tokio::spawn(self.lock.clone().keep_alive(beat_stopped));
-
+    async fn run(self, mut lease: Lease, mut stop: watch::Receiver<bool>) -> Result<()> {
         let prepared = tokio::select! {
             prepared = self.prepare() => prepared,
-            lost = &mut alive => return self.lost(lost.unwrap_or(Beat::Held)),
+            ended = lease.ended() => return self.ended(ended),
         };
         let mut config = match prepared {
             Ok(config) => config,
             Err(error) => {
-                let _ = beat_stop.send(true);
-                let _ = self.lock.release().await;
+                let _ = lease.release().await;
                 return Err(error);
             }
         };
         if *stop.borrow() {
-            let _ = beat_stop.send(true);
-            self.lock.release().await?;
+            lease.release().await?;
             return Ok(());
         }
 
@@ -317,8 +314,7 @@ impl Session {
         let (server, mut console) = match runner::start(&self.launcher, &mut config).await {
             Ok(started) => started,
             Err(error) => {
-                let _ = beat_stop.send(true);
-                let _ = self.lock.release().await;
+                let _ = lease.release().await;
                 return Err(error);
             }
         };
@@ -372,9 +368,9 @@ impl Session {
                         break Ending::Stopped;
                     }
                 }
-                lost = &mut alive => break match lost {
-                    Ok(Beat::Lost(by)) => Ending::Lost(by),
-                    _ => Ending::HeartbeatEnded,
+                ended = lease.ended() => break match ended {
+                    Ended::Lost(by) => Ending::Lost(by),
+                    Ended::Failed => Ending::HeartbeatEnded,
                 },
                 Some(event) = tunnel_events.recv() => {
                     let Phase::Up(tunnel) = &mut phase else { continue };
@@ -433,7 +429,7 @@ impl Session {
             server.kill();
             server.wait().await;
             let _ = self.server.send(None);
-            return self.lost(Beat::Lost(by));
+            return self.lost(by);
         }
 
         // Stop the server, then upload with the lock held.
@@ -453,14 +449,10 @@ impl Session {
         self.say(HostEvent::Saving);
         self.status("Saving the world");
         let saved = self.save_stopped(&mut state).await;
-        let _ = beat_stop.send(true);
-        // The heartbeat task is still running, unless it ended the loop.
-        if !matches!(ending, Ending::HeartbeatEnded)
-            && let Ok(Beat::Lost(by)) = alive.await
-        {
-            return self.lost(Beat::Lost(by));
-        }
         if let Err(error) = &saved {
+            if let Some(by) = lease.abandon().await {
+                return self.lost(by);
+            }
             // The newest world is only on this computer. Not releasing
             // keeps others out until the lock goes stale (two minutes),
             // and this computer can take it straight back to try again.
@@ -469,8 +461,11 @@ impl Session {
                 "the world could not be uploaded, so it is still only on this computer: {error:#}"
             );
         }
-        let _ = snapshot::prune(&self.realm.store, 10).await;
-        self.lock.release().await?;
+        // Pruning is safe only while this computer holds the lock.
+        let _ = snapshot::prune(&self.lock, 10).await;
+        if let Released::Lost(by) = lease.release().await? {
+            return self.lost(by);
+        }
         if let Ending::NoTunnel(why) = ending {
             bail!(
                 "hosting stopped, because friends could not join: {}. \
@@ -515,12 +510,16 @@ impl Session {
         })
     }
 
-    fn lost(&self, beat: Beat) -> Result<()> {
-        if let Beat::Lost(by) = beat {
-            self.say(HostEvent::Lost(by.clone()));
-            bail!("{} took over hosting while this computer was away", by.name);
+    fn lost(&self, by: LockInfo) -> Result<()> {
+        self.say(HostEvent::Lost(by.clone()));
+        bail!("{} took over hosting while this computer was away", by.name);
+    }
+
+    fn ended(&self, ended: Ended) -> Result<()> {
+        match ended {
+            Ended::Lost(by) => self.lost(by),
+            Ended::Failed => bail!("the host lock stopped refreshing; host again to carry on"),
         }
-        Ok(())
     }
 
     /// Brings the server folder up to date and readies the server.

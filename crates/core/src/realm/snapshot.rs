@@ -507,27 +507,38 @@ fn stage_blocking(dir: &Path, state: &mut LocalState) -> Result<Staged> {
     })
 }
 
-/// The newest manifest in the store, if any.
+/// The newest manifest in the store, if any. One that cannot be read is
+/// skipped for the one before it, with a warning, so a damaged file never
+/// blocks a realm for good. One written by a newer Baleya is never skipped:
+/// hosting an older copy would throw away that newer world.
 pub async fn latest(store: &SharedStore) -> Result<Option<Manifest>> {
-    let Some(id) = manifest_ids(store).await?.pop() else {
-        return Ok(None);
-    };
-    let name = id.file_name();
-    let bytes = store
-        .read(&manifest_path(id))
-        .await?
-        .with_context(|| format!("{name} disappeared"))?;
-    let manifest: Manifest =
-        serde_json::from_slice(&bytes).with_context(|| format!("{name} is damaged"))?;
-    if manifest.format > FORMAT {
-        bail!("this realm was saved by a newer Baleya; update Baleya to host it");
+    for id in manifest_ids(store).await?.into_iter().rev() {
+        let name = id.file_name();
+        let Some(bytes) = store.read(&manifest_path(id)).await? else {
+            tracing::warn!("{name} disappeared; using the snapshot before it");
+            continue;
+        };
+        // Check the format first: a newer format may not parse here.
+        let format = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("format")?.as_u64());
+        if format.is_some_and(|f| f > u64::from(FORMAT)) {
+            bail!("this realm was saved by a newer Baleya; update Baleya to host it");
+        }
+        match serde_json::from_slice::<Manifest>(&bytes) {
+            Ok(manifest) => return Ok(Some(manifest)),
+            Err(error) => {
+                tracing::warn!("{name} is damaged ({error}); using the snapshot before it");
+            }
+        }
     }
-    Ok(Some(manifest))
+    Ok(None)
 }
 
 /// Uploads a staged snapshot and publishes its manifest, as the holder of
-/// `lock`. Refuses with [`UploadError::LockLost`] if the lock was taken over. `launcher` lets jars be
-/// looked up on Modrinth; without it every new file is uploaded.
+/// `lock`. Refuses with [`UploadError::LockLost`] if the lock was taken
+/// over. `launcher` lets jars be looked up on Modrinth; without it every new
+/// file is uploaded.
 pub async fn upload(
     store: &SharedStore,
     lock: &HostLock,
@@ -1023,8 +1034,14 @@ async fn fetch(
 
 /// Deletes old snapshots, keeping the newest `keep`, and blobs no remaining
 /// snapshot uses. Blobs younger than an hour stay: a host may be uploading
-/// them for a snapshot it has not published yet.
-pub async fn prune(store: &SharedStore, keep: usize) -> Result<()> {
+/// them for a snapshot it has not published yet. Only the holder of the
+/// lock may prune, since it alone knows no other host is uploading; a host
+/// that lost the lock prunes nothing.
+pub async fn prune(lock: &HostLock, keep: usize) -> Result<()> {
+    if let Beat::Lost(_) = lock.check().await? {
+        return Ok(());
+    }
+    let store = lock.store();
     let manifests = manifest_ids(store).await?;
     let cut = manifests.len().saturating_sub(keep);
     for &id in &manifests[..cut] {
@@ -1084,7 +1101,7 @@ mod tests {
         }
     }
 
-    async fn host(store: &SharedStore, machine: &str) -> Arc<HostLock> {
+    async fn host(store: &SharedStore, machine: &str) -> hostlock::Lease {
         let me = Me {
             account: crate::ids::AccountId::new(machine),
             name: machine.into(),
@@ -1143,6 +1160,7 @@ mod tests {
         upload(&store, &lock, a.path(), &mut state, staged, None, &quiet)
             .await
             .unwrap();
+        let a_lock = lock.shared();
         lock.release().await.unwrap();
 
         // B hosts: gets A's server, and loses a stray file of its own.
@@ -1189,7 +1207,7 @@ mod tests {
         // A slept through B's takeover: its upload is refused.
         write(a.path(), "world/level.dat", "stale");
         let staged = stage(a.path(), &mut state).await.unwrap();
-        let refused = upload(&store, &lock, a.path(), &mut state, staged, None, &quiet).await;
+        let refused = upload(&store, &a_lock, a.path(), &mut state, staged, None, &quiet).await;
         match refused {
             Err(UploadError::LockLost(by)) => assert_eq!(by, *lock_b.info()),
             Err(UploadError::Failed(error)) => panic!("refused for the wrong reason: {error:#}"),
@@ -1197,8 +1215,12 @@ mod tests {
         }
         assert_eq!(latest(&store).await.unwrap().unwrap().generation, 1.into());
 
+        // A host that lost the lock prunes nothing.
+        prune(&a_lock, 0).await.unwrap();
+        assert!(latest(&store).await.unwrap().is_some());
+
         // Pruning keeps what the newest snapshot needs.
-        prune(&store, 1).await.unwrap();
+        prune(&lock_b, 1).await.unwrap();
         let c = tempfile::tempdir().unwrap();
         pull(&store, c.path(), None, &quiet).await.unwrap();
         assert_eq!(
@@ -1265,7 +1287,7 @@ mod tests {
         assert_eq!(third.manifest.files[path].patches.len(), 2);
 
         // Pruning keeps the base and both patches.
-        prune(&store, 1).await.unwrap();
+        prune(&lock, 1).await.unwrap();
         let c = tempfile::tempdir().unwrap();
         pull(&store, c.path(), None, &quiet).await.unwrap();
         same(c.path(), &sample_changed(2));
@@ -1287,5 +1309,33 @@ mod tests {
             store_region(&copy, Some((small, old))).unwrap(),
             RegionWork::Patch { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_damaged_snapshot_falls_back_but_a_newer_one_is_never_skipped() {
+        let remote = tempfile::tempdir().unwrap();
+        let store: SharedStore = Arc::new(LocalStore::new(remote.path()));
+        let manifest = |seq: u64, format: u32| Manifest {
+            format,
+            generation: 1.into(),
+            seq,
+            by: "a".into(),
+            at: None,
+            files: BTreeMap::new(),
+        };
+        let put = |m: &Manifest| {
+            let store = store.clone();
+            let (path, bytes) = (manifest_path(m.id()), serde_json::to_vec(m).unwrap());
+            async move { assert!(store.create_new(&path, bytes).await.unwrap()) }
+        };
+        put(&manifest(1, 1)).await;
+        store
+            .create_new(&manifest_path(manifest(2, 1).id()), b"{damaged".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(latest(&store).await.unwrap().unwrap().seq, 1);
+
+        put(&manifest(3, FORMAT + 1)).await;
+        assert!(latest(&store).await.is_err());
     }
 }

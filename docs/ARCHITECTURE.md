@@ -27,7 +27,6 @@ src/            shared pieces: http, ids, paths, progress, util
 
 The modules, in the order a server needs them:
 
-
 - `mojang`: Minecraft versions and vanilla server jars.
 - `java`: downloads Temurin from the Adoptium API, one runtime per Java major
   version. On Apple Silicon it falls back to an Intel build for Java 8, which
@@ -143,7 +142,10 @@ The modules, in the order a server needs them:
   over, and the old host learns so on its next heartbeat. The host's name
   and account come from OneDrive's record of who created the lock file,
   not from what the lock file says, so nobody can host under another
-  name. Tested live: `tests/hostlock_live.rs`.
+  name. Holding the lock means holding a `Lease`, which beats on its own
+  and never leaves a realm locked for good. The full design, its rules and
+  what happens when things fail are in [HOSTLOCK.md](HOSTLOCK.md). Tested
+  live: `tests/hostlock_live.rs`.
 - `ids` and `util::RelPath`: rules kept by types.
   Each value is checked or normalized once, where it enters Baleya, so
   code that holds one never checks it again.

@@ -161,9 +161,8 @@ pub async fn holder(store: &SharedStore, timing: Timing) -> Result<Holder> {
 
 /// The result of trying to host.
 pub enum Take {
-    /// You hold the lock. Keep it alive with [`HostLock::beat`], or
-    /// [`HostLock::keep_alive`].
-    Taken(Arc<HostLock>),
+    /// You hold the lock, and its heartbeat already runs. See [`Lease`].
+    Taken(Lease),
     /// Someone else is hosting.
     Held {
         lock: LockInfo,
@@ -210,9 +209,123 @@ pub async fn take(store: &SharedStore, me: &Me, timing: Timing) -> Result<Take> 
         });
         lock.write_heartbeat().await?;
         lock.clean_up_older();
-        return Ok(Take::Taken(lock));
+        return Ok(Take::Taken(Lease::start(lock)));
     }
     anyhow::bail!("others kept taking the lock at the same moment; try again")
+}
+
+/// The only way to hold a realm's lock. While a lease lives, its heartbeat
+/// runs in the background, so the lock never goes stale while this computer
+/// hosts. It ends in one of two ways:
+///
+/// - [`Lease::release`]: let go, so anyone may host at once.
+/// - Dropping it (or [`Lease::abandon`]): stop the heartbeat without letting
+///   go. Others wait until the lock goes stale, two minutes, and this
+///   computer can take it straight back. This is what an error or a panic
+///   does, so a failure never leaves a realm locked for good.
+pub struct Lease {
+    lock: Arc<HostLock>,
+    stop: tokio::sync::watch::Sender<bool>,
+    beats: tokio::task::JoinHandle<Beat>,
+    ended: Option<Ended>,
+}
+
+/// Why a lease's heartbeat stopped by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// Someone took the lock over (this computer was quiet too long).
+    /// Stop hosting at once, and upload nothing.
+    Lost(LockInfo),
+    /// The heartbeat task failed.
+    Failed,
+}
+
+/// How a lease ended when this computer let go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Released {
+    /// Anyone may host now.
+    Released,
+    /// Someone had already taken over; nothing was released.
+    Lost(LockInfo),
+}
+
+impl Lease {
+    fn start(lock: Arc<HostLock>) -> Self {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let beats = tokio::spawn(lock.clone().keep_alive(stopped));
+        Self {
+            lock,
+            stop,
+            beats,
+            ended: None,
+        }
+    }
+
+    /// The lock, shared, for code that reports or uploads while the lease
+    /// lives. Holding it does not keep the lock: only the lease does.
+    pub fn shared(&self) -> Arc<HostLock> {
+        self.lock.clone()
+    }
+
+    /// Finishes only when the heartbeat stops by itself. Safe to use in
+    /// `select!`, and to call again: it gives the same answer.
+    pub async fn ended(&mut self) -> Ended {
+        if let Some(ended) = &self.ended {
+            return ended.clone();
+        }
+        let ended = match (&mut self.beats).await {
+            Ok(Beat::Lost(by)) => Ended::Lost(by),
+            Ok(Beat::Held) | Err(_) => Ended::Failed,
+        };
+        self.ended = Some(ended.clone());
+        ended
+    }
+
+    /// Stops the heartbeat. Returns the newer lock if someone took over.
+    async fn stop_beating(&mut self) -> Option<LockInfo> {
+        let _ = self.stop.send(true);
+        match &self.ended {
+            Some(Ended::Lost(by)) => Some(by.clone()),
+            Some(Ended::Failed) => None,
+            None => match (&mut self.beats).await {
+                Ok(Beat::Lost(by)) => Some(by),
+                _ => None,
+            },
+        }
+    }
+
+    /// Lets go, so anyone may host at once. Call after the last upload.
+    pub async fn release(mut self) -> Result<Released> {
+        if let Some(by) = self.stop_beating().await {
+            return Ok(Released::Lost(by));
+        }
+        Ok(match self.lock.release().await? {
+            Beat::Held => Released::Released,
+            Beat::Lost(by) => Released::Lost(by),
+        })
+    }
+
+    /// Stops the heartbeat without letting go; see [`Lease`]. Returns the
+    /// newer lock if someone had taken over.
+    pub async fn abandon(mut self) -> Option<LockInfo> {
+        self.stop_beating().await
+    }
+}
+
+/// A lease is used as its lock: to say what the host is doing, and to
+/// upload as its holder.
+impl std::ops::Deref for Lease {
+    type Target = HostLock;
+    fn deref(&self) -> &HostLock {
+        &self.lock
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        self.beats.abort();
+    }
 }
 
 /// A lock this computer holds.
@@ -247,7 +360,7 @@ impl HostLock {
     }
 
     /// Refreshes the heartbeat, after checking the lock is still ours.
-    pub async fn beat(&self) -> Result<Beat> {
+    async fn beat(&self) -> Result<Beat> {
         if let Some(newer) = self.newer_lock().await? {
             return Ok(Beat::Lost(newer));
         }
@@ -270,19 +383,20 @@ impl HostLock {
         self.write_heartbeat().await
     }
 
-    /// Lets go: anyone may host now. Call after the final upload.
-    pub async fn release(&self) -> Result<()> {
-        if self.newer_lock().await?.is_some() {
-            return Ok(());
+    /// Lets go: anyone may host now. Does nothing if someone took over.
+    async fn release(&self) -> Result<Beat> {
+        if let Some(newer) = self.newer_lock().await? {
+            return Ok(Beat::Lost(newer));
         }
-        self.set_state(HostState::Released).await
+        self.set_state(HostState::Released).await?;
+        Ok(Beat::Held)
     }
 
     /// Beats every `beat_every` until the lock is lost or `stop` fires.
     /// Returns how it ended. Network errors are retried: if they last past
     /// `stale_after`, others may take the lock, which the next successful
     /// beat reports as [`Beat::Lost`].
-    pub async fn keep_alive(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) -> Beat {
+    async fn keep_alive(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) -> Beat {
         let mut tick = tokio::time::interval(self.timing.beat_every);
         tick.tick().await;
         loop {
@@ -313,15 +427,15 @@ impl HostLock {
     /// A lock newer than ours, if someone took over.
     async fn newer_lock(&self) -> Result<Option<LockInfo>> {
         let locks = self.store.list(LOCKS).await?;
-        let Some((generation, _)) = highest(&locks) else {
+        let Some((generation, entry)) = highest(&locks) else {
             return Ok(None);
         };
         if generation <= self.info.generation {
             return Ok(None);
         }
-        Ok(Some(
-            read_json(&self.store, &lock_path(LOCKS, generation)).await?,
-        ))
+        // A newer lock file is proof enough that someone took over, even
+        // if it cannot be read.
+        Ok(Some(read_lock(&self.store, generation, &entry).await))
     }
 
     /// Deletes earlier locks and heartbeats, in the background.
@@ -350,26 +464,20 @@ async fn read_holder(store: &SharedStore, timing: Timing) -> Result<(Holder, Gen
     let Some((generation, lock_entry)) = highest(&locks) else {
         return Ok((Holder::Nobody { last: None }, Generation::NONE));
     };
-    let mut lock: LockInfo = read_json(store, &lock_path(LOCKS, generation)).await?;
-    // The lock file says who the host is, but any member could write any
-    // name there. Where the store records who created the file, believe
-    // that instead.
-    if let Some(author) = &lock_entry.author {
-        lock.account = AccountId::new(&author.id);
-        if !author.name.is_empty() {
-            lock.name = author.name.clone();
-        }
-    }
+    let lock = read_lock(store, generation, &lock_entry).await;
     let beat_path = lock_path(HEARTBEATS, generation);
     let (heartbeat, refreshed) = match store.stat(&beat_path).await? {
         Some(entry) => match store.read(&beat_path).await? {
-            Some(bytes) => (
-                Some(
-                    serde_json::from_slice::<Heartbeat>(&bytes)
-                        .context("the heartbeat is damaged")?,
-                ),
-                entry.modified,
-            ),
+            Some(bytes) => match serde_json::from_slice::<Heartbeat>(&bytes) {
+                Ok(heartbeat) => (Some(heartbeat), entry.modified),
+                // A damaged heartbeat must not keep the realm locked
+                // forever: count it as fresh when written, so it goes
+                // stale like any other.
+                Err(error) => {
+                    tracing::warn!("{beat_path} is damaged: {error}");
+                    (None, entry.modified)
+                }
+            },
             None => (None, lock_entry.modified),
         },
         // Taken a moment ago; its first heartbeat is on the way.
@@ -388,12 +496,37 @@ async fn read_holder(store: &SharedStore, timing: Timing) -> Result<(Holder, Gen
     Ok((holder, generation))
 }
 
-async fn read_json<T: serde::de::DeserializeOwned>(store: &SharedStore, path: &str) -> Result<T> {
-    let bytes = store
-        .read(path)
-        .await?
-        .with_context(|| format!("{path} disappeared"))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("{path} is damaged"))
+/// Reads who took lock `generation`. The lock file says who, but any member
+/// could write any name there, so where the store records who created the
+/// file, that wins. A lock file that cannot be read still counts as a lock:
+/// it is reported as taken by its creator, or by someone unknown.
+async fn read_lock(store: &SharedStore, generation: Generation, entry: &Entry) -> LockInfo {
+    let path = lock_path(LOCKS, generation);
+    let written = match store.read(&path).await {
+        Ok(Some(bytes)) => serde_json::from_slice::<LockInfo>(&bytes)
+            .map_err(|error| tracing::warn!("{path} is damaged: {error}"))
+            .ok(),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!("could not read {path}: {error:#}");
+            None
+        }
+    };
+    let mut lock = written.unwrap_or_else(|| LockInfo {
+        generation,
+        account: AccountId::new("unknown"),
+        name: "Someone".into(),
+        // Matches no install, so no computer takes it back as its own.
+        machine: String::new(),
+    });
+    lock.generation = generation;
+    if let Some(author) = &entry.author {
+        lock.account = AccountId::new(&author.id);
+        if !author.name.is_empty() {
+            lock.name = author.name.clone();
+        }
+    }
+    lock
 }
 
 fn lock_path(folder: &str, generation: Generation) -> String {
@@ -580,14 +713,93 @@ mod tests {
             panic!("a released realm is free");
         };
 
-        // A host that goes quiet loses the lock and learns it on its next beat.
+        // While a lease lives, its heartbeat keeps the lock past
+        // `stale_after`.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(matches!(
+            take(&store, &me("eager"), timing).await.unwrap(),
+            Take::Held { .. }
+        ));
+
+        // A host that goes quiet (its lease dropped, as after a crash)
+        // loses the lock, and learns so when it looks again.
+        let quiet_lock = quiet.shared();
+        drop(quiet);
         tokio::time::sleep(Duration::from_millis(2500)).await;
         let Take::Taken(eager) = take(&store, &me("eager"), timing).await.unwrap() else {
             panic!("a quiet host's lock is free to take");
         };
         assert_eq!(
-            quiet.beat().await.unwrap(),
+            quiet_lock.check().await.unwrap(),
             Beat::Lost(eager.info().clone())
         );
+    }
+
+    #[tokio::test]
+    async fn damaged_files_never_lock_a_realm_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: SharedStore = Arc::new(crate::realm::store::LocalStore::new(dir.path()));
+        let timing = Timing {
+            beat_every: Duration::from_millis(100),
+            stale_after: Duration::from_secs(1),
+        };
+        let Take::Taken(first) = take(&store, &me("first"), timing).await.unwrap() else {
+            panic!("the realm was free");
+        };
+        let first_lock = first.shared();
+        drop(first);
+
+        // Its heartbeat and lock file are damaged: the realm is still
+        // hosted until it goes stale, and free after.
+        let generation = first_lock.generation();
+        store
+            .put(&lock_path(HEARTBEATS, generation), b"{not json".to_vec())
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join(lock_path(LOCKS, generation)), b"{not json").unwrap();
+        assert!(matches!(
+            holder(&store, timing).await.unwrap(),
+            Holder::Host { .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let Take::Taken(second) = take(&store, &me("second"), timing).await.unwrap() else {
+            panic!("a damaged, stale lock must not block the realm");
+        };
+
+        // A newer lock that cannot be read still means "you lost".
+        std::fs::write(
+            dir.path().join(lock_path(LOCKS, second.generation())),
+            b"{not json",
+        )
+        .unwrap();
+        assert!(matches!(first_lock.check().await.unwrap(), Beat::Lost(_)));
+        assert_eq!(second.release().await.unwrap(), Released::Released);
+    }
+
+    #[tokio::test]
+    async fn a_lease_that_lost_its_lock_releases_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: SharedStore = Arc::new(crate::realm::store::LocalStore::new(dir.path()));
+        let timing = Timing {
+            beat_every: Duration::from_millis(100),
+            stale_after: Duration::from_secs(1),
+        };
+        let Take::Taken(mut first) = take(&store, &me("m"), timing).await.unwrap() else {
+            panic!("the realm was free");
+        };
+        // The same computer, restarted, takes its own lock back.
+        let Take::Taken(second) = take(&store, &me("m"), timing).await.unwrap() else {
+            panic!("a computer may take back its own lock");
+        };
+        assert_eq!(first.ended().await, Ended::Lost(second.info().clone()));
+        assert_eq!(
+            first.release().await.unwrap(),
+            Released::Lost(second.info().clone())
+        );
+        assert!(matches!(
+            holder(&store, timing).await.unwrap(),
+            Holder::Host { .. }
+        ));
+        assert_eq!(second.release().await.unwrap(), Released::Released);
     }
 }
