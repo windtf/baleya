@@ -1199,7 +1199,17 @@ impl LockMachine {
             },
             Event::AdoptRefused => self.pull_failed(Step::AlreadyHosted, orders),
             Event::AdoptFailed => self.pull_failed(Step::Adopt, orders),
-            Event::ServerStarted => {}
+            // The process runs and its port is fixed: open the tunnel now,
+            // so Cloudflare publishes it while the server boots. Probing
+            // waits until the server is up.
+            Event::ServerStarted => match (self.stage, self.server, self.tunnel) {
+                (Stage::Running, Server::Starting, Tunnel::Off) => {
+                    if self.settings.tunnel {
+                        self.open_tunnel(orders);
+                    }
+                }
+                _ => {}
+            },
             Event::ServerStartFailed => self.on_server_gone(true, orders),
             Event::ServerReady => match (self.stage, self.server) {
                 (Stage::Running, Server::Starting) => {
@@ -1207,9 +1217,6 @@ impl LockMachine {
                     self.last_push = self.now;
                     self.next_check = add(self.now, self.settings.check_every);
                     orders.push(Order::Tell { news: News::Ready });
-                    if self.settings.tunnel {
-                        self.open_tunnel(orders);
-                    }
                 }
                 _ => {}
             },

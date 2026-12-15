@@ -130,10 +130,13 @@ The modules, in the order a server needs them:
   apply the patches in order. Once a region's patches add up to its own
   size, the next save stores it whole again.
 - `host`: hosting a realm: takes the lock, downloads what changed, runs the
-  server, opens the tunnel, and only then marks the realm running, so
-  nobody sees a realm they cannot join. "Open" means more than registered:
+  server, opens the tunnel as soon as the server's process starts (so
+  Cloudflare publishes it while the server boots), and marks the realm
+  running only once friends can reach it, so nobody sees a realm they
+  cannot join. "Open" means more than registered:
   Cloudflare publishes a new tunnel's name and route some minutes after it
-  connects (two to four in our runs), so the host probes its own tunnel through every edge address
+  connects (two to eight in our runs), so the host probes its own tunnel
+  through every edge address
   (`join::probe`) and says it is running only after three probes in a row
   pass, five seconds apart. After eight minutes it warns that friends
   cannot reach the tunnel yet, and keeps probing. If the tunnel fails three times,
