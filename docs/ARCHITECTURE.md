@@ -132,10 +132,11 @@ The modules, in the order a server needs them:
 - `host`: hosting a realm: takes the lock, downloads what changed, runs the
   server, opens the tunnel, and only then marks the realm running, so
   nobody sees a realm they cannot join. "Open" means more than registered:
-  Cloudflare's edges learn a new tunnel's route over seconds to a minute
-  and a half, so the host probes its own tunnel through every edge address
+  Cloudflare publishes a new tunnel's name and route some minutes after it
+  connects (two to four in our runs), so the host probes its own tunnel through every edge address
   (`join::probe`) and says it is running only after three probes in a row
-  pass, five seconds apart. If the tunnel fails three times,
+  pass, five seconds apart. After eight minutes it warns that friends
+  cannot reach the tunnel yet, and keeps probing. If the tunnel fails three times,
   ten seconds apart, it stops, saves and hands the realm back. It saves
   while running (`save-off`,
   `save-all flush`, copy, `save-on`, upload), and hands the realm back on

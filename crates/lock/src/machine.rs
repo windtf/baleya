@@ -153,8 +153,9 @@ pub const TUNNEL_WAIT: u64 = 10_000;
 pub const PROBES_NEEDED: u64 = 3;
 pub const PROBE_EVERY: u64 = 5_000;
 /// After this long without passing, the host is told friends cannot reach
-/// the tunnel yet. Probing goes on.
-pub const PROBE_LIMIT: u64 = 180_000;
+/// the tunnel yet. Probing goes on. Cloudflare can take several minutes to
+/// publish a new tunnel, so warning sooner would only cry wolf.
+pub const PROBE_LIMIT: u64 = 480_000;
 /// Tries at the last save, after the server stopped.
 pub const SAVE_TRIES: u64 = 5;
 

@@ -129,10 +129,11 @@ async fn bytes_cross_a_real_tunnel() {
     let proxy_port = proxy.local_addr().unwrap().port();
     tokio::spawn(join::serve(proxy, target));
 
-    // Cloudflare's edges learn a new tunnel's route over seconds to a
-    // minute and a half. Wait for it as a host does: probes passing three
-    // times in a row.
-    let deadline = Instant::now() + Duration::from_secs(180);
+    // Cloudflare publishes a new tunnel's name and route some minutes after
+    // it connects: two to four in our runs, up to eight in others' reports.
+    // Until then its edges answer 530. Wait for it as a host does: probes
+    // passing three times in a row.
+    let deadline = Instant::now() + Duration::from_secs(600);
     let mut passed = 0;
     while passed < 3 {
         match join::probe(&host.tunnel_host).await {

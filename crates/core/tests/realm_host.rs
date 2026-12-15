@@ -193,12 +193,12 @@ async fn player(port: u16, version: &str, args: &[&str]) -> String {
     unreachable!()
 }
 
-/// Like [`player`], but keeps trying for up to three minutes. The host says
+/// Like [`player`], but keeps trying for up to ten minutes. The host says
 /// it is running only once its own probes pass, but an edge far from the
 /// host may learn the tunnel's route later; until then the friend is told
 /// the connection is not ready.
 async fn player_through_tunnel(port: u16, version: &str, args: &[&str]) -> String {
-    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
     let mut attempt = 0;
     loop {
         attempt += 1;
