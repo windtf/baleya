@@ -1032,6 +1032,15 @@ impl LockMachine {
         ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
     {
         self.stage = Stage::Pulling;
+        // Cloudflare takes minutes to route a new tunnel, so open it now,
+        // while the realm downloads and the server boots. Friends are told
+        // the server is starting until it is; probing waits until it is up.
+        if self.settings.tunnel {
+            match self.tunnel {
+                Tunnel::Off => self.open_tunnel(orders),
+                _ => {}
+            }
+        }
         match self.mode {
             Mode::Host => {
                 orders.push(Order::Tell { news: News::Downloading });
@@ -1199,17 +1208,7 @@ impl LockMachine {
             },
             Event::AdoptRefused => self.pull_failed(Step::AlreadyHosted, orders),
             Event::AdoptFailed => self.pull_failed(Step::Adopt, orders),
-            // The process runs and its port is fixed: open the tunnel now,
-            // so Cloudflare publishes it while the server boots. Probing
-            // waits until the server is up.
-            Event::ServerStarted => match (self.stage, self.server, self.tunnel) {
-                (Stage::Running, Server::Starting, Tunnel::Off) => {
-                    if self.settings.tunnel {
-                        self.open_tunnel(orders);
-                    }
-                }
-                _ => {}
-            },
+            Event::ServerStarted => {}
             Event::ServerStartFailed => self.on_server_gone(true, orders),
             Event::ServerReady => match (self.stage, self.server) {
                 (Stage::Running, Server::Starting) => {
@@ -1340,15 +1339,15 @@ impl LockMachine {
                 _ => {}
             },
             Event::TunnelOpened => match (self.stage, self.tunnel) {
-                (Stage::Running, Tunnel::Opening) => self.tunnel = Tunnel::Registering,
+                (Stage::Pulling | Stage::Running, Tunnel::Opening) => self.tunnel = Tunnel::Registering,
                 _ => {}
             },
             Event::TunnelOpenFailed => match (self.stage, self.tunnel) {
-                (Stage::Running, Tunnel::Opening) => self.tunnel_failed(orders),
+                (Stage::Pulling | Stage::Running, Tunnel::Opening) => self.tunnel_failed(orders),
                 _ => {}
             },
             Event::TunnelConnected => match (self.stage, self.tunnel) {
-                (Stage::Running, Tunnel::Registering) => {
+                (Stage::Pulling | Stage::Running, Tunnel::Registering) => {
                     // Registered, but friends may not reach it yet: stay
                     // "starting" until the probes pass.
                     orders.push(Order::Tell { news: News::CheckingTunnel });
@@ -1363,7 +1362,7 @@ impl LockMachine {
                 _ => {}
             },
             Event::TunnelFailed => match self.stage {
-                Stage::Running => match self.tunnel {
+                Stage::Pulling | Stage::Running => match self.tunnel {
                     Tunnel::Registering | Tunnel::Probing { .. } | Tunnel::Up => {
                         // Nobody can join until it is back.
                         match self.tunnel {

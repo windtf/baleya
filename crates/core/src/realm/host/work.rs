@@ -5,14 +5,14 @@
 use super::Ctx;
 use super::shell::Answer;
 use crate::ids::ManifestId;
-use crate::net::tunnel::{self, HostTunnel, TunnelEvent};
+use crate::net::tunnel::{self, HostTunnel, ServerPort, TunnelEvent};
 use crate::realm::hostlock::{self, HostState};
 use crate::realm::snapshot::{self, LocalState, Manifest, Published, Uploaded};
 use crate::realm::trace::manifest_id;
 use crate::realm::{self};
 use crate::remote::RemoteError;
 use crate::server::runner::{self, RunningServer};
-use crate::{ids::TunnelHost, net::join, server::eula, server::instance, server::network};
+use crate::{ids::TunnelHost, net::join, server::eula, server::instance};
 use anyhow::{Context, Result, bail};
 use baleya_lock::{Event, Order, Said, SnapId};
 use std::path::PathBuf;
@@ -136,11 +136,11 @@ pub(super) async fn start_server(ctx: Arc<Ctx>, config: Option<instance::ServerC
 }
 
 pub(super) async fn open_tunnel(
-    ctx: Arc<Ctx>,
+    server: ServerPort,
     tag: u64,
     news: impl Fn(TunnelEvent) + Send + Sync + 'static,
 ) -> Answer {
-    let opened = tunnel::open(network::port(&ctx.dir), news).await;
+    let opened = tunnel::open(server, news).await;
     Answer::Tunnel(tag, opened.map_err(|e| why(&e)))
 }
 

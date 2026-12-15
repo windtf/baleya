@@ -11,7 +11,7 @@ use super::clock::Clock;
 use super::work::{self, Prepared};
 use super::{Ctx, HostEvent, HostOptions};
 use crate::Launcher;
-use crate::net::tunnel::{HostTunnel, TunnelEvent};
+use crate::net::tunnel::{HostTunnel, ServerPort, TunnelEvent};
 use crate::progress::Reporter;
 use crate::realm::Realm;
 use crate::realm::hostlock::Me;
@@ -61,6 +61,9 @@ pub(super) struct Shell {
     saves: watch::Sender<u64>,
     exit_code: Option<i32>,
     pub(super) tunnel: Option<HostTunnel>,
+    /// Where the current tunnel leads: the tunnel opens before the server
+    /// starts, and learns its port once it has.
+    tunnel_port: ServerPort,
     /// Which tunnel answers are about; older ones are dropped.
     tunnel_tag: u64,
     uploaded: Option<Arc<Uploaded>>,
@@ -116,6 +119,7 @@ impl Shell {
             saves: watch::channel(0).0,
             exit_code: None,
             tunnel: None,
+            tunnel_port: ServerPort::later(),
             tunnel_tag: 0,
             uploaded: None,
             published: None,
@@ -228,6 +232,8 @@ impl Shell {
                 let _ = self.server_tx.send(Some(server.clone()));
                 self.server = Some(server);
                 self.console = Some(console);
+                // Starting fixed the server's port.
+                self.tunnel_port.set(network::port(&self.ctx.dir));
                 Event::ServerStarted
             }
             Answer::Tunnel(tag, Ok(opened)) if current(tag) => {
@@ -323,7 +329,12 @@ impl Shell {
                 let news = move |news| {
                     let _ = answers.send(Answer::TunnelNews(tag, news));
                 };
-                self.spawn(work::open_tunnel(ctx, tag, news))
+                // A new tunnel leads to the server that runs now, if any.
+                self.tunnel_port = ServerPort::later();
+                if self.server.is_some() {
+                    self.tunnel_port.set(network::port(&self.ctx.dir));
+                }
+                self.spawn(work::open_tunnel(self.tunnel_port.clone(), tag, news))
             }
             Order::CloseTunnel => {
                 self.tunnel_tag += 1;

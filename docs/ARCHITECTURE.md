@@ -129,11 +129,13 @@ The modules, in the order a server needs them:
   a packed copy of each region as last synced (`.baleya/synced`); readers
   apply the patches in order. Once a region's patches add up to its own
   size, the next save stores it whole again.
-- `host`: hosting a realm: takes the lock, downloads what changed, runs the
-  server, opens the tunnel as soon as the server's process starts (so
-  Cloudflare publishes it while the server boots), and marks the realm
-  running only once friends can reach it, so nobody sees a realm they
-  cannot join. "Open" means more than registered:
+- `host`: hosting a realm: takes the lock, opens the tunnel, downloads
+  what changed, runs the server, and marks the realm running only once
+  friends can reach it, so nobody sees a realm they cannot join. The tunnel
+  opens first because Cloudflare takes minutes to route it; that wait now
+  overlaps the download and the boot. It learns the server's port once the
+  server starts (`tunnel::ServerPort`), and until then tells anyone who
+  arrives that the server is still starting. "Open" means more than registered:
   Cloudflare publishes a new tunnel's name and route some minutes after it
   connects (two to eight in our runs), so the host probes its own tunnel
   through every edge address

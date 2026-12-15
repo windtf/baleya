@@ -18,7 +18,7 @@ use libcfd::{
     websocket_accept,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -27,7 +27,8 @@ use tokio_util::compat::TokioAsyncReadCompatExt;
 /// What happens to a tunnel after it was created.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TunnelEvent {
-    /// Registered with Cloudflare: friends can join. Sent again after each
+    /// Registered with Cloudflare. Friends can join only once Cloudflare
+    /// also routes it, which can take minutes. Sent again after each
     /// reconnect.
     Connected,
     /// The tunnel stopped for good.
@@ -56,13 +57,47 @@ impl HostTunnel {
     }
 }
 
-/// Creates a quick tunnel to the Minecraft server on `127.0.0.1:port` and
-/// starts serving it. Returns once Cloudflare has handed out the address;
-/// `on_event` reports when friends can actually join.
+/// The port of the server a tunnel leads to, which may come later than the
+/// tunnel: Cloudflare takes minutes to route a new tunnel, so a host opens
+/// it before its server has started. Until the port is set, friends are
+/// told the server is still starting.
+#[derive(Clone, Debug, Default)]
+pub struct ServerPort(Arc<AtomicU16>);
+
+impl ServerPort {
+    /// No port yet.
+    pub fn later() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, port: u16) {
+        self.0.store(port, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> Option<u16> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => None,
+            port => Some(port),
+        }
+    }
+}
+
+impl From<u16> for ServerPort {
+    fn from(port: u16) -> Self {
+        let server = Self::later();
+        server.set(port);
+        server
+    }
+}
+
+/// Creates a quick tunnel to the Minecraft server on `127.0.0.1` at
+/// `server`'s port and starts serving it. Returns once Cloudflare has handed
+/// out the address; `on_event` reports when the tunnel registers.
 pub async fn open(
-    port: u16,
+    server: impl Into<ServerPort>,
     on_event: impl Fn(TunnelEvent) + Send + Sync + 'static,
 ) -> Result<HostTunnel> {
+    let server = server.into();
     install_crypto_provider();
     let quick = create_with_retries().await?;
     let tunnel_host = TunnelHost::parse(&quick.hostname)
@@ -86,7 +121,7 @@ pub async fn open(
         ..EdgeOptions::default()
     };
 
-    let origin = Origin::http(NotMinecraft).with_websocket(ToServer { port });
+    let origin = Origin::http(NotMinecraft).with_websocket(ToServer { server });
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         let shutdown = async {
@@ -262,7 +297,7 @@ impl HttpOrigin for NotMinecraft {
 
 /// Connects each upgraded stream to the Minecraft server.
 struct ToServer {
-    port: u16,
+    server: ServerPort,
 }
 
 impl StreamOrigin<WebSocketResponder> for ToServer {
@@ -275,7 +310,11 @@ impl StreamOrigin<WebSocketResponder> for ToServer {
         else {
             return respond.fail("missing Sec-WebSocket-Key");
         };
-        let port = self.port;
+        let Some(port) = self.server.get() else {
+            // The friend's proxy explains a failed upgrade as "the server
+            // did not answer".
+            return respond.fail("server still starting");
+        };
         tokio::spawn(async move {
             let socket = match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
                 Ok(socket) => socket,
