@@ -34,6 +34,14 @@ use tokio::sync::{mpsc, watch};
 /// apart. A realm counts as hosted only once its tunnel is open: without
 /// one, friends could see it hosted but never get in.
 const TUNNEL: Retry = Retry::steady(3, Duration::from_secs(10));
+/// Probes of a newly registered tunnel that must pass in a row before the
+/// realm says it is running, and the wait between them. Cloudflare's edges
+/// learn a new tunnel's route unevenly, over seconds to a minute and a half.
+const PROBES_NEEDED: u32 = 3;
+const PROBE_EVERY: Duration = Duration::from_secs(5);
+/// After this long without passing, the host is told friends cannot reach
+/// the tunnel yet. Probing goes on.
+const PROBE_LIMIT: Duration = Duration::from_secs(180);
 /// Tries at the last upload, after the server stopped: five, 10, 20, 40 and
 /// 80 seconds apart. That copy is the one everyone gets next.
 const LAST_SAVE: Retry = Retry::doubling(5, Duration::from_secs(10));
@@ -417,6 +425,7 @@ impl Session {
         let _ = self.server.send(Some(server.clone()));
 
         let (tunnel_tx, mut tunnel_events) = mpsc::unbounded_channel::<tunnel::TunnelEvent>();
+        let (probe_tx, mut probes) = mpsc::unbounded_channel::<(TunnelHost, Result<(), String>)>();
         let mut saves = 0u64;
         let (saved_tx, saved_rx) = watch::channel(0u64);
         let mut tick = tokio::time::interval(self.options.check_every);
@@ -473,11 +482,12 @@ impl Session {
                     let Phase::Up(tunnel) = &mut phase else { continue };
                     let current = std::mem::replace(tunnel, Tunnel::Off);
                     *tunnel = match (current, event) {
-                        (Tunnel::Opening { tunnel: opened, .. }, tunnel::TunnelEvent::Connected) => {
-                            let host = opened.tunnel_host.clone();
-                            let _ = self.lock.set_state(HostState::Running { tunnel: host.clone() }).await;
-                            self.say(HostEvent::Tunnel(host));
-                            Tunnel::Connected(opened)
+                        (Tunnel::Opening { tunnel: opened, tries }, tunnel::TunnelEvent::Connected) => {
+                            // Registered, but friends may not reach it yet:
+                            // stay "starting" until the probes pass.
+                            self.status("Checking that friends can reach the tunnel");
+                            let prober = start_probing(opened.tunnel_host.clone(), probe_tx.clone());
+                            Tunnel::Probing { tunnel: opened, tries, prober, passed: 0, since: Instant::now(), warned: false }
                         }
                         (current, tunnel::TunnelEvent::Failed(error)) => {
                             // Nobody can join until it is back.
@@ -491,6 +501,35 @@ impl Session {
                         }
                         (current, tunnel::TunnelEvent::Connected) => current,
                     };
+                }
+                Some((host, result)) = probes.recv() => {
+                    let Phase::Up(tunnel) = &mut phase else { continue };
+                    let Tunnel::Probing { tunnel: opened, passed, since, warned, .. } = tunnel else { continue };
+                    if opened.tunnel_host != host {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => *passed += 1,
+                        Err(why) => {
+                            tracing::debug!("tunnel probe failed: {why}");
+                            *passed = 0;
+                            if since.elapsed() >= PROBE_LIMIT && !*warned {
+                                *warned = true;
+                                self.say(HostEvent::TunnelDown(format!(
+                                    "friends cannot reach the tunnel yet ({why})"
+                                )));
+                            }
+                        }
+                    }
+                    if *passed >= PROBES_NEEDED {
+                        let current = std::mem::replace(tunnel, Tunnel::Off);
+                        let Tunnel::Probing { tunnel: opened, prober, .. } = current else { unreachable!() };
+                        prober.abort();
+                        let host = opened.tunnel_host.clone();
+                        let _ = self.lock.set_state(HostState::Running { tunnel: host.clone() }).await;
+                        self.say(HostEvent::Tunnel(host));
+                        *tunnel = Tunnel::Connected(opened);
+                    }
                 }
                 _ = phase.retry_due() => {
                     if let Phase::Up(tunnel) = &mut phase {
@@ -897,6 +936,16 @@ enum Tunnel {
         tunnel: tunnel::HostTunnel,
         tries: u32,
     },
+    /// Registered with Cloudflare; checking that friends can reach it.
+    /// `passed` counts the probes passed in a row.
+    Probing {
+        tunnel: tunnel::HostTunnel,
+        tries: u32,
+        prober: tokio::task::JoinHandle<()>,
+        passed: u32,
+        since: Instant,
+        warned: bool,
+    },
     /// Friends can join.
     Connected(tunnel::HostTunnel),
     /// Down; the next try starts when `retry` finishes.
@@ -910,14 +959,21 @@ impl Tunnel {
     /// Failed attempts since the tunnel last worked.
     fn tries(&self) -> u32 {
         match self {
-            Tunnel::Opening { tries, .. } | Tunnel::Waiting { tries, .. } => *tries,
+            Tunnel::Opening { tries, .. }
+            | Tunnel::Probing { tries, .. }
+            | Tunnel::Waiting { tries, .. } => *tries,
             Tunnel::Off | Tunnel::Connected(_) => 0,
         }
     }
 
     async fn close(self) {
-        if let Tunnel::Opening { tunnel, .. } | Tunnel::Connected(tunnel) = self {
-            tunnel.close().await;
+        match self {
+            Tunnel::Opening { tunnel, .. } | Tunnel::Connected(tunnel) => tunnel.close().await,
+            Tunnel::Probing { tunnel, prober, .. } => {
+                prober.abort();
+                tunnel.close().await;
+            }
+            Tunnel::Off | Tunnel::Waiting { .. } => {}
         }
     }
 }
@@ -937,6 +993,24 @@ enum Ending {
     HeartbeatEnded,
     /// Every try at the tunnel failed, for this reason.
     NoTunnel(String),
+}
+
+/// Probes `host` every [`PROBE_EVERY`] and reports each result, until
+/// aborted. Runs apart from the host loop, so a slow probe never delays a
+/// heartbeat or a self-fence.
+fn start_probing(
+    host: TunnelHost,
+    results: mpsc::UnboundedSender<(TunnelHost, Result<(), String>)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let result = crate::net::join::probe(&host).await;
+            if results.send((host.clone(), result)).is_err() {
+                return;
+            }
+            tokio::time::sleep(PROBE_EVERY).await;
+        }
+    })
 }
 
 /// How often a host whose lease expired tries to reach the realm again.

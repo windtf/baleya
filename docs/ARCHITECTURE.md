@@ -128,7 +128,11 @@ The modules, in the order a server needs them:
   size, the next save stores it whole again.
 - `host`: hosting a realm: takes the lock, downloads what changed, runs the
   server, opens the tunnel, and only then marks the realm running, so
-  nobody sees a realm they cannot join. If the tunnel fails three times,
+  nobody sees a realm they cannot join. "Open" means more than registered:
+  Cloudflare's edges learn a new tunnel's route over seconds to a minute
+  and a half, so the host probes its own tunnel through every edge address
+  (`join::probe`) and says it is running only after three probes in a row
+  pass, five seconds apart. If the tunnel fails three times,
   ten seconds apart, it stops, saves and hands the realm back. It saves
   while running (`save-off`,
   `save-all flush`, copy, `save-on`, upload), and hands the realm back on
@@ -160,7 +164,7 @@ The modules, in the order a server needs them:
     realm is running when nobody could join it.
   - `realm::RealmCode` is parsed once, where it is pasted.
   - `host::run` is a small state machine. The server is starting or up;
-    once up, its tunnel is off, opening, connected, or waiting to retry,
+    once up, its tunnel is off, opening, probing, connected, or waiting to retry,
     and each state holds only what it needs (a retry timer exists only
     while waiting). The loop ends for one named reason, and that reason
     alone decides whether to save, hand back, or bail.

@@ -306,12 +306,30 @@ async fn open_tunnel(
     // that name only exists once the host has connected, and a lookup made a
     // moment too early is cached as "no such name" for a minute or more.
     // Cloudflare's answer to the request then says whether the tunnel is up.
+    let addresses = edge_addresses().await?;
+    open_tunnel_at(host, tls, &addresses).await
+}
+
+/// The addresses of Cloudflare's edge for quick tunnels.
+async fn edge_addresses() -> Result<Vec<std::net::SocketAddr>, JoinError> {
     let dns_name = &TunnelHost::SUFFIX[1..];
     let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((dns_name, 443))
         .await
         .map_err(|e| JoinError::Unreachable(e.to_string()))?
         .collect();
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addresses[..]))
+    if addresses.is_empty() {
+        return Err(JoinError::Unreachable(format!("{dns_name} has no address")));
+    }
+    Ok(addresses)
+}
+
+/// Like [`open_tunnel`], through the first of `addresses` that answers.
+async fn open_tunnel_at(
+    host: &TunnelHost,
+    tls: Arc<rustls::ClientConfig>,
+    addresses: &[std::net::SocketAddr],
+) -> Result<(Upstream, Vec<u8>), JoinError> {
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addresses))
         .await
         .map_err(|_| JoinError::Unreachable("timed out".into()))?
         .map_err(|e| JoinError::Unreachable(e.to_string()))?;
@@ -348,6 +366,28 @@ async fn open_tunnel(
             "Cloudflare answered {other}"
         ))),
     }
+}
+
+/// Checks that friends can reach the server behind `host`, the way they
+/// will: through each of Cloudflare's edge addresses. The host's end of the
+/// tunnel accepts the upgrade only once it has connected to the server, so
+/// a `101` answer means the whole path works. A new quick tunnel registers
+/// in seconds, but Cloudflare's edges learn its route over the next minute
+/// or two, unevenly; until then some friends would be told it is not
+/// online. The host says it is running only after this passes a few times
+/// in a row.
+pub async fn probe(host: &TunnelHost) -> Result<(), String> {
+    crate::net::tunnel::install_crypto_provider();
+    static TLS: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    let tls = TLS.get_or_init(|| Arc::new(tls_config())).clone();
+    let addresses = edge_addresses().await.map_err(|e| e.message())?;
+    for address in addresses {
+        let (mut upstream, _) = open_tunnel_at(host, tls.clone(), &[address])
+            .await
+            .map_err(|e| format!("{address}: {}", e.message()))?;
+        let _ = upstream.shutdown().await;
+    }
+    Ok(())
 }
 
 /// Reads HTTP response headers. Returns the status code and the bytes after

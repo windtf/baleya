@@ -83,6 +83,25 @@ async fn round_trip(proxy: u16, payload: &[u8]) -> std::io::Result<Vec<u8>> {
     back
 }
 
+/// Sends `payload` through the proxy until it comes back. An edge that has
+/// not learned the tunnel's route yet makes the proxy answer with its "not
+/// online" kick instead: that means "not ready", and is tried again until
+/// `deadline`. Anything else is the answer.
+async fn through(proxy: u16, payload: &[u8], deadline: Instant) -> Vec<u8> {
+    loop {
+        let back = tokio::time::timeout(Duration::from_secs(60), round_trip(proxy, payload))
+            .await
+            .expect("round trip timed out");
+        match back {
+            Ok(back) if !String::from_utf8_lossy(&back).contains("not online") => return back,
+            Ok(_) => println!("an edge does not know the tunnel yet"),
+            Err(error) => println!("not through yet: {error}"),
+        }
+        assert!(Instant::now() < deadline, "the tunnel never carried bytes");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the internet and Cloudflare"]
 async fn bytes_cross_a_real_tunnel() {
@@ -110,26 +129,35 @@ async fn bytes_cross_a_real_tunnel() {
     let proxy_port = proxy.local_addr().unwrap().port();
     tokio::spawn(join::serve(proxy, target));
 
-    // A new tunnel's name can take a few seconds to appear in DNS.
-    let small = b"hello through cloudflare".to_vec();
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        let mut expected = handshake("localhost");
-        expected.extend_from_slice(&small);
-        match round_trip(proxy_port, &small).await {
-            Ok(back) if back == expected => break,
-            Ok(back) => println!(
-                "not through yet: {}",
-                String::from_utf8_lossy(&back)
-                    .chars()
-                    .take(200)
-                    .collect::<String>()
-            ),
-            Err(error) => println!("not through yet: {error}"),
+    // Cloudflare's edges learn a new tunnel's route over seconds to a
+    // minute and a half. Wait for it as a host does: probes passing three
+    // times in a row.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut passed = 0;
+    while passed < 3 {
+        match join::probe(&host.tunnel_host).await {
+            Ok(()) => passed += 1,
+            Err(why) => {
+                passed = 0;
+                println!("not reachable yet: {why}");
+            }
         }
-        assert!(Instant::now() < deadline, "the tunnel never carried bytes");
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(Instant::now() < deadline, "the tunnel never became reachable");
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
+    println!(
+        "reachable after {:.1}s",
+        started.elapsed().as_secs_f32()
+    );
+
+    let small = b"hello through cloudflare".to_vec();
+    let mut expected = handshake("localhost");
+    expected.extend_from_slice(&small);
+    assert_eq!(
+        through(proxy_port, &small, deadline).await,
+        expected,
+        "bytes changed on the way"
+    );
     println!(
         "first bytes through after {:.1}s",
         started.elapsed().as_secs_f32()
@@ -139,10 +167,7 @@ async fn bytes_cross_a_real_tunnel() {
     // WINDOW_UPDATE would stall.
     let big: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
     let timer = Instant::now();
-    let back = tokio::time::timeout(Duration::from_secs(60), round_trip(proxy_port, &big))
-        .await
-        .expect("1 MB round trip timed out")
-        .expect("1 MB round trip");
+    let back = through(proxy_port, &big, deadline).await;
     let mut expected = handshake("localhost");
     expected.extend_from_slice(&big);
     assert_eq!(back.len(), expected.len(), "lost bytes");
