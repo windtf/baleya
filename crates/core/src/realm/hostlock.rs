@@ -881,6 +881,9 @@ mod tests {
             .host()
             .await
             .expect("a computer may take back its own lock");
-        assert!(started.elapsed() >= SHORT.settle());
+        // The machine counts whole milliseconds, so it may read the time the
+        // lock was asked for up to one millisecond early. The settling wait
+        // is a sixth longer than it needs to be, which covers that.
+        assert!(started.elapsed() + Duration::from_millis(1) >= SHORT.settle());
     }
 }
