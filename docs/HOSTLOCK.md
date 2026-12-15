@@ -257,6 +257,15 @@ takeover before the old lock went stale, a host loading an older snapshot
 than the newest, a host that did not fence when its lease ran out. The
 model refused each one at the step we broke.
 
+Comparing the two also turned up a rule the model had and the code did
+not check: a host starts its server only while its lease is fresh. If the
+lease ran out while the realm downloaded, the lock may already be someone
+else's. The heartbeat would have stopped the server within a second, but
+now the types rule it out: only `Prepared::start` starts a realm's
+server, and it takes a `Fresh`, which `HostLock::fresh` makes only while
+the lease is young enough. A `Fresh` says nothing about later, so it is
+used up by the start; from then on the heartbeat watches the lease.
+
 Three places where the code and the model differ on purpose:
 
 - The code also rewrites its heartbeat to say what the server is doing

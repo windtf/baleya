@@ -502,6 +502,21 @@ pub struct HostLock {
     confirmed: Confirmed,
 }
 
+/// Proof that a lease was young enough to act on when this was made. Only
+/// [`HostLock::fresh`] makes one. It says nothing about later, so it is
+/// made just before the step it allows, which uses it up; from then on the
+/// heartbeat watches the lease, and ends it in time ([`Ended::Expired`]).
+#[must_use]
+pub struct Fresh<'a> {
+    lock: &'a HostLock,
+}
+
+impl Fresh<'_> {
+    pub fn lock(&self) -> &HostLock {
+        self.lock
+    }
+}
+
 /// What a heartbeat found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Beat {
@@ -532,6 +547,16 @@ impl HostLock {
     /// Whether the lease is too old to act on; see [`Beat::Expired`].
     pub fn expired(&self) -> bool {
         self.confirmed.age() >= self.timing.expires_after()
+    }
+
+    /// Proof that the lease is young enough to act on, now; `None` if it
+    /// is not. See [`Fresh`].
+    pub fn fresh(&self) -> Option<Fresh<'_>> {
+        if self.expired() {
+            self.step("SelfFence");
+            return None;
+        }
+        Some(Fresh { lock: self })
     }
 
     /// Refreshes the heartbeat, after checking the lock is still ours.

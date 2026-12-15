@@ -12,10 +12,10 @@
 //! lock still held (players see "saving"), and then the lock is released.
 
 use crate::Launcher;
-use crate::ids::TunnelHost;
+use crate::ids::{ManifestId, TunnelHost};
 use crate::progress::{Progress, Reporter};
 use crate::realm::hostlock::{
-    self, Ended, HostLock, HostState, Lease, LockInfo, Me, Released, Take, Timing,
+    self, Ended, Fresh, HostLock, HostState, Lease, LockInfo, Me, Released, Take, Timing,
 };
 use crate::realm::snapshot::{self, LocalState, Manifest, UploadError};
 use crate::realm::trace::{self, About};
@@ -292,6 +292,34 @@ pub async fn publish(
     result
 }
 
+/// A realm downloaded and ready to start. Only [`Prepared::start`] starts
+/// its server, and only with proof the lease is fresh, as the model in
+/// specs/hostlock requires of its `Load` step.
+struct Prepared {
+    config: instance::ServerConfig,
+    /// The snapshot it was downloaded from.
+    snapshot: Option<ManifestId>,
+}
+
+impl Prepared {
+    async fn start(
+        mut self,
+        fresh: Fresh<'_>,
+        launcher: &Launcher,
+    ) -> Result<(RunningServer, mpsc::UnboundedReceiver<ServerEvent>)> {
+        let lock = fresh.lock();
+        trace::step(
+            "Load",
+            &lock.info().machine,
+            About {
+                snapshot: self.snapshot,
+                ..About::lock(lock.generation())
+            },
+        );
+        runner::start(launcher, &mut self.config).await
+    }
+}
+
 /// Runs `body` while the server's own saving is paused (`save-off`), after
 /// it has saved everything (`save-all flush`). Saving is always turned back
 /// on, however `body` ends, so a failed copy cannot leave the world
@@ -358,8 +386,8 @@ impl Session {
             prepared = self.prepare() => prepared,
             ended = lease.ended() => return self.ended(ended),
         };
-        let mut config = match prepared {
-            Ok(config) => config,
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
             Err(error) => {
                 let _ = lease.release().await;
                 return Err(error);
@@ -370,8 +398,16 @@ impl Session {
             return Ok(());
         }
 
+        // The server may start only while the lease is fresh: one that ran
+        // out while the realm downloaded may already be someone else's.
+        // Nothing was played, so there is nothing to keep.
+        let Some(fresh) = self.lock.fresh() else {
+            self.step("GaveUp");
+            drop(lease);
+            return self.ended(Ended::Expired);
+        };
         self.status("Starting the server");
-        let (server, mut console) = match runner::start(&self.launcher, &mut config).await {
+        let (server, mut console) = match prepared.start(fresh, &self.launcher).await {
             Ok(started) => started,
             Err(error) => {
                 let _ = lease.release().await;
@@ -687,7 +723,7 @@ impl Session {
     }
 
     /// Brings the server folder up to date and readies the server.
-    async fn prepare(&self) -> Result<instance::ServerConfig> {
+    async fn prepare(&self) -> Result<Prepared> {
         self.status("Downloading the realm");
         let pulled = snapshot::pull(
             &self.realm.store,
@@ -696,14 +732,6 @@ impl Session {
             &self.reporter(),
         )
         .await?;
-        trace::step(
-            "Load",
-            &self.me.machine,
-            About {
-                snapshot: pulled.manifest.as_ref().map(Manifest::id),
-                ..About::lock(self.lock.generation())
-            },
-        );
         if let Some(aside) = pulled.set_aside {
             self.say(HostEvent::SetAside(aside));
         }
@@ -723,7 +751,10 @@ impl Session {
         if !config.eula_accepted(&self.launcher) {
             bail!("accept the Minecraft EULA to host");
         }
-        Ok(config)
+        Ok(Prepared {
+            config,
+            snapshot: pulled.manifest.as_ref().map(Manifest::id),
+        })
     }
 
     /// Saves while the server runs: pauses the server's own saving, has it
