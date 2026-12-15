@@ -19,7 +19,10 @@
 (***************************************************************************)
 EXTENDS Naturals, Sequences, TLC, Trace
 
-VARIABLES now, locks, hb, snaps, msgs, st, forked, i
+VARIABLES now, locks, hb, snaps, msgs, st, forked, i,
+    \* When each host's lease began, as far as it has heard: the model's
+    \* lastOk moves when a heartbeat lands, the code's when it hears so.
+    known
 
 model == <<now, locks, hb, snaps, msgs, st, forked>>
 
@@ -34,7 +37,7 @@ HL == INSTANCE HostLock WITH
 \* moment to act. The model fences at once.
 Late == TraceWatch + 100
 
-Init == HL!Init /\ i = 0
+Init == HL!Init /\ i = 0 /\ known = [h \in TraceHosts |-> 0]
 
 Next1 == Trace[i + 1]
 
@@ -50,7 +53,7 @@ TimeTo(t) ==
         ~(st[h].awake /\ st[h].phase \in HL!Leased
           /\ t - st[h].lastOk > TraceFence + Late)
     /\ now' = t
-    /\ UNCHANGED <<locks, hb, snaps, msgs, st, forked, i>>
+    /\ UNCHANGED <<locks, hb, snaps, msgs, st, forked, i, known>>
 
 \* Whether the code still waits for the answer to m. One it no longer waits
 \* for (it crashed, or fenced, since) leaves no trace if m is lost.
@@ -60,11 +63,29 @@ Waits(m) ==
       [] m.kind = "snap" -> st[m.from].publishing /\ st[m.from].gen = m.gen
       [] OTHER -> TRUE
 
-\* What the code cannot see.
+\* What the code cannot see. A simulated store records when each request
+\* lands or is lost (TraceSeesStore), so its replay need not guess.
 Unseen ==
-    \/ \E m \in msgs : HL!Apply(m)
-    \/ \E h \in TraceHosts : HL!Play(h)
-    \/ \E m \in msgs : ~Waits(m) /\ HL!Drop(m)
+    /\ ~TraceSeesStore
+    /\ \/ \E m \in msgs : HL!Apply(m)
+       \/ \E m \in msgs : ~Waits(m) /\ HL!Drop(m)
+
+\* The steps of a simulated store, and the kind of request each is about.
+StoreKind == [LandLock |-> "lock", LandBeat |-> "beat", LandSnap |-> "snap",
+              LandRelease |-> "release", LoseLock |-> "lock", LoseBeat |-> "beat",
+              LoseSnap |-> "snap", LoseRelease |-> "release"]
+Lands == {"LandLock", "LandBeat", "LandSnap", "LandRelease"}
+
+\* The request a store step is about. None, if the model never sent it: a
+\* heartbeat that only says what the server is doing (see Said), or a
+\* request sent offline, which the model does not send.
+About(e) ==
+    {m \in msgs : m.kind = StoreKind[e.action] /\ m.from = e.host
+                  /\ m.gen = e.gen /\ m.sent = e.sent}
+
+Store(e) ==
+    IF About(e) = {} THEN UNCHANGED model
+    ELSE \E m \in About(e) : IF e.action \in Lands THEN HL!Apply(m) ELSE HL!Drop(m)
 
 \* A request answered: it landed (an Unseen step), or it is still on its
 \* way and the answer came first; the model has the answer come with the
@@ -93,13 +114,17 @@ Offline(h, from, to, g) ==
     /\ st' = [st EXCEPT ![h].phase = to, ![h].takeBack = FALSE]
     /\ UNCHANGED <<now, locks, hb, snaps, forked>>
 
-\* HostLock's Publish, as the code does it: before publishing, it reads the
+\* HostLock's Publish, as the code does it. The code publishes only a world
+\* that changed, so the step itself says players changed it (HL!Play), and
+\* the replay need not guess when. Before publishing, it reads the
 \* realm's newest snapshot and builds on that. Under a live lease the newest
 \* is the host's base, or its own snapshot whose answer was lost; either
 \* way the world here holds it.
 PublishOn(h, id, parent) ==
-    /\ st[h].phase \in {"running", "flushing"} /\ HL!Ready(h) /\ HL!Fresh(h)
-    /\ st[h].dirty /\ ~st[h].publishing
+    \* Awake, but maybe offline: then the request fails at once, and the
+    \* listing before it came back just before the connection dropped.
+    /\ st[h].phase \in {"running", "flushing"} /\ st[h].awake /\ HL!Fresh(h)
+    /\ ~st[h].publishing
     /\ parent = HL!Newest
     /\ id[1] = st[h].gen /\ id[2] > st[h].seq /\ ~HL!Newer(st[h].gen)
     /\ HL!Send([HL!Request("snap", h, st[h].gen) EXCEPT !.id = id, !.parent = parent])
@@ -152,14 +177,32 @@ Do(e) ==
                     \/ /\ st[h].phase = "idle" /\ locks[g] /= h /\ st[h].gen = g - 1
                        /\ st' = [st EXCEPT ![h].phase = "fenced"]
                        /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
+                    \* Taking back, and the request was lost: the model
+                    \* fenced the host again when it was lost.
+                    \/ st[h].phase = "fenced" /\ st[h].gen /= g /\ UNCHANGED model
+                    \* It landed, and the host fenced on waking before it
+                    \* heard. Taking back, it stays fenced with the lock it
+                    \* had; taking anew, it gives up, as a crash does.
+                    \/ /\ st[h].phase = "fenced" /\ st[h].gen = g
+                       /\ \/ /\ st' = [st EXCEPT ![h].gen = g - 1]
+                             /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
+                          \/ HL!Crash(h)
          \* The code gives up on a lock it holds without letting go, as a
          \* crash does.
          [] e.action \in {"GaveUp", "Crash"} ->
               \/ HL!Crash(h)
               \* Not hosting yet, as far as the model can tell.
               \/ st[h].phase = "idle" /\ UNCHANGED model
+         \* HL!Load, but the host may be offline: the realm was read just
+         \* before the connection dropped, and starting the server needs no
+         \* network.
          [] e.action = "Load" ->
-              HL!Load(h) /\ HL!Newest = e.snap
+              /\ HL!Newest = e.snap
+              /\ st[h].phase = "loading" /\ st[h].awake /\ HL!Fresh(h)
+              /\ now >= st[h].loadAt
+              /\ st' = [st EXCEPT ![h].phase = "running", ![h].base = HL!Newest,
+                                  ![h].dirty = FALSE]
+              /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
          [] e.action = "Beat" ->
               \/ HL!Beat(h) /\ Sends("beat", h, g)
               \* Offline, the code still tries; the request fails at once.
@@ -199,8 +242,14 @@ Do(e) ==
               HL!Release(h) /\ HL!Newer(st[h].gen)
          [] e.action = "Released" ->
               Landed("release", h, g)
+         \* The code fences when the lease it knows of runs out. That can be
+         \* before the model's does: a heartbeat may have landed that the
+         \* code has not heard of yet. Fencing early is always safe.
          [] e.action = "SelfFence" ->
-              \/ HL!SelfFence(h)
+              \/ /\ st[h].phase \in HL!Leased /\ st[h].awake
+                 /\ now - known[h] >= TraceFence - 1
+                 /\ st' = [st EXCEPT ![h].phase = "fenced", ![h].beating = FALSE]
+                 /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
               \* Noticed twice: by the heartbeat and by an upload.
               \/ st[h].phase \in {"fenced", "retaking"} /\ UNCHANGED model
          \* The code also writes the heartbeat to say what the server is
@@ -212,7 +261,15 @@ Do(e) ==
          [] e.action = "Wake" -> HL!Wake(h)
          [] e.action = "Disconnect" -> HL!Disconnect(h)
          [] e.action = "Reconnect" -> HL!Reconnect(h)
+         [] e.action \in DOMAIN StoreKind -> Store(e)
          [] OTHER -> FALSE
+
+\* What a step tells its host about its lease: a lock taken, or a heartbeat
+\* that landed. Either landed already, so the model's lastOk holds it.
+Heard(e) ==
+    IF e.action \in {"Took", "BeatOk"}
+    THEN [known EXCEPT ![e.host] = st[e.host].lastOk]
+    ELSE known
 
 \* Prints how far the replay got, the first time it gets there.
 Reached(n) ==
@@ -224,14 +281,15 @@ Replay ==
     /\ now = Next1.at
     /\ Do(Next1)
     /\ i' = i + 1
+    /\ known' = Heard(Next1)
     /\ Reached(i + 1)
 
 Next ==
     \/ Replay
     \/ i < Len(Trace) /\ TimeTo(Next1.at)
-    \/ i < Len(Trace) /\ Unseen /\ UNCHANGED i
+    \/ i < Len(Trace) /\ Unseen /\ UNCHANGED <<i, known>>
 
-Spec == Init /\ TLCSet(1, 0) /\ [][Next]_<<model, i>>
+Spec == Init /\ TLCSet(1, 0) /\ [][Next]_<<model, i, known>>
 
 \* Violated once the whole trace is replayed: the good outcome.
 Unfinished == i < Len(Trace)

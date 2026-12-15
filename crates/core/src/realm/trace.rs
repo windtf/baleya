@@ -30,6 +30,56 @@ pub struct Step {
     pub snapshot: Option<ManifestId>,
     /// The snapshot a published one is built on.
     pub parent: Option<ManifestId>,
+    /// For a step of the store (see [`Step::store`]): when the request it
+    /// is about was sent. Zero otherwise.
+    pub sent: Duration,
+}
+
+impl Step {
+    /// A step only a simulated store can record: a request of this `kind`,
+    /// `sent` at that time, reached the store (`landed`), or never will.
+    pub fn store(
+        at: u64,
+        host: &str,
+        kind: Request,
+        landed: bool,
+        generation: u64,
+        sent: u64,
+    ) -> Step {
+        use Request as R;
+        let action = match (kind, landed) {
+            (R::Lock, true) => "LandLock",
+            (R::Beat, true) => "LandBeat",
+            (R::Snap, true) => "LandSnap",
+            (R::Release, true) => "LandRelease",
+            (R::Lock, false) => "LoseLock",
+            (R::Beat, false) => "LoseBeat",
+            (R::Snap, false) => "LoseSnap",
+            (R::Release, false) => "LoseRelease",
+        };
+        Step {
+            at: Duration::from_millis(at),
+            action,
+            host: host.to_string(),
+            generation: Generation::from(generation),
+            snapshot: None,
+            parent: None,
+            sent: Duration::from_millis(sent),
+        }
+    }
+
+    fn of_store(&self) -> bool {
+        self.action.starts_with("Land") || self.action.starts_with("Lose")
+    }
+}
+
+/// A request to the store, as `HostLock.tla` names its kinds.
+#[derive(Clone, Copy, Debug)]
+pub enum Request {
+    Lock,
+    Beat,
+    Snap,
+    Release,
 }
 
 struct Steps {
@@ -129,6 +179,7 @@ pub(crate) fn step_at(at: Instant, action: &'static str, host: &str, about: Abou
             generation: about.generation,
             snapshot: about.snapshot,
             parent: about.parent,
+            sent: Duration::ZERO,
         });
     }
 }
@@ -169,6 +220,7 @@ impl Outside {
             generation: Generation::NONE,
             snapshot: None,
             parent: None,
+            sent: Duration::ZERO,
         }
     }
 }
@@ -184,6 +236,7 @@ pub fn logged_steps(log: Vec<baleya_lock::Logged>, host: &str) -> Vec<Step> {
             generation: Generation::from(step.lock),
             snapshot: step.snap.map(manifest_id),
             parent: step.parent.map(manifest_id),
+            sent: Duration::ZERO,
         })
         .collect()
 }
@@ -248,6 +301,14 @@ pub fn to_tla(steps: &[Step], module: &str, timing: super::hostlock::Timing) -> 
         out += &format!("TraceFence == {}\n", timing.expires_after().as_millis());
         out += &format!("TraceMaxDelay == {}\n", timing.max_delay.as_millis());
         out += &format!("TraceWatch == {}\n", timing.watch_every().as_millis());
+        // A simulated store records when each request lands or is lost; a
+        // real one does not, and the replay must guess.
+        let sees = if steps.iter().any(Step::of_store) {
+            "TRUE"
+        } else {
+            "FALSE"
+        };
+        out += &format!("TraceSeesStore == {sees}\n");
         let max_gen = steps
             .iter()
             .map(|s| s.generation.number())
@@ -265,13 +326,14 @@ pub fn to_tla(steps: &[Step], module: &str, timing: super::hostlock::Timing) -> 
             .iter()
             .map(|s| {
                 format!(
-                    "  [at |-> {}, action |-> {:?}, host |-> {:?}, gen |-> {}, snap |-> {}, parent |-> {}]",
+                    "  [at |-> {}, action |-> {:?}, host |-> {:?}, gen |-> {}, snap |-> {}, parent |-> {}, sent |-> {}]",
                     s.at.as_millis(),
                     s.action,
                     s.host,
                     s.generation.number(),
                     id(s.snapshot),
                     id(s.parent),
+                    s.sent.as_millis(),
                 )
             })
             .collect();

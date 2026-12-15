@@ -356,7 +356,8 @@ pub open spec fn release(c: Consts, s: State, s2: State, h: Host) -> bool {
 
 pub open spec fn self_fence(c: Consts, s: State, s2: State, h: Host) -> bool {
     &&& leased(s.st[h].phase) && s.st[h].awake && s.now - s.st[h].last_ok >= c.fence
-    &&& s2 == with_host(s, h, HostSt { phase: fenced_phase(s.st[h]), ..s.st[h] })
+    // Heartbeats are kept per lock: one still on its way no longer counts.
+    &&& s2 == with_host(s, h, HostSt { phase: fenced_phase(s.st[h]), beating: false, ..s.st[h] })
 }
 
 pub open spec fn retake(c: Consts, s: State, s2: State, h: Host) -> bool {
@@ -859,7 +860,8 @@ proof fn keeps_quiet_host(c: Consts, s: State, s2: State, h: Host)
         s2 == with_host(s, h, s2.st[h]),
         s2.st[h].lock == s.st[h].lock,
         s2.st[h].last_ok == s.st[h].last_ok,
-        s2.st[h].beating == s.st[h].beating,
+        // A host out of its lease may forget its heartbeat.
+        s2.st[h].beating == s.st[h].beating || (!leased(s2.st[h].phase) && !s2.st[h].beating),
         s2.st[h].load_at == s.st[h].load_at,
         s2.st[h].pulled == s.st[h].pulled,
         s2.st[h].seq == s.st[h].seq,

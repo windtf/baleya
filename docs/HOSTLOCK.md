@@ -264,9 +264,13 @@ carries the time it happened. Nothing is kept unless a test is recording.
 The live tests that crash a host and cut a host off record their steps,
 and so does the simulation (`tests/hostlock_sim.rs`). `TraceHostLock.tla`
 replays them on the model, each at its own time.
-Between steps, the model may do what the code cannot see: OneDrive
-applying a request, a player changing the world. If the model cannot take
-some step, TLC says which, and the code and the model have parted ways.
+A live run cannot see OneDrive, so between steps the replay lets the
+model apply a request or lose it whenever it could have. The simulation's
+store can see, so it records when each request lands or is lost, and its
+replay does exactly that. Without the guessing, a replay of thousands of
+steps takes a second; with it, TLC could search for hours. If the model
+cannot take some step, TLC says which, and the code and the model have
+parted ways.
 CI does this on every run of `.github/workflows/realm.yml`. The idea comes
 from trace validation, as in Specula (arXiv 2607.25333).
 
@@ -295,6 +299,12 @@ Places where the code and the model differ on purpose, each written into
   tell, so it acts as if it failed: it uploads the world again, or gives
   up on the lock and lets it go stale.
 - Before publishing, the code reads the newest snapshot and builds on it.
+- In the model, a host hears the answer to its heartbeat the moment it
+  lands. The code hears later, and until it does, it counts its lease from
+  the heartbeat before. So it may fence before the model would, and the
+  replay allows that: fencing early is always safe.
+- A host may read the locks just before its connection drops, then send
+  its lock or snapshot request offline. That request fails at once.
 - The code looks at its lease's age every `watch_every`, not at every
   moment, so the replay lets it fence that much late. The real margin
   covers this: a lease expires `max_delay` before the lock goes stale.
@@ -376,6 +386,12 @@ something sensible, not about breaking a rule:
 - A lease that ran out after the release was sent was taken for a fence,
   and the player was told the world was kept here. Everything was uploaded
   by then; hosting is simply done.
+
+Replaying the runs found one mistake in the model itself. A host that
+fenced still counted a heartbeat it had sent under its old lock, so after
+it took a new lock it could never send another. The code forgets that
+heartbeat, as it should. Now the model does too (in `HostLock.tla` and in
+proof A), and both promises still hold.
 
 ## Tests
 

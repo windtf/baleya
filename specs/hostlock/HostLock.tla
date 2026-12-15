@@ -193,7 +193,8 @@ Release(h) ==
 SelfFence(h) ==
     /\ SelfFencing /\ st[h].phase \in Leased /\ st[h].awake
     /\ now - st[h].lastOk >= Fence
-    /\ st' = [st EXCEPT ![h].phase = "fenced"]
+    \* Heartbeats are kept per lock: one still on its way no longer counts.
+    /\ st' = [st EXCEPT ![h].phase = "fenced", ![h].beating = FALSE]
     /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
 
 \* Back online after fencing. If nobody took a newer lock, take the next

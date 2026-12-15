@@ -20,7 +20,7 @@
 
 use baleya_core::realm::hostlock::Timing;
 use baleya_core::realm::testing;
-use baleya_core::realm::trace::{self, Outside, Step};
+use baleya_core::realm::trace::{self, Outside, Request, Step};
 use baleya_lock::{Event, LockMachine, Mode, Newest, Order, Settings, SnapId, Why};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -122,7 +122,14 @@ enum Happening {
         host: usize,
         life: u64,
         write: Write,
+        sent: u64,
         answer: Option<(u64, Event)>,
+    },
+    /// A request that never lands; its host is about to hear so.
+    Lose {
+        host: usize,
+        write: Write,
+        sent: u64,
     },
     /// An event reaches a host.
     Tell {
@@ -302,9 +309,10 @@ impl World {
     /// answer may be lost even when it lands.
     fn request(&mut self, host: usize, write: Write, ok: Event, failed: Event) {
         let life = self.hosts[host].life;
-        if !self.hosts[host].online {
-            let at = self.soon();
-            self.at(
+        let sent = self.t;
+        let tell_failed = |world: &mut Self, at: u64| {
+            world.at(at, Happening::Lose { host, write, sent });
+            world.at(
                 at,
                 Happening::Tell {
                     host,
@@ -312,20 +320,16 @@ impl World {
                     event: failed,
                 },
             );
-            return;
+        };
+        if !self.hosts[host].online {
+            let at = self.soon();
+            return tell_failed(self, at);
         }
         let land = self.t + self.dice.below(self.max_delay() + 1);
         let answer_at = land + self.dice.below(self.t + self.max_delay() + 1 - land);
         match self.dice.below(10) {
             // Never lands.
-            0 => self.at(
-                answer_at,
-                Happening::Tell {
-                    host,
-                    life,
-                    event: failed,
-                },
-            ),
+            0 => tell_failed(self, answer_at),
             // Lands; the answer is lost.
             1 => {
                 self.at(
@@ -334,6 +338,7 @@ impl World {
                         host,
                         life,
                         write,
+                        sent,
                         answer: None,
                     },
                 );
@@ -352,10 +357,24 @@ impl World {
                     host,
                     life,
                     write,
+                    sent,
                     answer: Some((answer_at, ok)),
                 },
             ),
         }
+    }
+
+    /// Records, for the replay, that a request landed or never will.
+    fn store_step(&mut self, host: usize, write: Write, landed: bool, sent: u64) {
+        let (kind, lock) = match write {
+            Write::Lock(lock) => (Request::Lock, lock),
+            Write::Beat(lock) => (Request::Beat, lock),
+            Write::Release(lock) => (Request::Release, lock),
+            Write::Snap(id, _, _) => (Request::Snap, id.lock),
+        };
+        let name = self.hosts[host].name.clone();
+        self.steps
+            .push(Step::store(self.t, &name, kind, landed, lock, sent));
     }
 
     fn carry_out(&mut self, host: usize, order: Order) {
@@ -606,14 +625,17 @@ impl World {
                 host,
                 life,
                 write,
+                sent,
                 answer,
             } => {
+                self.store_step(host, write, true, sent);
                 let said = self.land(host, write);
                 if let Some((at, ok)) = answer {
                     let event = said.unwrap_or(ok);
                     self.at(at, Happening::Tell { host, life, event });
                 }
             }
+            Happening::Lose { host, write, sent } => self.store_step(host, write, false, sent),
             Happening::Tell { host, life, event } => {
                 if self.hosts[host].life == life {
                     if let Event::ServerStarted = event {
@@ -667,6 +689,10 @@ impl World {
             Happening::Crash { host } => {
                 if self.hosts[host].machine.is_some() {
                     self.outside(host, Outside::Crash);
+                    // It starts again awake.
+                    if !self.hosts[host].awake {
+                        self.outside(host, Outside::Wake);
+                    }
                     let h = &mut self.hosts[host];
                     h.machine = None;
                     h.server = false;
