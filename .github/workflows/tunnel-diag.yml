@@ -1,0 +1,46 @@
+name: Tunnel diagnosis
+on:
+  push:
+    branches: [claude/tunnel-diag]
+jobs:
+  official:
+    strategy:
+      fail-fast: false
+      matrix:
+        protocol: [http2, quic]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Official cloudflared (${{ matrix.protocol }})
+        run: |
+          curl -sSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cloudflared; ./cloudflared --version
+          echo hello-from-origin > index.html
+          python3 -m http.server 8000 >/dev/null 2>&1 &
+          ./cloudflared tunnel --no-autoupdate --protocol ${{ matrix.protocol }} --url http://localhost:8000 > cf.log 2>&1 &
+          for i in $(seq 1 120); do host=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' cf.log | head -1); [ -n "$host" ] && break; sleep 1; done
+          echo "host: $host (after ${i}s)"
+          for i in $(seq 1 24); do
+            echo "=== try $i at $(date +%T)"
+            curl -s -i --max-time 10 "$host/" | head -c 400 | tr -d '\r' | grep -E "^HTTP|^cf-ray|^server|hello|error code|<title>" || echo "(no answer)"
+            sleep 5
+          done
+          echo "--- cloudflared log"; cat cf.log | cut -c1-220 | head -60
+  ours:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: libcfd as hosting uses it
+        run: |
+          cargo build -q -p baleya-core --example tunnel_diag
+          target/debug/examples/tunnel_diag > ours.log 2>&1 &
+          for i in $(seq 1 120); do host=$(grep -o 'HOST https://[^ ]*' ours.log | cut -d' ' -f2); [ -n "$host" ] && break; sleep 1; done
+          echo "host: $host"
+          for i in $(seq 1 24); do
+            echo "=== try $i at $(date +%T)"
+            curl -s -i --max-time 10 "$host/" | head -c 600 | tr -d '\r' | grep -E "^HTTP|^cf-ray|^server|Minecraft|error code|<title>" || echo "(no answer)"
+            sleep 5
+          done
+          echo "--- our log"; cut -c1-260 ours.log | head -80
