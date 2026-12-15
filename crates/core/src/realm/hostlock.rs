@@ -73,11 +73,18 @@ impl Timing {
     /// The same, in milliseconds, for the machine.
     pub fn machine(&self) -> baleya_lock::Timing {
         let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-        baleya_lock::Timing {
+        let timing = baleya_lock::Timing {
             beat_every: ms(self.beat_every),
             stale_after: ms(self.stale_after),
             max_delay: ms(self.max_delay),
-        }
+        };
+        // The proofs hold only for timings that leave room to fence before
+        // a lease can look stale; these are constants, so a bad one is a bug.
+        assert!(
+            timing.valid(),
+            "the host lock timing breaks rule 4: {timing:?}"
+        );
+        timing
     }
 }
 
@@ -221,6 +228,7 @@ pub async fn newest(store: &SharedStore, me: &Me, timing: Timing) -> Result<Opti
         ours,
         released: false,
         age: if live { 0 } else { stale.saturating_add(1) },
+        snap: None,
     }))
 }
 
@@ -232,6 +240,7 @@ pub async fn newest_number(store: &SharedStore) -> Result<Option<Newest>> {
         ours: false,
         released: false,
         age: 0,
+        snap: None,
     }))
 }
 
@@ -299,6 +308,16 @@ pub async fn carry_out(
         Order::ListLocks { why } => {
             let found = match why {
                 Why::Take => newest(store, me, timing).await,
+                // Before publishing: the newest snapshot too, to build on.
+                Why::Publish => match newest_number(store).await {
+                    Ok(Some(found)) => super::snapshot::newest_id(store).await.map(|snap| {
+                        Some(baleya_lock::Newest {
+                            snap: snap.map(super::trace::snap_id),
+                            ..found
+                        })
+                    }),
+                    other => other,
+                },
                 _ => newest_number(store).await,
             };
             match found {
@@ -615,9 +634,15 @@ mod tests {
 
         // Others are refused; the same computer takes its own lock back,
         // and its old run learns it lost.
-        assert_eq!(driver(&store, "other", timing).host().await, Err(Outcome::Held));
+        assert_eq!(
+            driver(&store, "other", timing).host().await,
+            Err(Outcome::Held)
+        );
         let mut again = driver(&store, &machine, timing);
-        again.host().await.expect("a computer may take back its own lock");
+        again
+            .host()
+            .await
+            .expect("a computer may take back its own lock");
         assert_eq!(first.await.unwrap(), Outcome::Lost);
 
         // Released: anyone may host.
@@ -632,13 +657,19 @@ mod tests {
         // While a host runs, its heartbeat keeps the lock past
         // `stale_after`.
         quiet.run_for(Duration::from_millis(2500)).await;
-        assert_eq!(driver(&store, "eager", timing).host().await, Err(Outcome::Held));
+        assert_eq!(
+            driver(&store, "eager", timing).host().await,
+            Err(Outcome::Held)
+        );
 
         // A host that goes quiet (as after a crash) loses the lock, and
         // learns so when it looks again.
         tokio::time::sleep(Duration::from_millis(2500)).await;
         let mut eager = driver(&store, "eager", timing);
-        eager.host().await.expect("a quiet host's lock is free to take");
+        eager
+            .host()
+            .await
+            .expect("a quiet host's lock is free to take");
         assert_eq!(quiet.ended().await, Outcome::SetAside);
         assert!(!quiet.told(News::BackInTouch));
     }

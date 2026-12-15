@@ -142,13 +142,13 @@ async fn bytes_cross_a_real_tunnel() {
                 println!("not reachable yet: {why}");
             }
         }
-        assert!(Instant::now() < deadline, "the tunnel never became reachable");
+        assert!(
+            Instant::now() < deadline,
+            "the tunnel never became reachable"
+        );
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
-    println!(
-        "reachable after {:.1}s",
-        started.elapsed().as_secs_f32()
-    );
+    println!("reachable after {:.1}s", started.elapsed().as_secs_f32());
 
     let small = b"hello through cloudflare".to_vec();
     let mut expected = handshake("localhost");

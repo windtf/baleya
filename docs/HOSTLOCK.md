@@ -114,29 +114,46 @@ running (with the address friends join), or saving.
     it is about to download. So `take` waits 35 seconds
     (`Timing::settle`) before handing over a lease taken back that way.
 
-## Holding the lock in code: the lease
+## Holding the lock in code: a machine and a shell
 
-Taking the lock returns a `Lease`, and a lease is the only way to hold one.
-It makes the right procedure the easy one:
+Every decision about the lock lives in one pure type, `LockMachine`, in
+its own crate, `crates/lock`. It reads no clock, touches no file and awaits
+nothing. The world tells it what happened (`Event`), and it answers with
+what to do (`Order`):
 
-- Its heartbeat starts at once and runs in the background, every 30
-  seconds, for as long as the lease lives. No caller can forget it.
-- `lease.release()` lets go, so anyone may host at once. It reports
-  `Released::Lost` if someone had already taken over; then it releases
-  nothing.
-- Dropping a lease, as an error or panic does, stops the heartbeat but does
-  not let go. Others wait two minutes, and this computer can take its own
-  lock back after 35 seconds (rule 11). `lease.abandon()` does the same on purpose: when the
-  last upload fails, the newest world is only on this computer, so others
-  must not start from an older one.
-- `lease.ended()` finishes only when the heartbeat stops by itself: the lock
-  was lost (`Ended::Lost`), the lease expired (`Ended::Expired`, rule 9),
-  or the heartbeat task failed (`Ended::Failed`). Hosting waits on it
-  alongside the server, so a lost lock or an expired lease stops the
-  server at once. The lease looks at its age every second, also while a
-  heartbeat request hangs.
-- An upload checks the lease too (`UploadError::Expired`), right before it
-  publishes.
+```rust
+impl LockMachine {
+    fn handle(&mut self, now: u64, event: Event) -> Vec<Order>;
+    fn next_deadline(&self) -> u64;
+}
+```
+
+Time comes in as milliseconds with each event. The machine decides when to
+take the lock, when to beat, when its lease is fresh enough to start the
+server or publish a snapshot, when to fence, set the world aside, or let
+go. It also decides what each snapshot builds on.
+
+Around it sits a shell, `crates/core/src/realm/host/shell.rs`. A loop
+waits for the next event or for `next_deadline`, calls `handle`, and runs
+each order through `host/work.rs`: OneDrive requests, the server process,
+the tunnel, copying and uploading the world. The shell holds no lease and
+makes no choice beyond routing, so a reader can check it by eye. Its one
+clock is `host/clock.rs`: the larger of the steady and the wall clock, so
+time asleep counts.
+
+What the shell cannot do, a check in CI makes sure of
+(`scripts/check-shell.sh`): it fails if the shell reads any clock but
+`Clock::now`, names a lease, a lock number or staleness, or grows past
+about 300 lines of code; and if the machine's crate gains async, files,
+clocks, or a dependency other than `vstd`.
+
+Each order that matters to the promises leaves the machine through one
+function whose precondition is a rule: `send_take` (rule 1), `send_retake`
+(rule 2), `renew` (the lease counts from a heartbeat's send time),
+`send_start` (only on a fresh lease), `send_publish` (only on a fresh
+lease, as the next number under the lock), and `send_release`. `handle`
+promises that no lease too old to act on outlives a call. The proofs below
+check all of this.
 
 ## Design review
 
@@ -245,7 +262,8 @@ sends a heartbeat, `SelfFence` when its lease runs out, and so on. A step
 carries the time it happened. Nothing is kept unless a test is recording.
 
 The live tests that crash a host and cut a host off record their steps,
-and `TraceHostLock.tla` replays them on the model, each at its own time.
+and so does the simulation (`tests/hostlock_sim.rs`). `TraceHostLock.tla`
+replays them on the model, each at its own time.
 Between steps, the model may do what the code cannot see: OneDrive
 applying a request, a player changing the world. If the model cannot take
 some step, TLC says which, and the code and the model have parted ways.
@@ -261,21 +279,103 @@ Comparing the two also turned up a rule the model had and the code did
 not check: a host starts its server only while its lease is fresh. If the
 lease ran out while the realm downloaded, the lock may already be someone
 else's. The heartbeat would have stopped the server within a second, but
-now the types rule it out: only `Prepared::start` starts a realm's
-server, and it takes a `Fresh`, which `HostLock::fresh` makes only while
-the lease is young enough. A `Fresh` says nothing about later, so it is
-used up by the start; from then on the heartbeat watches the lease.
+now the machine checks it, and proof B checks the machine: the only way
+to start a server is `send_start`, whose precondition is a fresh lease.
 
-Three places where the code and the model differ on purpose:
+Places where the code and the model differ on purpose, each written into
+`TraceHostLock.tla` where it matters:
 
 - The code also rewrites its heartbeat to say what the server is doing
-  (`HostLock::set_state`). The model leaves this out: it only makes the
-  lock look fresher, and the lease still counts from the last heartbeat.
+  (a `Said` step). The model leaves this out: it only makes the lock look
+  fresher, and the lease still counts from the last heartbeat.
+- The code lists the locks, then asks for a number; the model does both at
+  once. If someone takes that number in between, the request is bound to
+  fail, and the replay lets it be sent.
+- A request whose answer was lost may still have landed. The code cannot
+  tell, so it acts as if it failed: it uploads the world again, or gives
+  up on the lock and lets it go stale.
+- Before publishing, the code reads the newest snapshot and builds on it.
 - The code looks at its lease's age every `watch_every`, not at every
   moment, so the replay lets it fence that much late. The real margin
   covers this: a lease expires `max_delay` before the lock goes stale.
 - Times are whole milliseconds, so the replay allows an age one
   millisecond short.
+
+## The proofs
+
+The TLA+ model checks the design for a few hosts and small numbers. The
+Verus proofs in `crates/lock` check it for any number of hosts and any
+timing that meets the rules, and then check the code that runs.
+
+- **A, the design** (`model.rs`). The protocol keeps both promises: at most
+  one host serves, and no snapshot is lost. Requests land late or never,
+  answers get lost after their request landed, and hosts crash, sleep and
+  lose their network. Verus checks 36 obligations.
+- **B, the code** (`machine.rs`). Each guarded order above has its rule
+  as a precondition, and Verus checks every call. `handle` ensures that a
+  lease too old to act on never outlives a call, and `next_deadline` that
+  the shell wakes the machine before the lease runs out.
+- **C, the whole** (`refine.rs`). Lemmas tie B to A: the timing the
+  machine checks is the timing A rests on, an honest listing means the
+  same as the model's store, and a rule the machine checks is the model's
+  step. A host decides on a listing it read a moment ago, not on the store
+  as it is when its request leaves; `take_guard_lasts` shows that the
+  difference never matters.
+
+What we trust and do not prove: OneDrive keeps its contract (a
+create-if-absent lands once or not at all, within `max_delay`); clocks
+never run slow by more than that; Minecraft's `stop` ends its writes; and
+the shell runs each order and reports each event faithfully.
+
+**Negative controls.** A proof that cannot fail proves nothing. Each control
+breaks one rule, in the machine (`control-*`) or in the model
+(`model-control-*`), and Verus must reject the crate. `crates/lock/controls.sh`
+runs them all and prints where each one fails.
+
+| Control | Rule it breaks |
+|---|---|
+| `no-fence-on-tick` | fence before the lease could look stale |
+| `stale-equals-fence` | the same |
+| `take-live-lock` | take only a stale lock |
+| `wake-unchecked` | start the server only on a fresh lease |
+| `lease-from-answer` | count the lease from the send time |
+| `publish-stale` | publish only under a fresh lease |
+| `assert-false` | none: the checker runs at all |
+
+Run them with Verus (see [DEVELOPING.md](DEVELOPING.md)):
+
+```sh
+cd crates/lock && cargo verus verify -p baleya-lock && ./controls.sh
+```
+
+CI runs the proofs and every control (`.github/workflows/proofs.yml`), and
+TLC (`.github/workflows/spec.yml`), on every push and pull request.
+
+### What the simulation found
+
+`tests/hostlock_sim.rs` runs three real machines on a pretend OneDrive,
+with faults chosen at random from a seed: requests land late or never,
+answers get lost, computers crash, sleep and lose their connection. After
+every step it checks both promises, and that no machine asks to be woken
+again at once. Then it replays each run on the TLA+ model. Its first runs
+found five bugs that the proofs did not, because each was about doing
+something sensible, not about breaking a rule:
+
+- A snapshot whose answer came after a fence, or never came, was forgotten.
+  The next snapshot then named an older parent. Now the machine reads the
+  realm's newest snapshot before it publishes and builds on that: under a
+  live lease, a newer one can only be its own.
+- A second heartbeat could leave before the first was answered, and the
+  first answer was then thrown away, so the lease counted from too early.
+  Now one heartbeat is out at a time, as in the model.
+- A heartbeat could land after the release and undo it, so others waited
+  two minutes for nothing. Now the release waits for every heartbeat on its
+  way.
+- After a stop was asked, the machine still listed its next world check as
+  due, so the shell would spin until the server exited.
+- A lease that ran out after the release was sent was taken for a fence,
+  and the player was told the world was kept here. Everything was uploaded
+  by then; hosting is simply done.
 
 ## Tests
 
@@ -296,4 +396,7 @@ Three places where the code and the model differ on purpose:
   the realm through real tunnels; a crashed host hands over its last save;
   a host cut off stops in time and saves when back. The last two also
   replay their steps on the model.
+- `tests/hostlock_sim.rs`: real lock machines on a pretend OneDrive, with
+  random faults; each run is replayed on the model (see above).
+- `crates/lock`: the Verus proofs and their negative controls.
 - `specs/hostlock`: the model, checked by TLC (see above).

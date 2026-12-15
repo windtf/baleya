@@ -52,10 +52,19 @@ TimeTo(t) ==
     /\ now' = t
     /\ UNCHANGED <<locks, hb, snaps, msgs, st, forked, i>>
 
+\* Whether the code still waits for the answer to m. One it no longer waits
+\* for (it crashed, or fenced, since) leaves no trace if m is lost.
+Waits(m) ==
+    CASE m.kind = "lock" -> st[m.from].phase \in {"taking", "retaking"}
+      [] m.kind = "beat" -> st[m.from].phase \in HL!Leased /\ st[m.from].gen = m.gen
+      [] m.kind = "snap" -> st[m.from].publishing /\ st[m.from].gen = m.gen
+      [] OTHER -> TRUE
+
 \* What the code cannot see.
 Unseen ==
     \/ \E m \in msgs : HL!Apply(m)
     \/ \E h \in TraceHosts : HL!Play(h)
+    \/ \E m \in msgs : ~Waits(m) /\ HL!Drop(m)
 
 \* A request answered: it landed (an Unseen step), or it is still on its
 \* way and the answer came first; the model has the answer come with the
@@ -67,30 +76,88 @@ Failed(kind, h, g) ==
     \/ \E m \in Pending(kind, h, g) : HL!Drop(m)
     \/ Landed(kind, h, g)
 
+\* The code lists the locks, then asks for the next number. The model does
+\* both at once. Between the two, someone else may take that number; the
+\* request is then bound to fail, and the model lets it be sent.
+Doomed(h, from, to, g) ==
+    /\ st[h].phase = from /\ HL!Ready(h) /\ g \in HL!Taken
+    /\ HL!Send(HL!Request("lock", h, g))
+    /\ st' = [st EXCEPT ![h].phase = to, ![h].takeBack = FALSE]
+    /\ UNCHANGED <<now, locks, hb, snaps, forked>>
+
+\* The listing came back just before the connection dropped: the request
+\* is sent offline and fails at once.
+Offline(h, from, to, g) ==
+    /\ st[h].phase = from /\ ~HL!Ready(h)
+    /\ HL!Send(HL!Request("lock", h, g))
+    /\ st' = [st EXCEPT ![h].phase = to, ![h].takeBack = FALSE]
+    /\ UNCHANGED <<now, locks, hb, snaps, forked>>
+
+\* HostLock's Publish, as the code does it: before publishing, it reads the
+\* realm's newest snapshot and builds on that. Under a live lease the newest
+\* is the host's base, or its own snapshot whose answer was lost; either
+\* way the world here holds it.
+PublishOn(h, id, parent) ==
+    /\ st[h].phase \in {"running", "flushing"} /\ HL!Ready(h) /\ HL!Fresh(h)
+    /\ st[h].dirty /\ ~st[h].publishing
+    /\ parent = HL!Newest
+    /\ id[1] = st[h].gen /\ id[2] > st[h].seq /\ ~HL!Newer(st[h].gen)
+    /\ HL!Send([HL!Request("snap", h, st[h].gen) EXCEPT !.id = id, !.parent = parent])
+    /\ st' = [st EXCEPT ![h].seq = id[2], ![h].dirty = FALSE,
+                        ![h].publishing = TRUE, ![h].base = parent]
+    /\ UNCHANGED <<now, locks, hb, snaps, forked>>
+
 Sends(kind, h, g) == \E m \in msgs' : m.kind = kind /\ m.from = h /\ m.gen = g /\ m \notin msgs
 
 Do(e) ==
     LET h == e.host
         g == e.gen
     IN CASE e.action = "Take" ->
-              HL!Take(h) /\ Sends("lock", h, g)
+              \/ HL!Take(h) /\ Sends("lock", h, g)
+              \/ Doomed(h, "idle", "taking", g)
+              \/ Offline(h, "idle", "taking", g)
          [] e.action = "Retake" ->
-              HL!Retake(h) /\ Sends("lock", h, g)
+              \/ HL!Retake(h) /\ Sends("lock", h, g)
+              \/ Doomed(h, "fenced", "retaking", g)
+              \/ Offline(h, "fenced", "retaking", g)
          [] e.action = "RetakeHeld" ->
-              HL!Retake(h) /\ st'[h].phase = "idle"
+              \/ HL!Retake(h) /\ st'[h].phase = "idle"
+              \* Listed just before the connection dropped.
+              \/ /\ st[h].phase = "fenced" /\ ~HL!Ready(h) /\ HL!Highest /= st[h].gen
+                 /\ st' = [st EXCEPT ![h].phase = "idle", ![h].dirty = FALSE]
+                 /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
          [] e.action = "Took" ->
               /\ Landed("lock", h, g)
               /\ locks[g] = h /\ st[h].gen = g
-              /\ st[h].phase \in {"loading", "flushing"}
+              \* "fenced": the host slept with the answer on its way, and
+              \* the model fenced it as it woke; the code fences next.
+              /\ st[h].phase \in {"loading", "flushing", "fenced"}
          [] e.action = "Refused" ->
               /\ Landed("lock", h, g)
               /\ locks[g] /= h /\ st[h].phase = "idle"
+         \* No answer: the request never landed, or it landed and its answer
+         \* was lost. Either way the code gives up on the lock without
+         \* letting go, as a crash does; one that landed goes stale.
          [] e.action = "LockDropped" ->
-              \E m \in Pending("lock", h, g) : HL!Drop(m)
+              \/ \E m \in Pending("lock", h, g) : HL!Drop(m)
+              \/ /\ Pending("lock", h, g) = {}
+                 /\ \/ st[h].phase = "loading" /\ st[h].gen = g /\ HL!Crash(h)
+                    \* Taking back after fencing: the code stays fenced with
+                    \* the lock it had, and tries again.
+                    \/ /\ st[h].phase = "flushing" /\ st[h].gen = g
+                       /\ st' = [st EXCEPT ![h].phase = "fenced", ![h].gen = g - 1]
+                       /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
+                    \* Someone else had the number.
+                    \/ st[h].phase = "idle" /\ locks[g] /= h /\ UNCHANGED model
+                    \/ /\ st[h].phase = "idle" /\ locks[g] /= h /\ st[h].gen = g - 1
+                       /\ st' = [st EXCEPT ![h].phase = "fenced"]
+                       /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
          \* The code gives up on a lock it holds without letting go, as a
          \* crash does.
          [] e.action \in {"GaveUp", "Crash"} ->
-              HL!Crash(h)
+              \/ HL!Crash(h)
+              \* Not hosting yet, as far as the model can tell.
+              \/ st[h].phase = "idle" /\ UNCHANGED model
          [] e.action = "Load" ->
               HL!Load(h) /\ HL!Newest = e.snap
          [] e.action = "Beat" ->
@@ -105,17 +172,29 @@ Do(e) ==
               /\ st[h].phase \in HL!Leased /\ HL!Newer(st[h].gen)
               /\ st' = HL!Lost(h)
               /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
-         [] e.action = "Publish" ->
-              /\ HL!Publish(h)
-              /\ \E m \in msgs' \ msgs : m.kind = "snap" /\ m.id = e.snap /\ m.parent = e.parent
+         [] e.action = "Publish" -> PublishOn(h, e.snap, e.parent)
          [] e.action = "Published" ->
               Landed("snap", h, g)
+         \* The name was taken: an earlier try of the same snapshot landed.
+         [] e.action = "PublishTaken" ->
+              Landed("snap", h, g)
+         \* If it landed, the code cannot know: it uploads the world again.
          [] e.action = "PublishDropped" ->
-              Failed("snap", h, g)
+              \/ \E m \in Pending("snap", h, g) : HL!Drop(m)
+              \/ /\ Pending("snap", h, g) = {}
+                 /\ st' = [st EXCEPT ![h].dirty = TRUE, ![h].publishing = FALSE]
+                 /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
          [] e.action = "Stop" ->
               HL!Stop(h)
          [] e.action = "Release" ->
-              HL!Release(h) /\ Sends("release", h, g)
+              \/ HL!Release(h) /\ Sends("release", h, g)
+              \* Asked to stop before the server started: nothing was played,
+              \* so there is nothing to upload first.
+              \/ /\ st[h].phase = "loading" /\ HL!Ready(h) /\ HL!Fresh(h)
+                 /\ ~st[h].beating /\ now >= st[h].loadAt /\ ~HL!Newer(g)
+                 /\ HL!Send(HL!Request("release", h, g))
+                 /\ st' = [st EXCEPT ![h].phase = "idle"]
+                 /\ UNCHANGED <<now, locks, hb, snaps, forked>>
          [] e.action = "ReleaseLost" ->
               HL!Release(h) /\ HL!Newer(st[h].gen)
          [] e.action = "Released" ->
@@ -125,13 +204,12 @@ Do(e) ==
               \* Noticed twice: by the heartbeat and by an upload.
               \/ st[h].phase \in {"fenced", "retaking"} /\ UNCHANGED model
          \* The code also writes the heartbeat to say what the server is
-         \* doing (HostLock::set_state). The model leaves this out: it only
-         \* makes the lock look fresher, while the lease still counts from
-         \* the last heartbeat. Here it refreshes the heartbeat as it lands.
-         [] e.action = "Said" ->
-              /\ g \in HL!Gens /\ locks[g] = h
-              /\ hb' = [hb EXCEPT ![g].at = now]
-              /\ UNCHANGED <<now, locks, snaps, msgs, st, forked>>
+         \* doing. The model leaves this out: it could only make the lock
+         \* look fresher, so leaving it out lets the model allow more, never
+         \* less, and the lease still counts from the last heartbeat.
+         [] e.action = "Said" -> UNCHANGED model
+         [] e.action = "Sleep" -> HL!Sleep(h)
+         [] e.action = "Wake" -> HL!Wake(h)
          [] e.action = "Disconnect" -> HL!Disconnect(h)
          [] e.action = "Reconnect" -> HL!Reconnect(h)
          [] OTHER -> FALSE

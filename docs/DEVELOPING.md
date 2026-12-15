@@ -206,6 +206,21 @@ with `cargo test -p baleya-core --test <name> -- --ignored`.
 
 The host lock also has a model, `specs/hostlock/HostLock.tla`, which the
 TLC model checker explores in every order of events it allows. The crash
-and cut-off tests also check that the model can take the very steps the
-code took, when `BALEYA_TLC_JAR` names `tla2tools.jar`; they write their
-traces to `target/spec-traces`. See [HOSTLOCK.md](HOSTLOCK.md).
+and cut-off tests, and `hostlock_sim` (lock machines under random faults),
+also check that the model can take the very steps the code took, when
+`BALEYA_TLC_JAR` names `tla2tools.jar`; they write their traces to
+`target/spec-traces`. `BALEYA_SIM_RUNS` sets how many seeds the simulation
+runs (20 by default), and `BALEYA_SIM_SEED` runs one.
+
+The lock machine, `crates/lock`, carries Verus proofs. Plain cargo builds it
+like any other crate; to check the proofs, install Verus (the release in
+`.github/workflows/proofs.yml`, with the Rust toolchain it names) and run:
+
+```sh
+cd crates/lock
+cargo verus verify -p baleya-lock   # the proofs: must verify
+./controls.sh                       # the negative controls: each must fail
+../../scripts/check-shell.sh        # the shell decides nothing
+```
+
+See [HOSTLOCK.md](HOSTLOCK.md).

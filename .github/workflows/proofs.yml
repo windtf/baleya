@@ -1,0 +1,97 @@
+name: Host lock proofs
+
+# Checks the Verus proofs in crates/lock (docs/HOSTLOCK.md, "Proofs"):
+#   A. the design (model.rs) keeps one server and no lost saves;
+#   B. LockMachine (machine.rs) only takes steps the design allows;
+# then the negative controls, each of which breaks one rule and must be
+# rejected, and the check that the shell around the machine decides nothing.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # The Verus build the proofs are checked with, and the Rust it needs.
+  VERUS_RELEASE: release/0.2026.12.11.db8bdff
+  VERUS_COMMIT: db8bdff6deed35e7e70f2fa975f32ab4b823445e
+  VERUS_RUST: 1.100.1
+
+jobs:
+  shell:
+    name: The shell decides nothing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/check-shell.sh
+
+  verus:
+    name: ${{ matrix.feature == '' && 'Proofs' || matrix.feature }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # '' is the proofs as written: they must verify. Every other entry
+        # is a negative control: Verus must reject it (crates/lock/controls.sh).
+        feature:
+          - ''
+          - control-no-fence-on-tick
+          - control-stale-equals-fence
+          - control-take-live-lock
+          - control-wake-unchecked
+          - control-lease-from-answer
+          - control-publish-stale
+          - control-assert-false
+          - model-control-no-fence-on-tick
+          - model-control-stale-equals-fence
+          - model-control-take-live-lock
+          - model-control-wake-unchecked
+          - model-control-lease-from-answer
+          - model-control-publish-stale
+          - model-control-assert-false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust for Verus
+        run: |
+          rustup toolchain install "$VERUS_RUST" --profile minimal \
+            --component rustc-dev,llvm-tools,rust-src
+      - name: Cache Verus
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/verus
+          key: verus-${{ env.VERUS_COMMIT }}
+      - name: Get Verus
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ~/verus
+          if gh release download "$VERUS_RELEASE" -R verus-lang/verus -p '*x86-linux.zip' -D "$RUNNER_TEMP" \
+             && unzip -q "$RUNNER_TEMP"/*x86-linux.zip -d "$RUNNER_TEMP/v" \
+             && dir=$(dirname "$(find "$RUNNER_TEMP/v" -name cargo-verus -type f | head -n 1)") \
+             && [ "$dir" != . ]; then
+            cp -r "$dir"/. ~/verus/
+          else
+            # No usable release download: build the same commit from source.
+            git clone https://github.com/verus-lang/verus "$RUNNER_TEMP/src"
+            cd "$RUNNER_TEMP/src" && git checkout "$VERUS_COMMIT" && cd source
+            ./tools/get-z3.sh
+            source ../tools/activate
+            vargo build --release
+            cp -r target-verus/release/. ~/verus/
+            cp z3 ~/verus/
+          fi
+      - name: Verify
+        working-directory: crates/lock
+        run: |
+          export PATH="$HOME/verus:$PATH" VERUS_Z3_PATH="$HOME/verus/z3"
+          if [ -z "${{ matrix.feature }}" ]; then
+            cargo +"$VERUS_RUST" verus verify -p baleya-lock 2>&1 | tee verus.out
+            line=$(grep 'verification results::' verus.out | tail -n 1)
+            echo "$line"
+            echo "$line" | grep -q ' 0 errors'
+          else
+            ./controls.sh "${{ matrix.feature }}"
+          fi

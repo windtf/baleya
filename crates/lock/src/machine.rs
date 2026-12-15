@@ -22,8 +22,21 @@ verus! {
 /// No deadline.
 pub const NEVER: u64 = u64::MAX;
 
+#[cfg(not(feature = "control-no-fence-on-tick"))]
+pub open spec fn cfg_control_no_fence_on_tick() -> bool { false }
+#[cfg(feature = "control-no-fence-on-tick")]
+pub open spec fn cfg_control_no_fence_on_tick() -> bool { true }
+#[cfg(not(feature = "control-wake-unchecked"))]
+pub open spec fn cfg_control_wake_unchecked() -> bool { false }
+#[cfg(feature = "control-wake-unchecked")]
+pub open spec fn cfg_control_wake_unchecked() -> bool { true }
+
 /// Times past this are never reached: 146 million years of milliseconds.
 pub const END_OF_TIME: u64 = 0x1000_0000_0000_0000;
+
+pub open spec fn add_spec(a: int, b: int) -> int {
+    if a + b <= u64::MAX { a + b } else { u64::MAX as int }
+}
 
 /// `a + b`, or [`NEVER`] if that would not fit.
 pub fn add(a: u64, b: u64) -> (r: u64)
@@ -62,16 +75,42 @@ impl Timing {
     /// (`expires_after`): early enough that whatever it sent last lands
     /// before anyone may take over.
     pub fn fence(&self) -> (r: u64)
-        ensures r == if self.stale_after >= self.max_delay { (self.stale_after - self.max_delay) as u64 } else { 0 },
+        ensures r == self.fence_spec(),
     {
-        sub(self.stale_after, self.max_delay)
+        #[cfg(not(feature = "control-stale-equals-fence"))]
+        let r = sub(self.stale_after, self.max_delay);
+        // Control: fence only when others may already take over.
+        #[cfg(feature = "control-stale-equals-fence")]
+        let r = self.stale_after;
+        r
+    }
+
+    pub open spec fn fence_spec(&self) -> int {
+        if self.stale_after >= self.max_delay { self.stale_after - self.max_delay } else { 0 }
+    }
+
+    /// The timing the proofs rest on (`model::timing_ok`): a request lands
+    /// within a lease, and a lease ends `max_delay` before the lock goes
+    /// stale.
+    pub open spec fn valid_spec(&self) -> bool {
+        &&& 0 < self.max_delay
+        &&& self.max_delay <= self.fence_spec()
+        &&& self.fence_spec() + self.max_delay <= self.stale_after
+        &&& self.stale_after < END_OF_TIME
+    }
+
+    pub fn valid(&self) -> (r: bool)
+        ensures r == self.valid_spec(),
+    {
+        0 < self.max_delay && self.stale_after < END_OF_TIME && self.stale_after >= self.max_delay
+            && self.max_delay <= self.stale_after - self.max_delay
     }
 
     /// How long a host that took back its own live lock waits before it
     /// reads the realm: past the time any upload from before a crash could
     /// land.
     pub fn settle(&self) -> (r: u64)
-        ensures self.max_delay < r || r == u64::MAX,
+        ensures self.max_delay < r || r == u64::MAX, r >= self.max_delay + 1 || r == u64::MAX,
     {
         let extra = if self.max_delay / 6 > 0 { self.max_delay / 6 } else { 1 };
         add(self.max_delay, extra)
@@ -145,6 +184,9 @@ pub struct Newest {
     /// How long since its heartbeat (or, without one, the lock) last
     /// changed, on the store's clock.
     pub age: u64,
+    /// The realm's newest snapshot, read with the locks before publishing
+    /// ([`Why::Publish`]); `None` for other listings, or if it has none.
+    pub snap: Option<SnapId>,
 }
 
 /// Why the machine lists the locks; echoed back with the answer.
@@ -266,8 +308,10 @@ pub enum Order {
     ProbeTunnel,
     CheckWorld,
     /// Copy the world aside and upload its new files; `running` pauses the
-    /// server's own saving while copying.
-    Stage { running: bool },
+    /// server's own saving while copying. `force` stages it even if it
+    /// matches the last confirmed snapshot, because a later one may have
+    /// landed unconfirmed.
+    Stage { running: bool, force: bool },
     /// Publish the staged world as snapshot `id`, built on `parent`.
     Publish { id: SnapId, parent: Option<SnapId> },
     /// Delete old snapshots, keeping the newest.
@@ -473,6 +517,29 @@ pub struct Logged {
     pub parent: Option<SnapId>,
 }
 
+/// Rule 1: take a lock only if the newest is free (none, let go, stale, or
+/// this computer's own), and only the next number. Taking back its own
+/// live lock (`back`), a host waits before reading the realm.
+pub open spec fn rule_take(timing: Timing, newest: Option<Newest>, lock: u64, back: bool) -> bool {
+    match newest {
+        None => lock == 1 && !back,
+        Some(n) => {
+            let live = !n.released && n.age <= timing.stale_after;
+            &&& lock == n.lock + 1
+            &&& (!live || n.ours)
+            &&& back == live
+        }
+    }
+}
+
+/// Rule 2: retake only if the newest lock is still the one that expired.
+pub open spec fn rule_retake(newest: Option<Newest>, fenced: u64, lock: u64) -> bool {
+    match newest {
+        Some(n) => n.lock == fenced && lock == n.lock + 1,
+        None => false,
+    }
+}
+
 /// See the module documentation.
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct LockMachine {
@@ -492,6 +559,21 @@ pub struct LockMachine {
     /// used under the current lock.
     pub base: Option<SnapId>,
     pub seq: u64,
+    /// Letting go: the locks are being listed to check for a newer one.
+    pub release_listed: bool,
+    /// When the last heartbeat that only says what the host does was sent,
+    /// until its answer comes; `NEVER` if none is out.
+    pub said_out: u64,
+    /// The snapshot last sent to be published, until its answer comes,
+    /// whatever happens to the lease meanwhile.
+    pub publish_out: Option<SnapId>,
+    /// The last snapshot number OneDrive confirmed under the current lock.
+    /// The lock is let go only once it is `seq`: a snapshot whose answer
+    /// was lost may still land.
+    pub acked: u64,
+    /// Not before this may the realm be read, or the lock let go: past the
+    /// landing of anything sent under the lock taken back.
+    pub load_at: u64,
     pub stop_asked: bool,
     pub ending: Ending,
     pub take_tries: u64,
@@ -525,7 +607,12 @@ impl LockMachine {
             next_beat: NEVER,
             said: Said::Starting,
             base: None,
+            publish_out: None,
+            release_listed: false,
+            said_out: NEVER,
             seq: 0,
+            acked: 0,
+            load_at: 0,
             stop_asked: false,
             ending: Ending::Asked,
             take_tries: 0,
@@ -548,11 +635,17 @@ impl LockMachine {
         out
     }
 
-    fn note(&mut self, action: Action, lock: u64) {
+    fn note(&mut self, action: Action, lock: u64)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+            final(self).beat_out == old(self).beat_out,
+    {
         self.log.push(Logged { action, at: self.now, lock, snap: None, parent: None });
     }
 
-    fn note_snap(&mut self, action: Action, lock: u64, snap: Option<SnapId>, parent: Option<SnapId>) {
+    fn note_snap(&mut self, action: Action, lock: u64, snap: Option<SnapId>, parent: Option<SnapId>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+            final(self).beat_out == old(self).beat_out,
+    {
         self.log.push(Logged { action, at: self.now, lock, snap, parent });
     }
 
@@ -573,21 +666,44 @@ impl LockMachine {
     }
 
     /// Whether the lease is young enough to act on, now.
-    pub fn fresh(&self) -> bool {
+    pub fn fresh(&self) -> (r: bool)
+        ensures r == self.fresh_spec(),
+    {
         match self.lease {
-            Some(lease) => sub(self.now, lease.last_ok) < self.settings.timing.fence(),
+            Some(lease) => lease.last_ok <= self.now && self.now - lease.last_ok < self.settings.timing.fence(),
             None => false,
         }
     }
 
+    /// Rule 4's measure: the lease, counted from when the request that
+    /// last confirmed it was sent, is younger than the fence.
+    pub open spec fn fresh_spec(&self) -> bool {
+        match self.lease {
+            Some(lease) => lease.last_ok <= self.now
+                && self.now - lease.last_ok < self.settings.timing.fence_spec(),
+            None => false,
+        }
+    }
+
+    /// Control: a proof that proves anything proves nothing. Verus must
+    /// reject this when the feature is on.
+    #[cfg(feature = "control-assert-false")]
+    proof fn control_assert_false() {
+        assert(false);
+    }
+
     /// When the machine next needs [`Event::Tick`], if nothing else happens
     /// first.
-    pub fn next_deadline(&self) -> u64 {
+    pub fn next_deadline(&self) -> (at: u64)
+        ensures
+            // Rule 4: the shell wakes the machine by the end of the lease.
+            self.lease is Some ==> at <= add_spec(self.lease->0.last_ok as int, self.settings.timing.fence_spec()),
+    {
         let mut at = NEVER;
         match self.lease {
             Some(lease) => {
                 at = min(at, add(lease.last_ok, self.settings.timing.fence()));
-                if !self.checking {
+                if !self.checking && self.beat_out == NEVER && self.beats_now() {
                     at = min(at, self.next_beat);
                 }
             }
@@ -604,8 +720,15 @@ impl LockMachine {
         }
         match self.save {
             Save::Waiting { until } => at = min(at, until),
-            Save::Idle => match self.stage {
-                Stage::Running => at = min(at, self.next_check),
+            // As poll_running looks: only while the server is up and no stop
+            // was asked, and not before the least gap between saves.
+            Save::Idle => match (self.stage, self.server) {
+                (Stage::Running, Server::Up) => {
+                    if !self.stop_asked {
+                        let gap = add(self.last_push, self.settings.min_gap);
+                        at = min(at, if gap > self.next_check { gap } else { self.next_check });
+                    }
+                }
                 _ => {}
             },
             _ => {}
@@ -626,22 +749,66 @@ impl LockMachine {
     }
 
     /// Takes in what happened at `now`; returns what to do, in order.
-    pub fn handle(&mut self, now: u64, event: Event) -> (orders: Vec<Order>) {
+    pub fn handle(&mut self, now: u64, event: Event) -> (orders: Vec<Order>)
+        requires old(self).settings.timing.valid_spec(), old(self).lease is Some ==> old(self).lease->0.last_ok <= old(self).now,
+        ensures
+            final(self).settings == old(self).settings,
+            final(self).now == if now > old(self).now { now } else { old(self).now },
+            // Rule 4: a lease too old to act on never outlives a call.
+            final(self).lease is Some ==> final(self).fresh_spec(),
+    {
         let mut orders: Vec<Order> = Vec::new();
         if now > self.now {
             self.now = now;
         }
         match self.stage {
-            Stage::Done { outcome: _ } => return orders,
+            Stage::Done { outcome: _ } => {
+                if self.lease.is_some() && !self.fresh() {
+                    self.lease = None;
+                }
+                return orders;
+            }
             _ => {}
         }
+        let check = self.checks_lease(&event);
         // First of all: a lease too old to act on ends here.
-        if self.lease.is_some() && !self.fresh() {
+        if check && self.lease.is_some() && !self.fresh() {
             self.fence(&mut orders);
         }
         self.on(event, &mut orders);
         self.poll(&mut orders);
+        // And last: a lease confirmed by an answer that came too late.
+        if check && self.lease.is_some() && !self.fresh() {
+            self.fence(&mut orders);
+        }
         orders
+    }
+
+    /// Whether this call looks at the lease's age. Always, but for the
+    /// negative controls, which each skip one rule to show the proof can
+    /// fail.
+    fn checks_lease(&self, event: &Event) -> (r: bool)
+        ensures
+            !cfg_control_no_fence_on_tick() && !cfg_control_wake_unchecked() ==> r,
+    {
+        let tick = match event {
+            Event::Tick => true,
+            _ => false,
+        };
+        let _ = tick;
+        #[cfg(feature = "control-no-fence-on-tick")]
+        {
+            if tick {
+                return false;
+            }
+        }
+        #[cfg(feature = "control-wake-unchecked")]
+        {
+            if !tick {
+                return false;
+            }
+        }
+        true
     }
 
     // -----------------------------------------------------------------------
@@ -650,15 +817,33 @@ impl LockMachine {
 
     /// The lease ran out: stop serving at once and keep the world. It is
     /// uploaded only under a new lock, if nobody took one meanwhile.
-    fn fence(&mut self, orders: &mut Vec<Order>) {
+    fn fence(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease is None,
+    {
         let lock = match self.lease {
             Some(lease) => lease.lock,
             None => return,
         };
+        match self.stage {
+            // Everything is uploaded and the release is on its way: there is
+            // nothing left to fence. If the release is lost, the lock goes
+            // stale.
+            Stage::Releasing { sent: true } => {
+                self.lease = None;
+                self.beat_out = NEVER;
+                self.said_out = NEVER;
+                self.finish(Outcome::Done, orders);
+                return;
+            }
+            _ => {}
+        }
         self.note(Action::SelfFence, lock);
         self.lease = None;
         self.checking = false;
+        // Heartbeats are kept per lock: the next lock's release cannot be
+        // undone by this one's.
         self.beat_out = NEVER;
+        self.said_out = NEVER;
         match self.stage {
             Stage::Settling { until: _ } | Stage::Pulling => {
                 // Nothing was played, so there is nothing to keep.
@@ -694,7 +879,9 @@ impl LockMachine {
     }
 
     /// Someone took over: kill the server, upload nothing.
-    fn lost(&mut self, orders: &mut Vec<Order>) {
+    fn lost(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.lease {
             Some(lease) => self.note(Action::Lost, lease.lock),
             None => {}
@@ -707,7 +894,9 @@ impl LockMachine {
         self.end_after_server(Outcome::Lost, orders);
     }
 
-    fn end_after_server(&mut self, outcome: Outcome, orders: &mut Vec<Order>) {
+    fn end_after_server(&mut self, outcome: Outcome, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.server {
             Server::Off => self.finish(outcome, orders),
             Server::Killed => self.stage = Stage::Ending { outcome },
@@ -719,12 +908,21 @@ impl LockMachine {
         }
     }
 
-    fn finish(&mut self, outcome: Outcome, orders: &mut Vec<Order>) {
+    fn finish(&mut self, outcome: Outcome, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease is None,
+    {
         match self.lease {
             // Let go of without releasing, as a crash does: the lock goes
             // stale, and this computer can take it straight back.
             Some(lease) => self.note(Action::GaveUp, lease.lock),
-            None => {}
+            // Fenced: the world is kept here, and this computer stops
+            // trying to take the lock back.
+            None => match self.stage {
+                Stage::Fenced | Stage::Reconnecting { next_at: _ } | Stage::Retaking { lock: _, sent: _ } => {
+                    self.note(Action::GaveUp, self.fenced)
+                }
+                _ => {}
+            },
         }
         self.lease = None;
         self.checking = false;
@@ -733,22 +931,176 @@ impl LockMachine {
         self.stage = Stage::Done { outcome };
     }
 
-    /// Says what the host is doing, in the heartbeat.
-    fn announce(&mut self, said: Said, orders: &mut Vec<Order>) {
+    /// Says what the host is doing, in the heartbeat. A lease too old to
+    /// act on writes nothing; the next heartbeat says it.
+    fn announce(&mut self, said: Said, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+    {
         self.said = said;
         match self.lease {
             Some(lease) => {
-                self.note(Action::Said, lease.lock);
-                orders.push(Order::WriteBeat { lock: lease.lock, said, sent: self.now });
+                if self.fresh() {
+                    self.note(Action::Said, lease.lock);
+                    self.send_beat(said, orders);
+                    self.said_out = self.now;
+                }
             }
             None => {}
         }
     }
 
-    /// Holds lock `lock`, confirmed by the request sent at `sent`.
-    fn hold(&mut self, lock: u64, sent: u64, orders: &mut Vec<Order>) {
+    // -----------------------------------------------------------------------
+    // The guarded orders. Each one's `requires` is a rule of the design
+    // (docs/HOSTLOCK.md); Verus checks it at every call.
+    // -----------------------------------------------------------------------
+
+    /// A heartbeat, under a fresh lease.
+    fn send_beat(&mut self, said: Said, orders: &mut Vec<Order>)
+        requires old(self).fresh_spec(),
+        ensures
+            final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+            final(self).beat_out == old(self).beat_out,
+    {
+        match self.lease {
+            Some(lease) => orders.push(Order::WriteBeat { lock: lease.lock, said, sent: self.now }),
+            None => {}
+        }
+    }
+
+    /// The lease's heartbeat: under a fresh lease, and only once the last
+    /// one was answered (the model's `beating`).
+    fn beat(&mut self, orders: &mut Vec<Order>)
+        requires old(self).fresh_spec(), old(self).beat_out == NEVER,
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+    {
+        match self.lease {
+            Some(lease) => {
+                self.note(Action::Beat, lease.lock);
+                self.send_beat(self.said, orders);
+                self.beat_out = self.now;
+            }
+            None => {}
+        }
+    }
+
+    /// Rule 1.
+    fn send_take(&mut self, newest: Option<Newest>, lock: u64, back: bool, orders: &mut Vec<Order>)
+        requires rule_take(old(self).settings.timing, newest, lock, back),
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+    {
+        let _ = newest;
+        self.note(Action::Take, lock);
+        self.stage = Stage::Taking { lock, sent: self.now, take_back: back };
+        orders.push(Order::CreateLock { lock });
+    }
+
+    /// Rule 2.
+    fn send_retake(&mut self, newest: Option<Newest>, lock: u64, orders: &mut Vec<Order>)
+        requires rule_retake(newest, old(self).fenced, lock),
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+    {
+        let _ = newest;
+        self.note(Action::Retake, lock);
+        self.stage = Stage::Retaking { lock, sent: self.now };
+        orders.push(Order::CreateLock { lock });
+    }
+
+    /// Rule 3: the lease counts from when the confirmed heartbeat was sent.
+    fn renew(&mut self, lock: u64, sent: u64)
+        requires
+            old(self).lease is Some, old(self).lease->0.lock == lock,
+            sent == old(self).beat_out, sent <= old(self).now,
+        ensures
+            final(self).now == old(self).now, final(self).settings == old(self).settings,
+            final(self).lease is Some, final(self).lease->0.lock == lock,
+            final(self).lease->0.last_ok == if sent > old(self).lease->0.last_ok { sent } else { old(self).lease->0.last_ok },
+    {
+        match self.lease {
+            Some(lease) => {
+                if sent > lease.last_ok {
+                    self.lease = Some(Lease { lock, last_ok: sent });
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Reads the realm, once anything sent under a lock taken back landed.
+    fn send_pull(&mut self, orders: &mut Vec<Order>)
+        requires old(self).lease is Some, old(self).now >= old(self).load_at,
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+    {
+        self.stage = Stage::Pulling;
+        match self.mode {
+            Mode::Host => {
+                orders.push(Order::Tell { news: News::Downloading });
+                orders.push(Order::Pull);
+            }
+            Mode::Adopt => orders.push(Order::Adopt),
+        }
+    }
+
+    /// Rule 5: start the server only on a fresh lease, once the realm is read.
+    fn send_start(&mut self, orders: &mut Vec<Order>)
+        requires old(self).fresh_spec(), old(self).stage == Stage::Pulling,
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+    {
+        match self.lease {
+            Some(lease) => self.note_snap(Action::Load, lease.lock, self.base, None),
+            None => {}
+        }
+        self.stage = Stage::Running;
+        self.server = Server::Starting;
+        orders.push(Order::Tell { news: News::StartingServer });
+        orders.push(Order::StartServer);
+    }
+
+    /// Rule 6: publish only under a fresh lease, as the next snapshot of
+    /// the lock, on top of the snapshot the world here builds on.
+    fn send_publish(&mut self, id: SnapId, orders: &mut Vec<Order>)
+        requires
+            old(self).fresh_spec(),
+            old(self).stage == Stage::Running || old(self).stage == Stage::Flushing,
+            id.lock == old(self).lease->0.lock, id.seq == old(self).seq + 1,
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+    {
+        self.note_snap(Action::Publish, id.lock, Some(id), self.base);
+        self.save = Save::Publishing { id };
+        self.publish_out = Some(id);
+        orders.push(Order::Publish { id, parent: self.base });
+    }
+
+    /// Lets go, under a fresh lease, once the last snapshot is confirmed and
+    /// anything sent under a lock taken back has landed.
+    fn send_release(&mut self, orders: &mut Vec<Order>)
+        requires
+            old(self).fresh_spec(), old(self).acked == old(self).seq, old(self).now >= old(self).load_at,
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+    {
+        match self.lease {
+            Some(lease) => {
+                self.note(Action::Release, lease.lock);
+                self.stage = Stage::Releasing { sent: true };
+                orders.push(Order::Release { lock: lease.lock });
+            }
+            None => {}
+        }
+    }
+
+    /// Holds lock `lock`, confirmed by the request sent at `sent`. Taking
+    /// back its own lock (`back`), the host waits for what it sent before.
+    fn hold(&mut self, lock: u64, sent: u64, back: bool, orders: &mut Vec<Order>)
+        requires sent <= old(self).now,
+        ensures
+            final(self).now == old(self).now, final(self).settings == old(self).settings,
+            final(self).lease == Some(Lease { lock, last_ok: sent }),
+            final(self).load_at == if back { add_spec(sent as int, old(self).settings.timing.max_delay + 1) } else { 0 }
+                || (back && final(self).load_at >= add_spec(sent as int, old(self).settings.timing.max_delay + 1)),
+    {
         self.note(Action::Took, lock);
         self.lease = Some(Lease { lock, last_ok: sent });
+        self.load_at = if back { add(sent, self.settings.timing.settle()) } else { 0 };
+        self.acked = 0;
         self.seq = 0;
         self.checking = false;
         self.beat_out = NEVER;
@@ -767,7 +1119,9 @@ impl LockMachine {
     // Events
     // -----------------------------------------------------------------------
 
-    fn on(&mut self, event: Event, orders: &mut Vec<Order>) {
+    fn on(&mut self, event: Event, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match event {
             Event::Start => match self.stage {
                 Stage::Idle => self.look(orders),
@@ -788,22 +1142,33 @@ impl LockMachine {
             Event::LockFailed { lock } => self.on_lock_failed(lock, orders),
             Event::BeatWritten { lock, sent } => match self.lease {
                 Some(lease) => {
-                    if lease.lock == lock && sent == self.beat_out {
-                        self.beat_out = NEVER;
+                    if sent == self.said_out {
+                        self.said_out = NEVER;
+                        self.list_release(orders);
+                    }
+                    if lease.lock == lock && sent == self.beat_out && sent <= self.now {
                         self.note(Action::BeatOk, lock);
-                        if sent > lease.last_ok && sent <= self.now {
-                            self.lease = Some(Lease { lock, last_ok: sent });
-                        }
+                        // Control: count the lease from the answer.
+                        #[cfg(feature = "control-lease-from-answer")]
+                        let sent = self.now;
+                        self.renew(lock, sent);
+                        self.beat_out = NEVER;
+                        self.list_release(orders);
                     }
                 }
                 None => {}
             },
             Event::BeatFailed { lock, sent, denied } => match self.lease {
                 Some(lease) => {
+                    if sent == self.said_out {
+                        self.said_out = NEVER;
+                        self.list_release(orders);
+                    }
                     if lease.lock == lock {
                         if sent == self.beat_out {
                             self.beat_out = NEVER;
                             self.note(Action::BeatDropped, lock);
+                            self.list_release(orders);
                         }
                         if denied {
                             self.heartbeat_refused(orders);
@@ -817,16 +1182,8 @@ impl LockMachine {
                     self.base = base;
                     if self.stop_asked {
                         self.begin_release(orders);
-                    } else {
-                        // Fresh: `handle` fenced first otherwise.
-                        match self.lease {
-                            Some(lease) => self.note_snap(Action::Load, lease.lock, base, None),
-                            None => {}
-                        }
-                        self.stage = Stage::Running;
-                        self.server = Server::Starting;
-                        orders.push(Order::Tell { news: News::StartingServer });
-                        orders.push(Order::StartServer);
+                    } else if self.fresh() {
+                        self.send_start(orders);
                     }
                 }
                 _ => {}
@@ -861,7 +1218,7 @@ impl LockMachine {
                     if changed {
                         self.last_push = self.now;
                         self.save = Save::Staging;
-                        orders.push(Order::Stage { running: true });
+                        orders.push(Order::Stage { running: true, force: false });
                     } else {
                         self.save_done(orders);
                     }
@@ -886,34 +1243,54 @@ impl LockMachine {
             Event::ManifestWritten { id } => match self.save {
                 Save::Publishing { id: out } => {
                     if out.lock == id.lock && out.seq == id.seq {
+                        self.publish_out = None;
                         self.note_snap(Action::Published, id.lock, Some(id), None);
                         self.base = Some(id);
                         self.seq = id.seq;
+                        self.acked = id.seq;
                         orders.push(Order::Tell { news: News::Saved });
                         self.save_done(orders);
                     }
                 }
-                _ => {}
+                // Answered after the lease ran out: the world here now
+                // builds on it all the same.
+                _ => {
+                    if self.answers_publish(id) {
+                        self.note_snap(Action::Published, id.lock, Some(id), None);
+                        self.base = Some(id);
+                    }
+                }
             },
             Event::ManifestExists { id } => match self.save {
                 Save::Publishing { id: out } => {
                     if out.lock == id.lock && out.seq == id.seq {
+                        self.publish_out = None;
                         self.note_snap(Action::PublishTaken, id.lock, Some(id), None);
                         self.seq = id.seq;
                         self.publish(orders);
                     }
                 }
-                _ => {}
+                _ => {
+                    if self.answers_publish(id) {
+                        self.note_snap(Action::PublishTaken, id.lock, Some(id), None);
+                        self.base = Some(id);
+                    }
+                }
             },
             Event::ManifestFailed { id, retry } => match self.save {
                 Save::Publishing { id: out } => {
                     if out.lock == id.lock && out.seq == id.seq {
+                        self.publish_out = None;
                         self.note_snap(Action::PublishDropped, id.lock, Some(id), None);
                         self.seq = id.seq;
                         self.save_failed(retry, orders);
                     }
                 }
-                _ => {}
+                _ => {
+                    if self.answers_publish(id) {
+                        self.note_snap(Action::PublishDropped, id.lock, Some(id), None);
+                    }
+                }
             },
             Event::Pruned => match (self.stage, self.save) {
                 (Stage::Flushing, Save::Pruning) => {
@@ -1031,7 +1408,9 @@ impl LockMachine {
         }
     }
 
-    fn on_stop(&mut self, orders: &mut Vec<Order>) {
+    fn on_stop(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         self.stop_asked = true;
         match self.stage {
             Stage::Idle => self.finish(Outcome::Done, orders),
@@ -1041,12 +1420,16 @@ impl LockMachine {
         }
     }
 
-    fn look(&mut self, orders: &mut Vec<Order>) {
+    fn look(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         self.stage = Stage::Looking;
         orders.push(Order::ListLocks { why: Why::Take });
     }
 
-    fn on_locks_take(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>) {
+    fn on_locks_take(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.stage {
             Stage::Looking => {}
             _ => return,
@@ -1056,9 +1439,12 @@ impl LockMachine {
             None => (1u64, false),
             Some(n) => {
                 let live = !n.released && n.age <= stale;
-                if live && !n.ours {
-                    self.finish(Outcome::Held, orders);
-                    return;
+                #[cfg(not(feature = "control-take-live-lock"))]
+                {
+                    if live && !n.ours {
+                        self.finish(Outcome::Held, orders);
+                        return;
+                    }
                 }
                 if n.lock >= END_OF_TIME {
                     self.finish(Outcome::Failed { step: Step::Locks }, orders);
@@ -1067,46 +1453,49 @@ impl LockMachine {
                 (n.lock + 1, live)
             }
         };
-        self.note(Action::Take, lock);
-        self.stage = Stage::Taking { lock, sent: self.now, take_back };
-        orders.push(Order::CreateLock { lock });
+        self.send_take(newest, lock, take_back, orders);
     }
 
-    fn on_lock_created(&mut self, lock: u64, orders: &mut Vec<Order>) {
+    fn on_lock_created(&mut self, lock: u64, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.stage {
             Stage::Taking { lock: want, sent, take_back } => {
-                if want != lock {
+                if want != lock || sent > self.now {
                     return;
                 }
-                self.hold(lock, sent, orders);
+                self.hold(lock, sent, take_back, orders);
                 self.announce(Said::Starting, orders);
-                if self.stop_asked {
-                    self.begin_release(orders);
-                } else if take_back {
+                if take_back {
                     // Our own live lock, from before a crash: an upload sent
-                    // just before may still land. Read the realm after.
-                    self.stage = Stage::Settling { until: add(sent, self.settings.timing.settle()) };
+                    // just before may still land. Read the realm, or let
+                    // go, only after.
+                    self.stage = Stage::Settling { until: self.load_at };
+                } else if self.stop_asked {
+                    self.begin_release(orders);
                 } else {
                     self.begin_pull(orders);
                 }
             }
             Stage::Retaking { lock: want, sent } => {
-                if want != lock {
+                if want != lock || sent > self.now {
                     return;
                 }
-                self.hold(lock, sent, orders);
+                self.hold(lock, sent, true, orders);
                 orders.push(Order::Tell { news: News::BackInTouch });
                 // Uploads sent before the lease ran out may still land.
                 self.stage = Stage::Flushing;
                 self.announce(Said::Saving, orders);
                 self.save_tries = 0;
-                self.save = Save::Waiting { until: add(sent, self.settings.timing.settle()) };
+                self.save = Save::Waiting { until: self.load_at };
             }
             _ => {}
         }
     }
 
-    fn on_lock_exists(&mut self, lock: u64, orders: &mut Vec<Order>) {
+    fn on_lock_exists(&mut self, lock: u64, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.stage {
             Stage::Taking { lock: want, sent: _, take_back: _ } => {
                 if want != lock {
@@ -1133,7 +1522,9 @@ impl LockMachine {
         }
     }
 
-    fn on_lock_failed(&mut self, lock: u64, orders: &mut Vec<Order>) {
+    fn on_lock_failed(&mut self, lock: u64, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.stage {
             Stage::Taking { lock: want, sent: _, take_back: _ } => {
                 if want == lock {
@@ -1155,26 +1546,30 @@ impl LockMachine {
         }
     }
 
-    fn on_locks_beat(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>) {
+    fn on_locks_beat(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         if !self.checking {
             return;
         }
         self.checking = false;
         match self.lease {
-            Some(lease) => {
+            Some(_) => {
                 if self.is_newer(newest) {
                     self.lost(orders);
+                } else if self.beats_now() && self.fresh() && self.beat_out == NEVER {
+                    self.beat(orders);
                 } else {
-                    self.note(Action::Beat, lease.lock);
-                    self.beat_out = self.now;
-                    orders.push(Order::WriteBeat { lock: lease.lock, said: self.said, sent: self.now });
+                    self.list_release(orders);
                 }
             }
             None => {}
         }
     }
 
-    fn on_locks_publish(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>) {
+    fn on_locks_publish(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.save {
             Save::Confirming => {}
             _ => return,
@@ -1185,31 +1580,96 @@ impl LockMachine {
         if self.is_newer(newest) {
             self.lost(orders);
         } else {
+            // Under a live lease only this computer publishes, so a newer
+            // snapshot than the one the world builds on is its own: one
+            // whose answer came too late, or never. Build on it.
+            match newest {
+                Some(n) => match n.snap {
+                    Some(snap) => self.adopt_own(snap),
+                    None => {}
+                },
+                None => {}
+            }
             self.publish(orders);
         }
     }
 
-    fn on_locks_release(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>) {
+    /// Whether `id` is the snapshot last sent to be published; it is not
+    /// out any more.
+    fn answers_publish(&mut self, id: SnapId) -> (r: bool)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+            final(self).lease == old(self).lease, final(self).beat_out == old(self).beat_out,
+            final(self).stage == old(self).stage, final(self).save == old(self).save,
+    {
+        match self.publish_out {
+            Some(out) => {
+                if out.lock == id.lock && out.seq == id.seq {
+                    self.publish_out = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
+    }
+
+    /// Builds on `snap`, this computer's own snapshot, if it is newer than
+    /// the base.
+    fn adopt_own(&mut self, snap: SnapId)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+            final(self).lease == old(self).lease, final(self).stage == old(self).stage,
+            final(self).save == old(self).save,
+    {
+        let newer = match self.base {
+            Some(base) => snap.lock > base.lock || (snap.lock == base.lock && snap.seq > base.seq),
+            None => true,
+        };
+        if newer {
+            self.base = Some(snap);
+            match self.lease {
+                Some(lease) => {
+                    if snap.lock == lease.lock && snap.seq > self.seq {
+                        self.seq = snap.seq;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn on_locks_release(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.stage {
             Stage::Releasing { sent: false } => {}
             _ => return,
         }
+        self.release_listed = false;
         match self.lease {
             Some(lease) => {
                 if self.is_newer(newest) {
                     self.note(Action::ReleaseLost, lease.lock);
                     self.lost(orders);
+                } else if self.beat_out != NEVER || self.said_out != NEVER || self.checking {
+                    // A heartbeat left meanwhile: list again once it is
+                    // answered, so it cannot land after the release.
+                    self.list_release(orders);
+                } else if self.fresh() && self.acked == self.seq && self.now >= self.load_at {
+                    self.send_release(orders);
                 } else {
-                    self.note(Action::Release, lease.lock);
-                    self.stage = Stage::Releasing { sent: true };
-                    orders.push(Order::Release { lock: lease.lock });
+                    // Not yet safe to let go: keep the lock until it goes
+                    // stale, as a crash would.
+                    self.finish(Outcome::Failed { step: Step::Release }, orders);
                 }
             }
             None => {}
         }
     }
 
-    fn on_locks_retake(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>) {
+    fn on_locks_retake(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.stage {
             Stage::Reconnecting { next_at: NEVER } => {}
             _ => return,
@@ -1221,9 +1681,7 @@ impl LockMachine {
                     // world kept here can be uploaded under a lock nobody
                     // else can also be taking.
                     let lock = n.lock + 1;
-                    self.note(Action::Retake, lock);
-                    self.stage = Stage::Retaking { lock, sent: self.now };
-                    orders.push(Order::CreateLock { lock });
+                    self.send_retake(newest, lock, orders);
                 } else if n.lock > self.fenced {
                     // Someone hosted meanwhile: their world wins.
                     self.note(Action::RetakeHeld, n.lock);
@@ -1238,7 +1696,9 @@ impl LockMachine {
         }
     }
 
-    fn on_locks_failed(&mut self, why: Why, denied: bool, orders: &mut Vec<Order>) {
+    fn on_locks_failed(&mut self, why: Why, denied: bool, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match why {
             Why::Take => match self.stage {
                 Stage::Looking => self.finish(Outcome::Failed { step: Step::Locks }, orders),
@@ -1249,6 +1709,8 @@ impl LockMachine {
                     self.checking = false;
                     if denied {
                         self.heartbeat_refused(orders);
+                    } else {
+                        self.list_release(orders);
                     }
                 }
             }
@@ -1277,7 +1739,9 @@ impl LockMachine {
 
     /// The heartbeat was refused (signed out, or removed from the realm):
     /// beating again will not help.
-    fn heartbeat_refused(&mut self, orders: &mut Vec<Order>) {
+    fn heartbeat_refused(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.stage {
             Stage::Settling { until: _ } | Stage::Pulling => {
                 self.finish(Outcome::HeartbeatRefused, orders);
@@ -1294,18 +1758,17 @@ impl LockMachine {
     // The world
     // -----------------------------------------------------------------------
 
-    fn begin_pull(&mut self, orders: &mut Vec<Order>) {
-        self.stage = Stage::Pulling;
-        match self.mode {
-            Mode::Host => {
-                orders.push(Order::Tell { news: News::Downloading });
-                orders.push(Order::Pull);
-            }
-            Mode::Adopt => orders.push(Order::Adopt),
+    fn begin_pull(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
+        if self.lease.is_some() && self.now >= self.load_at {
+            self.send_pull(orders);
         }
     }
 
-    fn pull_failed(&mut self, step: Step, orders: &mut Vec<Order>) {
+    fn pull_failed(&mut self, step: Step, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.stage {
             Stage::Pulling => {
                 self.ending = Ending::Failed { step };
@@ -1316,7 +1779,9 @@ impl LockMachine {
     }
 
     /// The server is gone: exited, killed, or never started.
-    fn on_server_gone(&mut self, never_started: bool, orders: &mut Vec<Order>) {
+    fn on_server_gone(&mut self, never_started: bool, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         self.server = Server::Off;
         match self.stage {
             Stage::Running => {
@@ -1340,7 +1805,9 @@ impl LockMachine {
     }
 
     /// The server stopped: save the world, then let go.
-    fn begin_flush(&mut self, orders: &mut Vec<Order>) {
+    fn begin_flush(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.lease {
             Some(lease) => {
                 match self.mode {
@@ -1358,27 +1825,40 @@ impl LockMachine {
         orders.push(Order::Tell { news: News::Saving });
         self.save_tries = 0;
         self.save = Save::Staging;
-        orders.push(Order::Stage { running: false });
+        orders.push(Order::Stage { running: false, force: self.acked != self.seq });
     }
 
     /// Publishes the staged world as the next snapshot under the lease.
-    fn publish(&mut self, orders: &mut Vec<Order>) {
+    fn publish(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
+        let running = match self.stage {
+            Stage::Running | Stage::Flushing => true,
+            _ => false,
+        };
         match self.lease {
             Some(lease) => {
-                if self.seq >= END_OF_TIME {
+                if self.seq >= END_OF_TIME || !running {
                     self.save_failed(false, orders);
                     return;
                 }
+                #[cfg(not(feature = "control-publish-stale"))]
+                {
+                    if !self.fresh() {
+                        self.save_failed(true, orders);
+                        return;
+                    }
+                }
                 let id = SnapId { lock: lease.lock, seq: self.seq + 1 };
-                self.note_snap(Action::Publish, lease.lock, Some(id), self.base);
-                self.save = Save::Publishing { id };
-                orders.push(Order::Publish { id, parent: self.base });
+                self.send_publish(id, orders);
             }
             None => {}
         }
     }
 
-    fn save_done(&mut self, orders: &mut Vec<Order>) {
+    fn save_done(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.stage {
             Stage::Flushing => {
                 self.save = Save::Pruning;
@@ -1391,7 +1871,9 @@ impl LockMachine {
         }
     }
 
-    fn save_failed(&mut self, retry: bool, orders: &mut Vec<Order>) {
+    fn save_failed(&mut self, retry: bool, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         match self.stage {
             Stage::Flushing => {
                 // The last save: worth waiting for, but only while the
@@ -1415,17 +1897,52 @@ impl LockMachine {
         }
     }
 
-    fn begin_release(&mut self, orders: &mut Vec<Order>) {
+    fn begin_release(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         self.stage = Stage::Releasing { sent: false };
-        orders.push(Order::ListLocks { why: Why::Release });
+        self.release_listed = false;
+        self.list_release(orders);
     }
 
-    fn set_aside(&mut self, orders: &mut Vec<Order>) {
+    /// Checks for a newer lock before letting go, once no heartbeat is on
+    /// its way: one landing after the release would undo it.
+    fn list_release(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+            final(self).lease == old(self).lease, final(self).beat_out == old(self).beat_out,
+    {
+        match self.stage {
+            Stage::Releasing { sent: false } => {
+                if !self.release_listed && !self.checking && self.beat_out == NEVER
+                    && self.said_out == NEVER
+                {
+                    self.release_listed = true;
+                    orders.push(Order::ListLocks { why: Why::Release });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the lease is still being kept fresh: not once the release
+    /// is on its way.
+    fn beats_now(&self) -> bool {
+        match self.stage {
+            Stage::Releasing { sent: true } | Stage::Done { outcome: _ } => false,
+            _ => true,
+        }
+    }
+
+    fn set_aside(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         self.stage = Stage::SettingAside;
         orders.push(Order::SetAside);
     }
 
-    fn stop_server_within(&mut self, within: u64, orders: &mut Vec<Order>) {
+    fn stop_server_within(&mut self, within: u64, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+    {
         self.server = Server::Stopping { kill_at: add(self.now, within) };
         orders.push(Order::Tell { news: News::Stopping });
         orders.push(Order::StopServer);
@@ -1435,13 +1952,17 @@ impl LockMachine {
     // The tunnel
     // -----------------------------------------------------------------------
 
-    fn open_tunnel(&mut self, orders: &mut Vec<Order>) {
+    fn open_tunnel(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+    {
         self.tunnel = Tunnel::Opening;
         orders.push(Order::Tell { news: News::OpeningTunnel });
         orders.push(Order::OpenTunnel);
     }
 
-    fn close_tunnel(&mut self, orders: &mut Vec<Order>) {
+    fn close_tunnel(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+    {
         match self.tunnel {
             Tunnel::Off | Tunnel::Waiting { until: _ } => {}
             _ => orders.push(Order::CloseTunnel),
@@ -1449,7 +1970,9 @@ impl LockMachine {
         self.tunnel = Tunnel::Off;
     }
 
-    fn tunnel_failed(&mut self, orders: &mut Vec<Order>) {
+    fn tunnel_failed(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         self.tunnel_tries = add(self.tunnel_tries, 1);
         if self.tunnel_tries < TUNNEL_TRIES {
             orders.push(Order::Tell { news: News::TunnelDown });
@@ -1466,11 +1989,15 @@ impl LockMachine {
     // -----------------------------------------------------------------------
 
     /// Does what is due by now.
-    fn poll(&mut self, orders: &mut Vec<Order>) {
+    fn poll(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         let now = self.now;
         match self.lease {
             Some(_) => {
-                if !self.checking && now >= self.next_beat {
+                // One heartbeat at a time: an answer to an older one would
+                // be dropped, and the lease would count from too early.
+                if !self.checking && self.beat_out == NEVER && self.beats_now() && now >= self.next_beat {
                     self.checking = true;
                     self.next_beat = add(now, self.settings.timing.beat_every);
                     orders.push(Order::ListLocks { why: Why::Beat });
@@ -1501,7 +2028,7 @@ impl LockMachine {
                 Save::Waiting { until } => {
                     if now >= until {
                         self.save = Save::Staging;
-                        orders.push(Order::Stage { running: false });
+                        orders.push(Order::Stage { running: false, force: self.acked != self.seq });
                     }
                 }
                 _ => {}
@@ -1520,7 +2047,9 @@ impl LockMachine {
         }
     }
 
-    fn poll_running(&mut self, orders: &mut Vec<Order>) {
+    fn poll_running(&mut self, orders: &mut Vec<Order>)
+        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+    {
         let now = self.now;
         let idle = match self.save {
             Save::Idle => true,

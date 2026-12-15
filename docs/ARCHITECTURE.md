@@ -3,12 +3,14 @@
 Baleya is written from scratch in Rust, with [GPUI](https://gpui.rs) and
 [GPUI Kit](https://gpui-kit.com) for the interface. No code is copied from
 GPL-licensed launchers such as the Modrinth App. It is a workspace of
-three crates:
+four crates:
 
 ```text
 crates/core   baleya-core: everything except the UI (async, Tokio)
 crates/cli    baleya-cli: a thin command-line front end
 crates/app    baleya: the GPUI desktop app
+crates/lock   baleya-lock: the host lock as a pure state machine, with its
+              Verus proofs (no async, no files, no clocks)
 ```
 
 **`baleya-core`** keeps one module per job, in five folders:
@@ -19,8 +21,9 @@ src/server/     making and running a server: mojang, java, loader,
 src/content/    mods and modpacks: source, modrinth, curseforge, ftb,
                 atlauncher, technic, modpack, mods, handoff
 src/microsoft/  sign-in and OneDrive: account, onedrive
-src/realm/      shared worlds: realm (mod.rs), host, hostlock, snapshot,
-                region, store
+src/realm/      shared worlds: realm (mod.rs), host (with host/shell, the
+                lock machine's shell, and host/work), hostlock, snapshot,
+                region, store, trace
 src/net/        letting friends in: tunnel, join, handshake
 src/            shared pieces: http, ids, logs, paths, progress, remote,
                 util
@@ -147,10 +150,14 @@ The modules, in the order a server needs them:
   over, and the old host learns so on its next heartbeat. The host's name
   and account come from OneDrive's record of who created the lock file,
   not from what the lock file says, so nobody can host under another
-  name. Holding the lock means holding a `Lease`, which beats on its own
-  and never leaves a realm locked for good. The full design, its rules and
-  what happens when things fail are in [HOSTLOCK.md](HOSTLOCK.md). Tested
-  live: `tests/hostlock_live.rs`.
+  name. `hostlock` itself only carries out requests; every decision about
+  the lock (when to take, beat, fence, publish, let go) is made by
+  `LockMachine` in `crates/lock` (`baleya-lock`), a pure state machine with
+  no clock, files or async, checked by Verus proofs. `realm/host/shell.rs`
+  feeds it events and runs its orders, and decides nothing itself. The full
+  design, its rules, the proofs and what happens when things fail are in
+  [HOSTLOCK.md](HOSTLOCK.md). Tested live (`tests/hostlock_live.rs`) and
+  under random faults (`tests/hostlock_sim.rs`).
 - `ids` and `util::RelPath`: rules kept by types.
   Each value is checked or normalized once, where it enters Baleya, so
   code that holds one never checks it again.

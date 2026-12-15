@@ -515,6 +515,11 @@ fn stage_blocking(dir: &Path, state: &mut LocalState) -> Result<Staged> {
 /// skipped for the one before it, with a warning, so a damaged file never
 /// blocks a realm for good. One written by a newer Baleya is never skipped:
 /// hosting an older copy would throw away that newer world.
+/// The name of the realm's newest snapshot, without reading it.
+pub async fn newest_id(store: &SharedStore) -> Result<Option<ManifestId>> {
+    Ok(manifest_ids(store).await?.pop())
+}
+
 pub async fn latest(store: &SharedStore) -> Result<Option<Manifest>> {
     for id in manifest_ids(store).await?.into_iter().rev() {
         let name = id.file_name();
@@ -1118,10 +1123,10 @@ pub async fn prune(store: &SharedStore, keep: usize) -> Result<()> {
 mod tests {
     use super::*;
     use crate::realm::hostlock::{Me, Timing};
+    use crate::realm::store::LocalStore;
     use crate::realm::testing::LockDriver;
     use crate::remote::RemoteError;
     use baleya_lock::Outcome;
-    use crate::realm::store::LocalStore;
     use std::sync::Arc;
 
     #[test]
@@ -1212,7 +1217,10 @@ mod tests {
         assert_eq!(staged.new_bytes(), "level 2".len() as u64);
         let second = host_a.save().await;
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].manifest.parent.as_deref(), Some("000001-00000001"));
+        assert_eq!(
+            second[0].manifest.parent.as_deref(),
+            Some("000001-00000001")
+        );
 
         // A's computer goes to sleep while hosting; B takes over once A's
         // lock goes stale. B gets A's server, and loses a stray file of its
@@ -1221,7 +1229,10 @@ mod tests {
         write(b.path(), "stray.txt", "stray");
         write(b.path(), "eula.txt", "eula=true");
         let mut host_b = LockDriver::with_world(&store, &me("b"), SHORT, b.path());
-        host_b.host().await.expect("a quiet host's lock is free to take");
+        host_b
+            .host()
+            .await
+            .expect("a quiet host's lock is free to take");
         let pulled = pull(&store, b.path(), None, &quiet)
             .await
             .unwrap()
@@ -1392,10 +1403,14 @@ mod tests {
     #[test]
     fn only_an_unreachable_store_is_worth_another_upload() {
         let offline: anyhow::Error = RemoteError::Unreachable(anyhow::anyhow!("offline")).into();
-        assert!(RemoteError::is_worth_retrying(&offline.context("could not upload")));
+        assert!(RemoteError::is_worth_retrying(
+            &offline.context("could not upload")
+        ));
         let denied: anyhow::Error = RemoteError::Denied(anyhow::anyhow!("removed")).into();
         assert!(!RemoteError::is_worth_retrying(&denied));
-        assert!(!RemoteError::is_worth_retrying(&anyhow::anyhow!("disk full")));
+        assert!(!RemoteError::is_worth_retrying(&anyhow::anyhow!(
+            "disk full"
+        )));
         // A lost lock is never tried again either: the lock machine sets
         // the world aside instead (see `a_world_moves_between_hosts`).
     }

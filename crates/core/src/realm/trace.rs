@@ -55,7 +55,11 @@ pub(crate) struct About {
 
 /// Records the steps a lock machine logged; `at` turns its clock into an
 /// instant.
-pub(crate) fn machine_steps(log: Vec<baleya_lock::Logged>, host: &str, at: impl Fn(u64) -> Instant) {
+pub(crate) fn machine_steps(
+    log: Vec<baleya_lock::Logged>,
+    host: &str,
+    at: impl Fn(u64) -> Instant,
+) {
     for step in log {
         let about = About {
             generation: Generation::from(step.lock),
@@ -129,15 +133,9 @@ pub(crate) fn step_at(at: Instant, action: &'static str, host: &str, about: Abou
     }
 }
 
-/// Records a step that happens to a computer from outside: `Crash`,
-/// `Disconnect` or `Reconnect`.
+/// Records a step that happens to a computer from outside.
 pub fn outside(action: Outside, host: &str) {
-    let action = match action {
-        Outside::Crash => "Crash",
-        Outside::Disconnect => "Disconnect",
-        Outside::Reconnect => "Reconnect",
-    };
-    step(action, host, About::default());
+    step(action.name(), host, About::default());
 }
 
 /// What can happen to a computer from outside.
@@ -146,6 +144,48 @@ pub enum Outside {
     Crash,
     Disconnect,
     Reconnect,
+    Sleep,
+    Wake,
+}
+
+impl Outside {
+    /// Its action in `HostLock.tla`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Outside::Crash => "Crash",
+            Outside::Disconnect => "Disconnect",
+            Outside::Reconnect => "Reconnect",
+            Outside::Sleep => "Sleep",
+            Outside::Wake => "Wake",
+        }
+    }
+
+    /// The step, at `at` milliseconds into the run.
+    pub fn at(self, host: &str, at: u64) -> Step {
+        Step {
+            at: Duration::from_millis(at),
+            action: self.name(),
+            host: host.to_string(),
+            generation: Generation::NONE,
+            snapshot: None,
+            parent: None,
+        }
+    }
+}
+
+/// The steps a lock machine logged, at its clock's times: for a test that
+/// runs machines on a clock of its own.
+pub fn logged_steps(log: Vec<baleya_lock::Logged>, host: &str) -> Vec<Step> {
+    log.into_iter()
+        .map(|step| Step {
+            at: Duration::from_millis(step.at),
+            action: action_name(step.action),
+            host: host.to_string(),
+            generation: Generation::from(step.lock),
+            snapshot: step.snap.map(manifest_id),
+            parent: step.parent.map(manifest_id),
+        })
+        .collect()
 }
 
 /// Keeps the steps of this process while it lives. Only one lives at a
@@ -178,7 +218,15 @@ impl Recording {
     /// The steps as a TLA+ module named `module`, for `TraceHostLock.tla`:
     /// the hosts, the steps, and the timing in milliseconds.
     pub fn to_tla(&self, module: &str, timing: super::hostlock::Timing) -> String {
-        let steps = self.steps();
+        to_tla(&self.steps(), module, timing)
+    }
+}
+
+/// Steps, in order, as a TLA+ module named `module` for
+/// `TraceHostLock.tla`: the hosts, the steps, and the timing in
+/// milliseconds.
+pub fn to_tla(steps: &[Step], module: &str, timing: super::hostlock::Timing) -> String {
+    {
         let mut hosts: Vec<&str> = steps.iter().map(|s| s.host.as_str()).collect();
         hosts.sort();
         hosts.dedup();

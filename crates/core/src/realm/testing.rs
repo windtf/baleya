@@ -96,7 +96,8 @@ impl LockDriver {
     /// Takes the lock and starts the (pretend) server. The lock's number,
     /// or how hosting ended instead.
     pub async fn host(&mut self) -> Result<Generation, Outcome> {
-        self.run_until(|d| d.server_up || d.machine.outcome().is_some()).await;
+        self.run_until(|d| d.server_up || d.machine.outcome().is_some())
+            .await;
         match self.machine.outcome() {
             Some(outcome) => Err(outcome),
             None => Ok(self.generation()),
@@ -155,7 +156,8 @@ impl LockDriver {
     pub async fn save(&mut self) -> Vec<Saved> {
         let before = self.published.len();
         loop {
-            self.run_until(|d| d.check_held || d.machine.outcome().is_some()).await;
+            self.run_until(|d| d.check_held || d.machine.outcome().is_some())
+                .await;
             if self.machine.outcome().is_some() || !self.answer_check().await {
                 break;
             }
@@ -266,9 +268,9 @@ impl LockDriver {
                 }
                 None
             }
-            Order::Stage { .. } => Some(match &mut self.world {
+            Order::Stage { force, .. } => Some(match &mut self.world {
                 None => Event::Staged { changed: false },
-                Some(world) => match stage(store, world).await {
+                Some(world) => match stage(store, world, force).await {
                     Ok(changed) => Event::Staged { changed },
                     Err(error) => Event::StageFailed {
                         retry: crate::remote::RemoteError::is_worth_retrying(&error),
@@ -326,13 +328,75 @@ impl LockDriver {
 }
 
 /// Stages and uploads the world. Whether it differs from its snapshot.
-async fn stage(store: &SharedStore, world: &mut World) -> anyhow::Result<bool> {
+async fn stage(store: &SharedStore, world: &mut World, force: bool) -> anyhow::Result<bool> {
     let staged = snapshot::stage(&world.dir, &mut world.state).await?;
-    if staged.unchanged_from(world.state.remote.as_ref()) {
+    if !force && staged.unchanged_from(world.state.remote.as_ref()) {
         return Ok(false);
     }
     let quiet = progress::silent();
-    let uploaded = snapshot::upload_files(store, &world.dir, &world.state, staged, None, &quiet).await?;
+    let uploaded =
+        snapshot::upload_files(store, &world.dir, &world.state, staged, None, &quiet).await?;
     world.uploaded = Some(uploaded);
     Ok(true)
+}
+
+/// Checks the steps the code took against the host lock's model
+/// (specs/hostlock/TraceHostLock.tla). Writes the trace to
+/// `target/spec-traces/<name>`; runs TLC on it if `BALEYA_TLC_JAR` names
+/// `tla2tools.jar` (Java must be on the path).
+pub fn replay_on_the_model(steps: &[trace::Step], name: &str, timing: Timing) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = root.join("target/spec-traces").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in ["HostLock.tla", "TraceHostLock.tla"] {
+        std::fs::copy(root.join("specs/hostlock").join(file), dir.join(file)).unwrap();
+    }
+    std::fs::write(dir.join("Trace.tla"), trace::to_tla(steps, "Trace", timing)).unwrap();
+    std::fs::write(
+        dir.join("TraceHostLock.cfg"),
+        "SPECIFICATION Spec\nINVARIANTS Unfinished OneServer NoFork\n",
+    )
+    .unwrap();
+    let Ok(jar) = std::env::var("BALEYA_TLC_JAR") else {
+        println!("trace in {}; set BALEYA_TLC_JAR to check it", dir.display());
+        return;
+    };
+    let out = std::process::Command::new("java")
+        .args(["-cp", &jar, "tlc2.TLC", "-deadlock", "-workers", "1"])
+        .args(["-config", "TraceHostLock.cfg", "-metadir"])
+        .arg(dir.join("states"))
+        .arg("TraceHostLock.tla")
+        .current_dir(&dir)
+        .output()
+        .expect("could not run java");
+    let _ = std::fs::remove_dir_all(dir.join("states"));
+    let said = String::from_utf8_lossy(&out.stdout);
+    std::fs::write(dir.join("tlc.out"), said.as_bytes()).unwrap();
+    if said.contains("Invariant Unfinished is violated") {
+        println!(
+            "the model can take every step of the trace ({} steps)",
+            steps.len()
+        );
+        return;
+    }
+    let matched = said.lines().rfind(|l| l.contains("\"matched\""));
+    let next = matched
+        .and_then(|l| l.split(',').nth(1))
+        .and_then(|n| n.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    panic!(
+        "the model cannot take step {} of the trace: {:?}\n(last matched: {})\nTLC said:\n{}\nsee {}",
+        next + 1,
+        steps.get(next),
+        matched.unwrap_or("none"),
+        said.lines()
+            .rev()
+            .take(15)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n"),
+        dir.display()
+    );
 }

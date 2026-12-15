@@ -9,5 +9,7 @@
 #![allow(clippy::style, clippy::complexity)]
 
 pub mod machine;
+pub mod model;
+pub mod refine;
 
 pub use machine::*;

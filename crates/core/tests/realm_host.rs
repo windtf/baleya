@@ -15,7 +15,7 @@ use baleya_core::realm::host::{self, HostEvent, HostOptions, Start};
 use baleya_core::realm::hostlock::{Me, Timing};
 use baleya_core::realm::store::{Entry, Result as StoreResult, Store};
 use baleya_core::realm::trace::{self, Outside};
-use baleya_core::realm::{self, Realm};
+use baleya_core::realm::{self, Realm, testing};
 use baleya_core::remote::RemoteError;
 use baleya_core::{
     Launcher, Loader, NewServer, paths::Dirs, progress, realm::snapshot, server::instance,
@@ -406,68 +406,6 @@ const FAST: Timing = Timing {
     max_delay: Duration::from_secs(6),
 };
 
-/// Checks the steps the code took against the host lock's model
-/// (specs/hostlock/TraceHostLock.tla). Writes the trace to
-/// `target/spec-traces/<name>`; runs TLC on it if `BALEYA_TLC_JAR` names
-/// `tla2tools.jar` (Java must be on the path).
-fn replay_on_the_model(recording: &trace::Recording, name: &str, timing: Timing) {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = root.join("target/spec-traces").join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    for file in ["HostLock.tla", "TraceHostLock.tla"] {
-        std::fs::copy(root.join("specs/hostlock").join(file), dir.join(file)).unwrap();
-    }
-    std::fs::write(dir.join("Trace.tla"), recording.to_tla("Trace", timing)).unwrap();
-    std::fs::write(
-        dir.join("TraceHostLock.cfg"),
-        "SPECIFICATION Spec\nINVARIANTS Unfinished OneServer NoFork\n",
-    )
-    .unwrap();
-    let Ok(jar) = std::env::var("BALEYA_TLC_JAR") else {
-        println!("trace in {}; set BALEYA_TLC_JAR to check it", dir.display());
-        return;
-    };
-    let out = std::process::Command::new("java")
-        .args(["-cp", &jar, "tlc2.TLC", "-deadlock", "-workers", "1"])
-        .args(["-config", "TraceHostLock.cfg", "-metadir"])
-        .arg(dir.join("states"))
-        .arg("TraceHostLock.tla")
-        .current_dir(&dir)
-        .output()
-        .expect("could not run java");
-    let _ = std::fs::remove_dir_all(dir.join("states"));
-    let said = String::from_utf8_lossy(&out.stdout);
-    std::fs::write(dir.join("tlc.out"), said.as_bytes()).unwrap();
-    if said.contains("Invariant Unfinished is violated") {
-        println!(
-            "the model can take every step of the trace ({} steps)",
-            recording.steps().len()
-        );
-        return;
-    }
-    let matched = said.lines().rfind(|l| l.contains("\"matched\""));
-    let steps = recording.steps();
-    let next = matched
-        .and_then(|l| l.split(',').nth(1))
-        .and_then(|n| n.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    panic!(
-        "the model cannot take step {} of the trace: {:?}\n(last matched: {})\nTLC said:\n{}\nsee {}",
-        next + 1,
-        steps.get(next),
-        matched.unwrap_or("none"),
-        said.lines()
-            .rev()
-            .take(15)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n"),
-        dir.display()
-    );
-}
-
 /// Ends a process at once, as a crash or a power cut would. On Windows the
 /// server may already be gone: it dies with the runtime that started it.
 fn kill(pid: u32) {
@@ -589,7 +527,7 @@ async fn a_crashed_host_hands_over_its_last_save() {
     player(port, version, &check).await;
     hosting_b.stop();
     until(&mut events_b, |e| matches!(e, HostEvent::Ended(_))).await;
-    replay_on_the_model(&recording, "crash", FAST);
+    testing::replay_on_the_model(&recording.steps(), "crash", FAST);
 }
 
 /// Waits until the realm's newest snapshot is the world in `dir`.
@@ -597,7 +535,10 @@ async fn uploaded(realm: &Realm, dir: &std::path::Path) {
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
         let state = snapshot::LocalState::load(dir);
-        let newest = snapshot::latest(&realm.store).await.unwrap().map(|m| m.id());
+        let newest = snapshot::latest(&realm.store)
+            .await
+            .unwrap()
+            .map(|m| m.id());
         let ours = state.remote.as_ref().map(|m| m.id());
         if newest.is_some() && newest == ours && !snapshot::changed_since(dir, &state) {
             return;
@@ -738,5 +679,5 @@ async fn a_host_cut_off_stops_in_time_and_saves_when_back() {
     player(port, version, &check).await;
     hosting_b.stop();
     until(&mut events_b, |e| matches!(e, HostEvent::Ended(_))).await;
-    replay_on_the_model(&recording, "cut", FAST);
+    testing::replay_on_the_model(&recording.steps(), "cut", FAST);
 }

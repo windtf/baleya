@@ -14,6 +14,25 @@ repository.workspace = true
 [dependencies]
 vstd = "=0.0.0-2026-12-13-1030"
 
+# Negative controls: each breaks one rule of the design, and Verus must
+# then reject the crate (see crates/lock/controls.sh). Never enable them in
+# a build.
+[features]
+control-no-fence-on-tick = []
+control-stale-equals-fence = []
+control-take-live-lock = []
+control-wake-unchecked = []
+control-lease-from-answer = []
+control-publish-stale = []
+control-assert-false = []
+model-control-no-fence-on-tick = []
+model-control-stale-equals-fence = []
+model-control-take-live-lock = []
+model-control-wake-unchecked = []
+model-control-lease-from-answer = []
+model-control-publish-stale = []
+model-control-assert-false = []
+
 [package.metadata.verus]
 verify = true
 

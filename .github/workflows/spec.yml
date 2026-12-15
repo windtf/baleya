@@ -6,13 +6,7 @@ name: Host lock model
 # the bugs that led to it, which shows the model can find a bug at all.
 on:
   push:
-    branches: [main]
-    paths:
-      - crates/core/src/realm/hostlock.rs
-      - crates/core/src/realm/snapshot.rs
-      - crates/core/src/realm/host.rs
-      - specs/hostlock/**
-      - .github/workflows/spec.yml
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -39,3 +33,24 @@ jobs:
           java -XX:+UseParallelGC -cp ../../tla2tools.jar tlc2.TLC -workers auto -deadlock \
             -config Fixed.cfg -metadir "$RUNNER_TEMP/fixed" HostLock.tla | tee fixed.out
           grep -q "No error has been found" fixed.out
+
+  simulation:
+    # Real lock machines under random faults (crates/core/tests/hostlock_sim.rs),
+    # each run replayed on TraceHostLock.tla.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Get TLC
+        run: curl -fsSL -o tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      - name: Every run keeps both promises, and the model can take each step
+        env:
+          BALEYA_TLC_JAR: ${{ github.workspace }}/tla2tools.jar
+          BALEYA_SIM_RUNS: '12'
+        run: cargo test -p baleya-core --test hostlock_sim -- --nocapture
