@@ -3,48 +3,49 @@ on:
   push:
     branches: [claude/tunnel-diag]
 jobs:
-  official:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Official cloudflared, watched for 12 minutes
-        run: |
-          curl -sSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x cloudflared; ./cloudflared --version
-          echo hello-from-origin > index.html
-          python3 -m http.server 8000 >/dev/null 2>&1 &
-          ./cloudflared tunnel --no-autoupdate --protocol http2 --url http://localhost:8000 > cf.log 2>&1 &
-          for i in $(seq 1 120); do host=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' cf.log | head -1); [ -n "$host" ] && break; sleep 1; done
-          name=${host#https://}; start=$(date +%s)
-          echo "host: $host"
-          for i in $(seq 1 48); do
-            t=$(( $(date +%s) - start ))
-            dns=$(curl -s --max-time 5 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$name&type=A&cd=1" | grep -o '"Status":[0-9]*')
-            ip=$(curl -s --max-time 5 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=api.trycloudflare.com&type=A" | grep -o '"data":"[0-9.]*"' | head -1 | cut -d'"' -f4)
-            pinned=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 --resolve "$name:443:$ip" "$host/" 2>&1 | tail -c 80)
-            body=$(curl -sS --max-time 8 "$host/" 2>&1 | head -c 80 | tr -d '\r\n')
-            echo "t=${t}s dns=$dns via-edge-ip=$pinned local-dns=$body"
-            sleep 15
-          done
-  ours:
+  probed-at-once:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: libcfd, watched for 12 minutes
+      - name: libcfd, first probe after 0s
         run: |
           cargo build -q -p baleya-core --example tunnel_diag
           target/debug/examples/tunnel_diag > ours.log 2>&1 &
           for i in $(seq 1 120); do host=$(grep -o 'HOST https://[^ ]*' ours.log | cut -d' ' -f2); [ -n "$host" ] && break; sleep 1; done
           name=${host#https://}; start=$(date +%s)
-          echo "host: $host"
-          for i in $(seq 1 48); do
+          echo "host: $host"; sleep 0
+          for i in $(seq 1 60); do
             t=$(( $(date +%s) - start ))
-            dns=$(curl -s --max-time 5 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$name&type=A&cd=1" | grep -o '"Status":[0-9]*')
-            ip=$(curl -s --max-time 5 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=api.trycloudflare.com&type=A" | grep -o '"data":"[0-9.]*"' | head -1 | cut -d'"' -f4)
-            pinned=$(curl -sS --max-time 8 --resolve "$name:443:$ip" "$host/" 2>&1 | head -c 80 | tr -d '\r\n')
-            echo "t=${t}s dns=$dns via-edge-ip=$pinned"
-            sleep 15
+            line="t=${t}s"
+            for ip in 104.16.230.132 104.16.231.132; do
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 --resolve "$name:443:$ip" "$host/")
+              line="$line $ip=$code"
+            done
+            echo "$line"
+            sleep 10
           done
-          echo "--- our log"; grep -E "EVENT|HOST|WARN|ERROR" ours.log | cut -c1-200 | head -20
+  left-alone-4-minutes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: libcfd, first probe after 240s
+        run: |
+          cargo build -q -p baleya-core --example tunnel_diag
+          target/debug/examples/tunnel_diag > ours.log 2>&1 &
+          for i in $(seq 1 120); do host=$(grep -o 'HOST https://[^ ]*' ours.log | cut -d' ' -f2); [ -n "$host" ] && break; sleep 1; done
+          name=${host#https://}; start=$(date +%s)
+          echo "host: $host"; sleep 240
+          for i in $(seq 1 60); do
+            t=$(( $(date +%s) - start ))
+            line="t=${t}s"
+            for ip in 104.16.230.132 104.16.231.132; do
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 --resolve "$name:443:$ip" "$host/")
+              line="$line $ip=$code"
+            done
+            echo "$line"
+            sleep 10
+          done
