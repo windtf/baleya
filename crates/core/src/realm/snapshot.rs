@@ -34,6 +34,7 @@ use crate::progress::{self, Reporter};
 use crate::realm::hostlock::{Beat, HostLock, LockInfo};
 use crate::realm::region;
 use crate::realm::store::SharedStore;
+use crate::realm::trace::{self, About};
 use crate::remote::RemoteError;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
@@ -710,9 +711,20 @@ pub async fn upload(
         }
     }
 
-    // Publish, only while still the host.
-    if let Beat::Lost(by) = lock.check().await? {
-        return Err(UploadError::LockLost(by));
+    // Publish, only while still the host, with a lease young enough that
+    // this lands before anyone else may take over.
+    let host = &lock.info().machine;
+    let about = About::lock(lock.generation());
+    match lock.check().await? {
+        Beat::Held => {}
+        Beat::Lost(by) => {
+            trace::step("Lost", host, about);
+            return Err(UploadError::LockLost(by));
+        }
+        Beat::Expired => {
+            trace::step("SelfFence", host, about);
+            return Err(UploadError::Expired);
+        }
     }
     let generation = lock.generation();
     let mut seq = manifest_ids(store)
@@ -737,14 +749,30 @@ pub async fn upload(
             files: files.clone(),
         };
         let path = manifest_path(manifest.id());
-        if store
+        let about = About {
+            snapshot: Some(manifest.id()),
+            parent: state.remote.as_ref().map(Manifest::id),
+            ..about
+        };
+        trace::step("Publish", host, about);
+        let created = store
             .create_new(
                 &path,
                 serde_json::to_vec(&manifest).map_err(anyhow::Error::from)?,
             )
-            .await?
-        {
-            break manifest;
+            .await;
+        match created {
+            Ok(true) => {
+                trace::step("Published", host, about);
+                break manifest;
+            }
+            // Only this computer numbers snapshots under its lock, so the
+            // name is taken only if an earlier try landed after all.
+            Ok(false) => trace::step("PublishTaken", host, about),
+            Err(error) => {
+                trace::step("PublishDropped", host, about);
+                return Err(error.into());
+            }
         }
     };
     state.remote = Some(manifest.clone());
@@ -770,6 +798,10 @@ pub enum UploadError {
     /// Someone took over hosting, so this copy must not be published. Not
     /// worth retrying: the new host's copy wins.
     LockLost(LockInfo),
+    /// The lock could not be confirmed in time, so others may soon take
+    /// over: publishing now could land after they have read the realm. Not
+    /// worth retrying under this lock; see [`crate::realm::hostlock::retake`].
+    Expired,
     /// Anything else: the network, the disk, OneDrive. Worth retrying.
     Failed(anyhow::Error),
 }
@@ -787,6 +819,10 @@ impl std::fmt::Display for UploadError {
                 f,
                 "{} took over hosting (lock {}), so this copy was not saved",
                 by.name, by.generation
+            ),
+            Self::Expired => write!(
+                f,
+                "this computer could not reach the realm in time, so this copy was not saved yet"
             ),
             Self::Failed(error) => write!(f, "{error:#}"),
         }
@@ -864,9 +900,9 @@ pub async fn pull(
     dir: &Path,
     launcher: Option<&Launcher>,
     reporter: &Reporter,
-) -> Result<Option<Manifest>> {
+) -> Result<Pulled> {
     let Some(manifest) = latest(store).await? else {
-        return Ok(None);
+        return Ok(Pulled::default());
     };
     std::fs::create_dir_all(dir)?;
     let mut state = LocalState::load(dir);
@@ -878,7 +914,10 @@ pub async fn pull(
         .as_ref()
         .is_some_and(|r| r.id() == manifest.id())
     {
-        return Ok(Some(manifest));
+        return Ok(Pulled {
+            manifest: Some(manifest),
+            set_aside: None,
+        });
     }
 
     // What is here now.
@@ -904,6 +943,24 @@ pub async fn pull(
             Ok(hashes)
         })
         .await??
+    };
+
+    // Someone else saved the realm since this computer last did. If this
+    // computer also changed it since (it played on while out of touch, say),
+    // those changes would be lost below: copy them aside first.
+    let changed_here = state.remote.as_ref().is_some_and(|remote| {
+        found.len() != remote.files.len()
+            || found.iter().any(|(path, here)| {
+                remote
+                    .files
+                    .get(path)
+                    .is_none_or(|f| f.sha256 != here.sha256)
+            })
+    });
+    let set_aside = if changed_here {
+        Some(self::set_aside(dir)?)
+    } else {
+        None
     };
 
     // Remove what the snapshot does not have.
@@ -965,7 +1022,52 @@ pub async fn pull(
     state.cache = cache;
     state.remote = Some(manifest.clone());
     state.save(dir)?;
-    Ok(Some(manifest))
+    Ok(Pulled {
+        manifest: Some(manifest),
+        set_aside,
+    })
+}
+
+/// What [`pull`] did.
+#[derive(Default)]
+pub struct Pulled {
+    /// The realm's newest snapshot, now here. `None` if it has none yet.
+    pub manifest: Option<Manifest>,
+    /// Where this computer's own, newer changes were copied first.
+    pub set_aside: Option<PathBuf>,
+}
+
+/// Copies a realm's server folder to a new server folder beside it, without
+/// its link to the realm, so a world nobody uploaded is never lost. Returns
+/// the copy's folder.
+pub fn set_aside(dir: &Path) -> Result<PathBuf> {
+    let name = dir
+        .file_name()
+        .context("the server folder has no name")?
+        .to_string_lossy();
+    let stamp = jiff::Zoned::now().strftime("%Y-%m-%d-%H%M%S");
+    let aside = dir.with_file_name(format!("{name}-unsaved-{stamp}"));
+    copy_tree(dir, &aside)?;
+    tracing::warn!("copied this computer's newer world to {}", aside.display());
+    Ok(aside)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_name() == LOCAL_DIR {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)
+                .with_context(|| format!("could not copy {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Downloads one file to `target` and checks its hash. For a region,
@@ -1055,7 +1157,7 @@ async fn fetch(
 /// lock may prune, since it alone knows no other host is uploading; a host
 /// that lost the lock prunes nothing.
 pub async fn prune(lock: &HostLock, keep: usize) -> Result<()> {
-    if let Beat::Lost(_) = lock.check().await? {
+    if lock.check().await? != Beat::Held {
         return Ok(());
     }
     let store = lock.store();
@@ -1184,7 +1286,11 @@ mod tests {
         write(b.path(), "stray.txt", "stray");
         write(b.path(), "eula.txt", "eula=true");
         let lock_b = host(&store, "b").await;
-        let pulled = pull(&store, b.path(), None, &quiet).await.unwrap().unwrap();
+        let pulled = pull(&store, b.path(), None, &quiet)
+            .await
+            .unwrap()
+            .manifest
+            .unwrap();
         assert_eq!(pulled.generation, 1.into());
         assert_eq!(
             std::fs::read_to_string(b.path().join("world/level.dat")).unwrap(),
@@ -1228,6 +1334,7 @@ mod tests {
         match refused {
             Err(UploadError::LockLost(by)) => assert_eq!(by, *lock_b.info()),
             Err(UploadError::Failed(error)) => panic!("refused for the wrong reason: {error:#}"),
+            Err(UploadError::Expired) => panic!("refused for the wrong reason: expired"),
             Ok(_) => panic!("a stale host uploaded"),
         }
         assert_eq!(latest(&store).await.unwrap().unwrap().generation, 1.into());

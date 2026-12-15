@@ -1,0 +1,192 @@
+//! What the host lock does, step by step, so a run can be checked against
+//! the model in `specs/hostlock` (trace validation).
+//!
+//! Each step names the action of `HostLock.tla` it stands for. The code
+//! records a step where it does what the action does; tests record the
+//! steps that happen to the code from outside, such as a crash or a cut
+//! connection. Steps are kept only while a test is [`Recording`]; otherwise
+//! recording one costs a look at an empty slot.
+//!
+//! The model checker then replays the steps in `TraceHostLock.tla`. If the
+//! model cannot take them in that order, at those times, the code does
+//! something the model does not allow, or the model is out of date.
+
+use crate::ids::{Generation, ManifestId};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// One step: what happened, to whom, and when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// Since recording started.
+    pub at: Duration,
+    pub action: &'static str,
+    /// The computer's machine id.
+    pub host: String,
+    /// The lock the step is about, if any.
+    pub generation: Generation,
+    /// A snapshot the step names: the one published, or the one read.
+    pub snapshot: Option<ManifestId>,
+    /// The snapshot a published one is built on.
+    pub parent: Option<ManifestId>,
+}
+
+struct Steps {
+    started: Instant,
+    steps: Vec<Step>,
+}
+
+static STEPS: Mutex<Option<Steps>> = Mutex::new(None);
+/// One recording at a time: steps carry no test's name.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn steps() -> MutexGuard<'static, Option<Steps>> {
+    STEPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a step says beyond its action and host.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct About {
+    pub generation: Generation,
+    pub snapshot: Option<ManifestId>,
+    pub parent: Option<ManifestId>,
+}
+
+impl About {
+    pub fn lock(generation: Generation) -> Self {
+        Self {
+            generation,
+            ..Self::default()
+        }
+    }
+}
+
+/// Records a step that happens now.
+pub(crate) fn step(action: &'static str, host: &str, about: About) {
+    step_at(Instant::now(), action, host, about);
+}
+
+/// Records a step that happened at `at`: a request counts from when it
+/// was sent, even if its answer decides which step it was.
+pub(crate) fn step_at(at: Instant, action: &'static str, host: &str, about: About) {
+    if let Some(recording) = steps().as_mut() {
+        recording.steps.push(Step {
+            at: at.saturating_duration_since(recording.started),
+            action,
+            host: host.to_string(),
+            generation: about.generation,
+            snapshot: about.snapshot,
+            parent: about.parent,
+        });
+    }
+}
+
+/// Records a step that happens to a computer from outside: `Crash`,
+/// `Disconnect` or `Reconnect`.
+pub fn outside(action: Outside, host: &str) {
+    let action = match action {
+        Outside::Crash => "Crash",
+        Outside::Disconnect => "Disconnect",
+        Outside::Reconnect => "Reconnect",
+    };
+    step(action, host, About::default());
+}
+
+/// What can happen to a computer from outside.
+#[derive(Clone, Copy, Debug)]
+pub enum Outside {
+    Crash,
+    Disconnect,
+    Reconnect,
+}
+
+/// Keeps the steps of this process while it lives. Only one lives at a
+/// time; a second waits for the first to end.
+pub struct Recording {
+    _one: MutexGuard<'static, ()>,
+}
+
+impl Recording {
+    pub fn start() -> Self {
+        let one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        *steps() = Some(Steps {
+            started: Instant::now(),
+            steps: Vec::new(),
+        });
+        Self { _one: one }
+    }
+
+    /// The steps so far, in the order they happened.
+    pub fn steps(&self) -> Vec<Step> {
+        let mut steps = steps()
+            .as_ref()
+            .map(|s| s.steps.clone())
+            .unwrap_or_default();
+        // Stable: steps recorded at the same moment keep their order.
+        steps.sort_by_key(|s| s.at);
+        steps
+    }
+
+    /// The steps as a TLA+ module named `module`, for `TraceHostLock.tla`:
+    /// the hosts, the steps, and the timing in milliseconds.
+    pub fn to_tla(&self, module: &str, timing: super::hostlock::Timing) -> String {
+        let steps = self.steps();
+        let mut hosts: Vec<&str> = steps.iter().map(|s| s.host.as_str()).collect();
+        hosts.sort();
+        hosts.dedup();
+        let id = |id: Option<ManifestId>| match id {
+            Some(id) => format!("<<{}, {}>>", id.generation.number(), id.seq),
+            None => "<<0, 0>>".to_string(),
+        };
+        let mut out = format!("---- MODULE {module} ----\n");
+        out += "\\* Recorded by baleya_core::realm::trace. Times in milliseconds.\n";
+        out += &format!(
+            "TraceHosts == {{{}}}\n",
+            hosts
+                .iter()
+                .map(|h| format!("{h:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        out += &format!("TraceStale == {}\n", timing.stale_after.as_millis());
+        out += &format!("TraceFence == {}\n", timing.expires_after().as_millis());
+        out += &format!("TraceMaxDelay == {}\n", timing.max_delay.as_millis());
+        out += &format!("TraceWatch == {}\n", timing.watch_every().as_millis());
+        let max_gen = steps
+            .iter()
+            .map(|s| s.generation.number())
+            .max()
+            .unwrap_or(0);
+        let max_seq = steps
+            .iter()
+            .filter_map(|s| s.snapshot.map(|id| id.seq))
+            .max()
+            .unwrap_or(0);
+        out += &format!("TraceMaxGen == {}\n", max_gen + 1);
+        out += &format!("TraceMaxSeq == {}\n", max_seq + 1);
+        out += "Trace == <<\n";
+        let lines: Vec<String> = steps
+            .iter()
+            .map(|s| {
+                format!(
+                    "  [at |-> {}, action |-> {:?}, host |-> {:?}, gen |-> {}, snap |-> {}, parent |-> {}]",
+                    s.at.as_millis(),
+                    s.action,
+                    s.host,
+                    s.generation.number(),
+                    id(s.snapshot),
+                    id(s.parent),
+                )
+            })
+            .collect();
+        out += &lines.join(",\n");
+        out += "\n>>\n====\n";
+        out
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        *steps() = None;
+    }
+}

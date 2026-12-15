@@ -184,9 +184,28 @@ with `cargo test -p baleya-core --test <name> -- --ignored`.
   builds on one host and finds the build on the next, at the same
   address, and is told when nobody hosts. These need Node.js and, once,
   `npm ci` in `tests/clients`; the tunnel test also needs Cloudflare's
-  port 7844. CI runs them on Linux and Windows
+  port 7844.
+  `a_crashed_host_hands_over_its_last_save` kills the first host's
+  process outright; the second host waits until the lock goes stale,
+  then finds the block from the last save.
+  `a_host_cut_off_stops_in_time_and_saves_when_back` cuts the first host
+  off from its storage: it must stop its server before the lock goes
+  stale, and when it is back in touch it uploads the world under a new
+  lock. CI runs all of these on Linux and Windows
   (`.github/workflows/realm.yml`).
+- `server_boot`: builds a server for each loader (Fabric, Quilt, Forge,
+  old Forge, NeoForge) and two small Modrinth modpacks, starts it, and
+  waits until it is ready. CI runs each as its own job, on Linux and,
+  for two of them, Windows, on every change to the server code and once
+  a week, because Mojang and the loaders change their files without
+  warning (`.github/workflows/servers.yml`).
 - `hostlock_live`: the host lock on real OneDrive (needs a signed-in
   account in `BALEYA_HOME`).
 - `tunnel_live`, and `.github/workflows/tunnel.yml`: real Minecraft
   clients, from 1.4.7 to 1.21.1, join through a real Cloudflare tunnel.
+
+The host lock also has a model, `specs/hostlock/HostLock.tla`, which the
+TLC model checker explores in every order of events it allows. The crash
+and cut-off tests also check that the model can take the very steps the
+code took, when `BALEYA_TLC_JAR` names `tla2tools.jar`; they write their
+traces to `target/spec-traces`. See [HOSTLOCK.md](HOSTLOCK.md).

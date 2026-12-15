@@ -18,7 +18,9 @@ use crate::realm::hostlock::{
     self, Ended, HostLock, HostState, Lease, LockInfo, Me, Released, Take, Timing,
 };
 use crate::realm::snapshot::{self, LocalState, Manifest, UploadError};
+use crate::realm::trace::{self, About};
 use crate::realm::{self, Realm};
+use crate::remote::RemoteError;
 use crate::server::runner::{self, RunningServer, ServerEvent};
 use crate::util::Retry;
 use crate::{net::tunnel, server::eula, server::instance, server::network};
@@ -61,6 +63,14 @@ pub enum HostEvent {
     /// Someone took the lock over while this computer was asleep or
     /// offline. The server was stopped and nothing was uploaded.
     Lost(LockInfo),
+    /// This computer lost touch with the realm's storage for too long, so
+    /// others may soon take over. The server was stopped to keep the world
+    /// in one piece; it is kept here, and is uploaded once back in touch.
+    Expired,
+    /// This computer had a newer world than the one someone else hosted
+    /// meanwhile. It was copied to this folder, a server of its own, before
+    /// the realm's newest world replaced it.
+    SetAside(PathBuf),
     /// Hosting ended: the lock is released (or was lost).
     Ended(Result<(), String>),
 }
@@ -84,6 +94,13 @@ fn log(realm: &str, event: &HostEvent) {
             "{realm}: {} took over hosting (lock {}); stopped without uploading",
             by.name,
             by.generation
+        ),
+        HostEvent::Expired => tracing::warn!(
+            "{realm}: lost touch with the realm too long; stopped the server, keeping the world"
+        ),
+        HostEvent::SetAside(dir) => tracing::warn!(
+            "{realm}: this computer's newer world was copied to {}",
+            dir.display()
         ),
         HostEvent::Ended(Ok(())) => tracing::info!("{realm}: hosting ended"),
         HostEvent::Ended(Err(why)) => tracing::error!("{realm}: hosting ended: {why}"),
@@ -211,6 +228,7 @@ pub async fn start(
     let session = Session {
         launcher: launcher.clone(),
         realm: realm.clone(),
+        me: me.clone(),
         lock: lease.shared(),
         dir,
         options,
@@ -243,6 +261,10 @@ pub async fn publish(
         Take::Taken(lease) => lease,
         Take::Held { lock, .. } => bail!("{} is hosting this realm", lock.name),
     };
+    // In the model, publishing is hosting a server that is stopped at once.
+    let about = About::lock(lease.generation());
+    trace::step("Load", &me.machine, about);
+    trace::step("Stop", &me.machine, about);
     let result = async {
         if snapshot::latest(&realm.store).await?.is_some() {
             bail!("this realm already has a server");
@@ -291,6 +313,7 @@ async fn with_saves_paused<T>(
 struct Session {
     launcher: Launcher,
     realm: Realm,
+    me: Me,
     lock: Arc<HostLock>,
     dir: PathBuf,
     options: HostOptions,
@@ -309,6 +332,14 @@ impl Session {
     fn say(&self, event: HostEvent) {
         log(&self.realm.name, &event);
         let _ = self.events.send(event);
+    }
+
+    fn step(&self, action: &'static str) {
+        trace::step(
+            action,
+            &self.me.machine,
+            About::lock(self.lock.generation()),
+        );
     }
 
     fn status(&self, text: impl Into<String>) {
@@ -399,6 +430,7 @@ impl Session {
                 }
                 ended = lease.ended() => break match ended {
                     Ended::Lost(by) => Ending::Lost(by),
+                    Ended::Expired => Ending::Expired,
                     Ended::Failed => Ending::HeartbeatEnded,
                 },
                 Some(event) = tunnel_events.recv() => {
@@ -442,7 +474,7 @@ impl Session {
                     {
                         last_push = Instant::now();
                         match self.save_running(&server, &mut state, saved_rx.clone(), &mut console, &saved_tx, &mut saves).await {
-                            Ok(Some(by)) => break Ending::Lost(by),
+                            Ok(Some(ending)) => break ending,
                             Ok(None) => {}
                             Err(error) => self.say(HostEvent::SaveFailed(format!("{error:#}"))),
                         }
@@ -460,8 +492,15 @@ impl Session {
             let _ = self.server.send(None);
             return self.lost(by);
         }
+        if let Ending::Expired = ending {
+            drop(lease);
+            return self
+                .expired(&server, &mut console, &mut state, &mut stop)
+                .await;
+        }
 
         // Stop the server, then upload with the lock held.
+        self.step("Stop");
         if !matches!(ending, Ending::Exited) {
             self.status("Stopping the server");
             let _ = server.stop().await;
@@ -477,8 +516,9 @@ impl Session {
         let _ = self.lock.set_state(HostState::Saving).await;
         self.say(HostEvent::Saving);
         self.status("Saving the world");
-        let saved = self.save_stopped(&mut state).await;
+        let saved = self.save_stopped(&self.lock, &mut state).await;
         if let Err(error) = &saved {
+            self.step("GaveUp");
             if let Some(by) = lease.abandon().await {
                 return self.lost(by);
             }
@@ -547,8 +587,103 @@ impl Session {
     fn ended(&self, ended: Ended) -> Result<()> {
         match ended {
             Ended::Lost(by) => self.lost(by),
+            Ended::Expired => bail!(
+                "this computer lost touch with the realm before the server started; \
+                 host again once back online"
+            ),
             Ended::Failed => bail!("the host lock stopped refreshing; host again to carry on"),
         }
+    }
+
+    /// The lease expired: this computer could not reach the realm's storage
+    /// for [`Timing::expires_after`], so others may take over soon. Stops
+    /// the server at once, keeping the world here. Then, once back in touch,
+    /// takes a new lock and uploads the world, if nobody else took a lock
+    /// meanwhile; if someone did, their world wins, and this one is set
+    /// aside. specs/hostlock checks that this keeps one server, and one
+    /// line of worlds.
+    async fn expired(
+        &self,
+        server: &RunningServer,
+        console: &mut mpsc::UnboundedReceiver<ServerEvent>,
+        state: &mut LocalState,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        self.say(HostEvent::Expired);
+        self.status(
+            "Lost touch with the realm, so the server stopped to keep the world in one piece",
+        );
+        // Others may take over in `max_delay`: stop well before then. The
+        // server saves as it stops; if it is slow, kill it.
+        let stopped = tokio::time::timeout(self.options.timing.max_delay / 2, async {
+            let _ = server.stop().await;
+            while let Some(event) = console.recv().await {
+                match event {
+                    ServerEvent::Output(line) => self.say(HostEvent::Console(line)),
+                    ServerEvent::Exited(_) => break,
+                    ServerEvent::Ready => {}
+                }
+            }
+        })
+        .await;
+        if stopped.is_err() {
+            server.kill();
+            server.wait().await;
+        }
+        let _ = self.server.send(None);
+
+        self.status("Waiting to reach the realm again");
+        let expired = self.lock.generation();
+        let lease = loop {
+            match hostlock::retake(&self.realm.store, &self.me, self.options.timing, expired).await
+            {
+                Ok(Take::Taken(lease)) => break lease,
+                Ok(Take::Held { lock, .. }) => {
+                    let aside = snapshot::set_aside(&self.dir)?;
+                    self.say(HostEvent::SetAside(aside.clone()));
+                    bail!(
+                        "{} took over hosting while this computer was offline. This computer's \
+                         world was copied to {}",
+                        lock.name,
+                        aside.display()
+                    );
+                }
+                Err(error) if !RemoteError::is_worth_retrying(&error) => return Err(error),
+                Err(error) => tracing::debug!("still out of touch: {error:#}"),
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(RECONNECT_EVERY) => {}
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        self.step("GaveUp");
+                        bail!(
+                            "the world is kept on this computer. Host again once back online, \
+                             and it is uploaded then"
+                        );
+                    }
+                }
+            }
+        };
+
+        let _ = lease.set_state(HostState::Saving).await;
+        self.say(HostEvent::Saving);
+        self.status("Back in touch: saving the world");
+        if let Err(error) = self.save_stopped(&lease, state).await {
+            self.step("GaveUp");
+            if let Some(by) = lease.abandon().await {
+                return self.lost(by);
+            }
+            self.say(HostEvent::SaveFailed(format!("{error:#}")));
+            bail!(
+                "the world could not be uploaded, so it is still only on this computer: {error:#}"
+            );
+        }
+        let _ = snapshot::prune(&lease, 10).await;
+        if let Released::Lost(by) = lease.release().await? {
+            return self.lost(by);
+        }
+        self.status("Done");
+        Ok(())
     }
 
     /// Brings the server folder up to date and readies the server.
@@ -561,7 +696,18 @@ impl Session {
             &self.reporter(),
         )
         .await?;
-        if pulled.is_none() && !self.dir.join(instance::CONFIG_FILE).is_file() {
+        trace::step(
+            "Load",
+            &self.me.machine,
+            About {
+                snapshot: pulled.manifest.as_ref().map(Manifest::id),
+                ..About::lock(self.lock.generation())
+            },
+        );
+        if let Some(aside) = pulled.set_aside {
+            self.say(HostEvent::SetAside(aside));
+        }
+        if pulled.manifest.is_none() && !self.dir.join(instance::CONFIG_FILE).is_file() {
             bail!("this realm has no server yet");
         }
         if self.options.accept_eula {
@@ -582,7 +728,7 @@ impl Session {
 
     /// Saves while the server runs: pauses the server's own saving, has it
     /// save everything, copies what changed aside, and uploads it. Returns
-    /// the lost lock if someone took over.
+    /// how hosting must end if the lock was lost or the lease expired.
     async fn save_running(
         &self,
         server: &RunningServer,
@@ -591,7 +737,7 @@ impl Session {
         console: &mut mpsc::UnboundedReceiver<ServerEvent>,
         saved_tx: &watch::Sender<u64>,
         saves: &mut u64,
-    ) -> Result<Option<LockInfo>> {
+    ) -> Result<Option<Ending>> {
         let before = *saved.borrow_and_update();
         let staged = with_saves_paused(server, async {
             // Keep reading the console while waiting for the save.
@@ -625,7 +771,7 @@ impl Session {
             return Ok(None);
         }
         let files = staged.files.len();
-        match self.upload(state, staged).await {
+        match self.upload(&self.lock, state, staged).await {
             Ok(uploaded) => {
                 self.say(HostEvent::Saved {
                     files,
@@ -633,14 +779,15 @@ impl Session {
                 });
                 Ok(None)
             }
-            Err(UploadError::LockLost(by)) => Ok(Some(by)),
+            Err(UploadError::LockLost(by)) => Ok(Some(Ending::Lost(by))),
+            Err(UploadError::Expired) => Ok(Some(Ending::Expired)),
             Err(UploadError::Failed(error)) => Err(error),
         }
     }
 
     /// The last upload, after the server stopped. Retries for a while: this
     /// is the copy everyone gets next.
-    async fn save_stopped(&self, state: &mut LocalState) -> Result<()> {
+    async fn save_stopped(&self, lock: &HostLock, state: &mut LocalState) -> Result<()> {
         let mut failed = 0;
         loop {
             let staged = snapshot::stage(&self.dir, state).await?;
@@ -648,7 +795,7 @@ impl Session {
                 return Ok(());
             }
             let files = staged.files.len();
-            let error = match self.upload(state, staged).await {
+            let error = match self.upload(lock, state, staged).await {
                 Ok(uploaded) => {
                     self.say(HostEvent::Saved {
                         files,
@@ -670,15 +817,16 @@ impl Session {
         }
     }
 
-    /// Uploads a staged snapshot as this host.
+    /// Uploads a staged snapshot as the holder of `lock`.
     async fn upload(
         &self,
+        lock: &HostLock,
         state: &mut LocalState,
         staged: snapshot::Staged,
     ) -> Result<snapshot::Uploaded, UploadError> {
         snapshot::upload(
             &self.realm.store,
-            &self.lock,
+            lock,
             &self.dir,
             state,
             staged,
@@ -751,11 +899,17 @@ enum Ending {
     Exited,
     /// Someone took the lock over; nothing may be uploaded.
     Lost(LockInfo),
+    /// The lease expired: stop serving, keep the world, upload it only
+    /// under a new lock.
+    Expired,
     /// The heartbeat task ended without losing the lock (it failed).
     HeartbeatEnded,
     /// Every try at the tunnel failed, for this reason.
     NoTunnel(String),
 }
+
+/// How often a host whose lease expired tries to reach the realm again.
+const RECONNECT_EVERY: Duration = Duration::from_secs(10);
 
 /// The line shown while the tunnel is down and another try is coming.
 fn retrying(error: &str) -> String {

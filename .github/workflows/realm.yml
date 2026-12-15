@@ -4,8 +4,8 @@ name: Realm (live)
 # client, and hosts it again on a second computer: the build must still be
 # there. One test plays straight on the server; the other joins the way
 # friends do, through the join proxy and real Cloudflare tunnels, and must
-# follow the realm to its new host. Uses real servers; the realm lives in a
-# folder, so no account is needed.
+# follow the realm to its new host. Others crash a host, or cut it off.
+# Uses real servers; the realm lives in a folder, so no account is needed.
 on:
   push:
     # Only main: on branches, run it by hand when needed.
@@ -17,6 +17,7 @@ on:
       - crates/core/src/net/**
       - crates/core/tests/realm_host.rs
       - tests/clients/**
+      - specs/hostlock/**
       - .github/workflows/realm.yml
   workflow_dispatch:
 
@@ -42,5 +43,23 @@ jobs:
       - name: Install mineflayer
         working-directory: tests/clients
         run: npm ci --no-audit --no-fund
+      # The crash and cut-off tests record each step the host lock takes,
+      # and TLC checks the model in specs/hostlock can take the same steps.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Get TLC
+        shell: bash
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "BALEYA_TLC_JAR=$RUNNER_TEMP/tla2tools.jar" >> "$GITHUB_ENV"
       - name: Host, play, and host again
         run: cargo test -p baleya-core --test realm_host -- --ignored --nocapture --test-threads 1
+      - name: Keep the traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spec-traces-${{ matrix.os }}
+          path: target/spec-traces
+          if-no-files-found: ignore

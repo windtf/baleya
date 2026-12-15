@@ -1,0 +1,51 @@
+name: Servers (live)
+
+# Builds a server for each loader, and for two small Modrinth modpacks, then
+# starts it and waits until it is ready for players. Mojang, the loaders and
+# Modrinth change their files and formats without warning, so this also runs
+# once a week. Each test downloads a real server; nothing is mocked.
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/core/src/server/**
+      - crates/core/src/content/**
+      - crates/core/src/http.rs
+      - crates/core/tests/server_boot.rs
+      - .github/workflows/servers.yml
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  boot:
+    name: ${{ matrix.test }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        test:
+          - fabric_boots
+          - quilt_boots
+          - forge_boots
+          - old_forge_boots
+          - neoforge_boots
+          - a_fabric_modpack_boots
+          - a_neoforge_modpack_boots
+        include:
+          # Most players host on Windows, where installers and paths differ.
+          - os: windows-latest
+            test: forge_boots
+          - os: windows-latest
+            test: a_neoforge_modpack_boots
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and start the server
+        run: cargo test -p baleya-core --test server_boot ${{ matrix.test }} -- --ignored --exact --nocapture

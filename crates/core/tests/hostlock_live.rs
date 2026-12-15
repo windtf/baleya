@@ -37,6 +37,7 @@ async fn one_host_at_a_time() {
     let timing = Timing {
         beat_every: Duration::from_secs(2),
         stale_after: Duration::from_secs(20),
+        max_delay: Duration::from_secs(5),
     };
 
     // Ten computers try to host at once: exactly one gets the lock.
@@ -88,7 +89,7 @@ async fn one_host_at_a_time() {
             );
             assert_eq!(by.generation, eager.generation());
         }
-        Beat::Held => panic!("the quiet host should have lost the lock"),
+        other => panic!("the quiet host should have lost the lock, not {other:?}"),
     }
     assert_eq!(eager.check().await.unwrap(), Beat::Held);
     eager.release().await.unwrap();

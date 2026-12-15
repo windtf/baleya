@@ -1,0 +1,41 @@
+name: Host lock model
+
+# Checks the host lock's TLA+ model (specs/hostlock, docs/HOSTLOCK.md).
+# Fixed.cfg is the design as built: TLC must find no way to break its
+# promises. Today.cfg is the design before self-fencing: TLC must still find
+# the bugs that led to it, which shows the model can find a bug at all.
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/core/src/realm/hostlock.rs
+      - crates/core/src/realm/snapshot.rs
+      - crates/core/src/realm/host.rs
+      - specs/hostlock/**
+      - .github/workflows/spec.yml
+  workflow_dispatch:
+
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Get TLC
+        run: curl -fsSL -o tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      - name: The design before the fixes breaks its promises
+        working-directory: specs/hostlock
+        run: |
+          java -XX:+UseParallelGC -cp ../../tla2tools.jar tlc2.TLC -workers auto -deadlock \
+            -config Today.cfg -metadir "$RUNNER_TEMP/today" HostLock.tla | tee today.out || true
+          grep -q "is violated" today.out
+      - name: The design as built keeps them
+        working-directory: specs/hostlock
+        run: |
+          java -XX:+UseParallelGC -cp ../../tla2tools.jar tlc2.TLC -workers auto -deadlock \
+            -config Fixed.cfg -metadir "$RUNNER_TEMP/fixed" HostLock.tla | tee fixed.out
+          grep -q "No error has been found" fixed.out

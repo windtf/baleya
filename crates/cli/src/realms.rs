@@ -240,6 +240,12 @@ pub async fn realm(launcher: &Launcher, action: RealmAction) -> Result<()> {
                             // Their status lines say the same.
                             HostEvent::TunnelDown(_) | HostEvent::Saving => {}
                             HostEvent::Lost(by) => eprintln!(">> {} took over hosting", by.name),
+                            HostEvent::Expired => eprintln!(
+                                ">> lost touch with the realm: stopped the server, keeping the world"
+                            ),
+                            HostEvent::SetAside(dir) => {
+                                eprintln!(">> this computer's newer world was copied to {}", dir.display())
+                            }
                             HostEvent::Ended(result) => {
                                 // Exit at once: the console reader blocks on
                                 // stdin, which would hold up a normal return.

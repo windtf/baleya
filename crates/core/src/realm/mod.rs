@@ -16,6 +16,7 @@ pub mod hostlock;
 pub mod region;
 pub mod snapshot;
 pub mod store;
+pub mod trace;
 
 use crate::Launcher;
 use crate::ids::Email;

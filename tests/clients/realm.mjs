@@ -1,10 +1,11 @@
 // A real headless player for the realm tests (crates/core/tests/realm_host.rs).
 // On a creative, flat world without spawn protection:
 //
-//   node realm.mjs <host> <port> <version> build
-//     joins, places a gold block next to itself, prints "PLACED x y z".
-//   node realm.mjs <host> <port> <version> check <x> <y> <z>
-//     joins and checks the block at x y z is gold.
+//   node realm.mjs <host> <port> <version> build [block]
+//     joins, places a block (gold by default) on the first free spot east
+//     of itself, prints "PLACED x y z".
+//   node realm.mjs <host> <port> <version> check <x> <y> <z> [block]
+//     joins and checks the block at x y z (gold by default).
 //   node realm.mjs <host> <port> <version> kicked <words...>
 //     expects to be turned away with a message that contains the words.
 //
@@ -52,29 +53,39 @@ bot.once('spawn', async () => {
     const feet = bot.entity.position.floored();
     console.log(`spawned at ${feet.x} ${feet.y} ${feet.z} in ${bot.game.gameMode} mode`);
     if (mode === 'build') {
-      // Two blocks east of the player, on the ground.
-      const ground = bot.blockAt(feet.offset(2, -1, 0));
-      const target = feet.offset(2, 0, 0);
-      if (!ground || ground.boundingBox !== 'block') fail(`no ground to build on at ${ground?.position}`);
-      if (bot.blockAt(target)?.name !== 'air') fail(`${target} is not empty`);
-      const gold = bot.registry.itemsByName.gold_block;
+      const blockName = at[0] ?? 'gold_block';
+      // The first free spot east of the player, on the ground.
+      let target;
+      let ground;
+      for (let east = 2; east <= 8 && !target; east++) {
+        const spot = feet.offset(east, 0, 0);
+        const below = bot.blockAt(spot.offset(0, -1, 0));
+        if (below?.boundingBox === 'block' && bot.blockAt(spot)?.name === 'air') {
+          target = spot;
+          ground = below;
+        }
+      }
+      if (!target) fail('no free spot to build on');
+      const item = bot.registry.itemsByName[blockName];
+      if (!item) fail(`no such block: ${blockName}`);
       const Item = itemLoader(bot.registry);
-      await bot.creative.setInventorySlot(36, new Item(gold.id, 1));
-      await bot.equip(gold.id, 'hand');
+      await bot.creative.setInventorySlot(36, new Item(item.id, 1));
+      await bot.equip(item.id, 'hand');
       await bot.placeBlock(ground, vec3(0, 1, 0));
       // Wait until the server confirms it.
-      for (let i = 0; i < 50 && bot.blockAt(target)?.name !== 'gold_block'; i++) {
+      for (let i = 0; i < 50 && bot.blockAt(target)?.name !== blockName; i++) {
         await bot.waitForTicks(2);
       }
-      if (bot.blockAt(target)?.name !== 'gold_block') fail('the server did not keep the block');
+      if (bot.blockAt(target)?.name !== blockName) fail('the server did not keep the block');
       done(`PLACED ${target.x} ${target.y} ${target.z}`);
     } else if (mode === 'kicked') {
       fail('joined, but expected to be turned away');
     } else if (mode === 'check') {
       const target = vec3(Number(at[0]), Number(at[1]), Number(at[2]));
+      const blockName = at[3] ?? 'gold_block';
       const block = bot.blockAt(target);
-      if (block?.name !== 'gold_block') fail(`expected gold_block at ${target}, found ${block?.name}`);
-      done(`FOUND gold_block at ${target}`);
+      if (block?.name !== blockName) fail(`expected ${blockName} at ${target}, found ${block?.name}`);
+      done(`FOUND ${blockName} at ${target}`);
     } else {
       fail(`unknown mode ${mode}`);
     }

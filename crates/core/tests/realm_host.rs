@@ -13,10 +13,15 @@
 use baleya_core::net::join::{self, Destination, JoinTarget};
 use baleya_core::realm::host::{self, HostEvent, HostOptions, Start};
 use baleya_core::realm::hostlock::{Me, Timing};
+use baleya_core::realm::store::{Entry, Result as StoreResult, Store};
+use baleya_core::realm::trace::{self, Outside};
 use baleya_core::realm::{self, Realm};
+use baleya_core::remote::RemoteError;
 use baleya_core::{
     Launcher, Loader, NewServer, paths::Dirs, progress, realm::snapshot, server::instance,
 };
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -377,4 +382,311 @@ async fn a_friend_follows_the_realm_through_the_tunnel() {
     player_through_tunnel(gateway, version, &check).await;
     hosting_b.stop();
     until(&mut events_b, |e| matches!(e, HostEvent::Ended(_))).await;
+}
+
+/// Lock times short enough that a takeover takes seconds, not minutes.
+const FAST: Timing = Timing {
+    beat_every: Duration::from_secs(1),
+    stale_after: Duration::from_secs(12),
+    max_delay: Duration::from_secs(4),
+};
+
+/// Checks the steps the code took against the host lock's model
+/// (specs/hostlock/TraceHostLock.tla). Writes the trace to
+/// `target/spec-traces/<name>`; runs TLC on it if `BALEYA_TLC_JAR` names
+/// `tla2tools.jar` (Java must be on the path).
+fn replay_on_the_model(recording: &trace::Recording, name: &str, timing: Timing) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = root.join("target/spec-traces").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in ["HostLock.tla", "TraceHostLock.tla"] {
+        std::fs::copy(root.join("specs/hostlock").join(file), dir.join(file)).unwrap();
+    }
+    std::fs::write(dir.join("Trace.tla"), recording.to_tla("Trace", timing)).unwrap();
+    std::fs::write(
+        dir.join("TraceHostLock.cfg"),
+        "SPECIFICATION Spec\nINVARIANTS Unfinished OneServer NoFork\n",
+    )
+    .unwrap();
+    let Ok(jar) = std::env::var("BALEYA_TLC_JAR") else {
+        println!("trace in {}; set BALEYA_TLC_JAR to check it", dir.display());
+        return;
+    };
+    let out = std::process::Command::new("java")
+        .args(["-cp", &jar, "tlc2.TLC", "-deadlock", "-workers", "1"])
+        .args(["-config", "TraceHostLock.cfg", "-metadir"])
+        .arg(dir.join("states"))
+        .arg("TraceHostLock.tla")
+        .current_dir(&dir)
+        .output()
+        .expect("could not run java");
+    let _ = std::fs::remove_dir_all(dir.join("states"));
+    let said = String::from_utf8_lossy(&out.stdout);
+    std::fs::write(dir.join("tlc.out"), said.as_bytes()).unwrap();
+    if said.contains("Invariant Unfinished is violated") {
+        println!(
+            "the model can take every step of the trace ({} steps)",
+            recording.steps().len()
+        );
+        return;
+    }
+    let matched = said.lines().rfind(|l| l.contains("\"matched\""));
+    let steps = recording.steps();
+    let next = matched
+        .and_then(|l| l.split(',').nth(1))
+        .and_then(|n| n.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    panic!(
+        "the model cannot take step {} of the trace: {:?}\n(last matched: {})\nTLC said:\n{}\nsee {}",
+        next + 1,
+        steps.get(next),
+        matched.unwrap_or("none"),
+        said.lines()
+            .rev()
+            .take(15)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n"),
+        dir.display()
+    );
+}
+
+/// Ends a process at once, as a crash or a power cut would.
+fn kill(pid: u32) {
+    #[cfg(unix)]
+    let status = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status();
+    #[cfg(windows)]
+    let status = std::process::Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .status();
+    assert!(status.unwrap().success(), "could not kill {pid}");
+}
+
+/// Hosts the realm, trying until the realm is free.
+async fn host_when_free(
+    launcher: &Launcher,
+    realm: &Realm,
+    who: &str,
+    options: HostOptions,
+) -> (host::Hosting, UnboundedReceiver<HostEvent>) {
+    for _ in 0..60 {
+        match host::start(launcher, realm, &me(who), options.clone())
+            .await
+            .unwrap()
+        {
+            Start::Hosting(hosting, events) => return (hosting, events),
+            Start::Held { lock, .. } => println!("{} still holds the realm", lock.name),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("the realm never became free");
+}
+
+/// A host that crashes (Baleya and its server die at once, as in a power
+/// cut) keeps the realm locked only until its lock goes stale. The next
+/// host starts from the last upload, so what the player built and saved is
+/// there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads Java and Minecraft; needs Node.js"]
+async fn a_crashed_host_hands_over_its_last_save() {
+    let version = "1.21.1";
+    let recording = trace::Recording::start();
+    let Playground { realm, a, b, _dirs } = playground("Crash realm", version).await;
+    let fast = HostOptions {
+        timing: FAST,
+        ..options()
+    };
+
+    // A hosts on a runtime of its own, so that the test can crash it.
+    let a_runtime = tokio::runtime::Runtime::new().unwrap();
+    let started = {
+        let (a, realm, fast) = (a.clone(), realm.clone(), fast.clone());
+        a_runtime.spawn(async move { host::start(&a, &realm, &me("a"), fast).await })
+    };
+    let Start::Hosting(hosting_a, mut events_a) = started.await.unwrap().unwrap() else {
+        panic!("the realm should be free");
+    };
+    let HostEvent::Ready { port } =
+        until(&mut events_a, |e| matches!(e, HostEvent::Ready { .. })).await
+    else {
+        unreachable!()
+    };
+    let at = placed(&player(port, version, &["build"]).await);
+    // Minecraft keeps the world in memory and writes it every five minutes,
+    // so a crash loses play since then. Have it write now; Baleya then
+    // uploads it, and it is the last upload before the crash.
+    hosting_a.send("save-all flush").await.unwrap();
+    until(
+        &mut events_a,
+        |e| matches!(e, HostEvent::Console(line) if line.contains("Saved the game")),
+    )
+    .await;
+    until(&mut events_a, |e| matches!(e, HostEvent::Saved { .. })).await;
+    // One more look, so the last change on disk is surely uploaded.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // The crash: Baleya stops mid-stride, without letting go, and the
+    // server dies with it.
+    let pid = hosting_a.pid().expect("the server runs");
+    a_runtime.shutdown_background();
+    kill(pid);
+    trace::outside(Outside::Crash, "a");
+    let crashed = std::time::Instant::now();
+
+    // Nobody may host until A's lock goes stale; then B starts from A's
+    // last upload.
+    assert!(matches!(
+        host::start(&b, &realm, &me("b"), fast.clone())
+            .await
+            .unwrap(),
+        Start::Held { .. }
+    ));
+    let (hosting_b, mut events_b) = host_when_free(&b, &realm, "b", fast).await;
+    assert!(crashed.elapsed() >= FAST.stale_after);
+    let HostEvent::Ready { port } =
+        until(&mut events_b, |e| matches!(e, HostEvent::Ready { .. })).await
+    else {
+        unreachable!()
+    };
+    let mut check = vec!["check"];
+    check.extend(at.iter().map(String::as_str));
+    player(port, version, &check).await;
+    hosting_b.stop();
+    until(&mut events_b, |e| matches!(e, HostEvent::Ended(_))).await;
+    replay_on_the_model(&recording, "crash", FAST);
+}
+
+/// A store whose connection the test can cut, like a host's network.
+struct Cuttable {
+    inner: baleya_core::realm::store::LocalStore,
+    cut: Arc<AtomicBool>,
+}
+
+impl Cuttable {
+    fn reach(&self) -> StoreResult<()> {
+        if self.cut.load(Ordering::Relaxed) {
+            Err(RemoteError::Unreachable(anyhow::anyhow!("no network")))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for Cuttable {
+    fn now(&self) -> jiff::Timestamp {
+        self.inner.now()
+    }
+    async fn list(&self, dir: &str) -> StoreResult<Vec<Entry>> {
+        self.reach()?;
+        self.inner.list(dir).await
+    }
+    async fn stat(&self, path: &str) -> StoreResult<Option<Entry>> {
+        self.reach()?;
+        self.inner.stat(path).await
+    }
+    async fn read(&self, path: &str) -> StoreResult<Option<Vec<u8>>> {
+        self.reach()?;
+        self.inner.read(path).await
+    }
+    async fn create_new(&self, path: &str, bytes: Vec<u8>) -> StoreResult<bool> {
+        self.reach()?;
+        self.inner.create_new(path, bytes).await
+    }
+    async fn put(&self, path: &str, bytes: Vec<u8>) -> StoreResult<()> {
+        self.reach()?;
+        self.inner.put(path, bytes).await
+    }
+    async fn upload_new(&self, path: &str, file: &std::path::Path) -> StoreResult<bool> {
+        self.reach()?;
+        self.inner.upload_new(path, file).await
+    }
+    async fn download(&self, path: &str, to: &std::path::Path) -> StoreResult<()> {
+        self.reach()?;
+        self.inner.download(path, to).await
+    }
+    async fn delete(&self, path: &str) -> StoreResult<()> {
+        self.reach()?;
+        self.inner.delete(path).await
+    }
+}
+
+/// The fix for "two hosts at once". A host that loses its network stops
+/// its server before anyone else may take over, keeps the world, and saves
+/// it once back online: nothing the player built is lost, and no second
+/// server ever runs beside it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads Java and Minecraft; needs Node.js"]
+async fn a_host_cut_off_stops_in_time_and_saves_when_back() {
+    let version = "1.21.1";
+    let recording = trace::Recording::start();
+    let Playground { realm, a, b, _dirs } = playground("Cut realm", version).await;
+    let cut = Arc::new(AtomicBool::new(false));
+    let a_realm = Realm {
+        store: Arc::new(Cuttable {
+            inner: baleya_core::realm::store::LocalStore::new(_dirs[0].path()),
+            cut: cut.clone(),
+        }),
+        ..realm.clone()
+    };
+    let fast = HostOptions {
+        timing: FAST,
+        // No saving while the server runs: what the player builds exists
+        // only on A when the network goes.
+        min_gap: Duration::from_secs(3600),
+        ..options()
+    };
+
+    let Start::Hosting(_hosting_a, mut events_a) =
+        host::start(&a, &a_realm, &me("a"), fast.clone())
+            .await
+            .unwrap()
+    else {
+        panic!("the realm should be free");
+    };
+    let HostEvent::Ready { port } =
+        until(&mut events_a, |e| matches!(e, HostEvent::Ready { .. })).await
+    else {
+        unreachable!()
+    };
+    let at = placed(&player(port, version, &["build"]).await);
+
+    // The network goes. A stops its server while others still see it
+    // hosting: nobody could have started a second one.
+    cut.store(true, Ordering::Relaxed);
+    trace::outside(Outside::Disconnect, "a");
+    let cut_at = std::time::Instant::now();
+    until(&mut events_a, |e| matches!(e, HostEvent::Expired)).await;
+    assert!(cut_at.elapsed() < FAST.stale_after);
+    assert!(matches!(
+        host::start(&b, &realm, &me("b"), fast.clone())
+            .await
+            .unwrap(),
+        Start::Held { .. }
+    ));
+
+    // The network comes back: A takes a new lock, saves, and lets go.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    cut.store(false, Ordering::Relaxed);
+    trace::outside(Outside::Reconnect, "a");
+    until(&mut events_a, |e| matches!(e, HostEvent::Saved { .. })).await;
+    until(&mut events_a, |e| matches!(e, HostEvent::Ended(_))).await;
+
+    // B hosts next, and the block A's player built is there.
+    let (hosting_b, mut events_b) = host_when_free(&b, &realm, "b", fast).await;
+    let HostEvent::Ready { port } =
+        until(&mut events_b, |e| matches!(e, HostEvent::Ready { .. })).await
+    else {
+        unreachable!()
+    };
+    let mut check = vec!["check"];
+    check.extend(at.iter().map(String::as_str));
+    player(port, version, &check).await;
+    hosting_b.stop();
+    until(&mut events_b, |e| matches!(e, HostEvent::Ended(_))).await;
+    replay_on_the_model(&recording, "cut", FAST);
 }

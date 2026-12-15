@@ -517,6 +517,19 @@ impl AppState {
                     by.name
                 ),
             ),
+            HostEvent::Expired => line(
+                session,
+                "» Lost touch with OneDrive, so the server stopped before anyone else could \
+                 start it too. The world is kept here and is saved once back online."
+                    .into(),
+            ),
+            HostEvent::SetAside(dir) => line(
+                session,
+                format!(
+                    "» This computer's newer world was copied to the server \"{}\"",
+                    dir.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            ),
             HostEvent::Ended(result) => {
                 // Hosting can end in an error (no tunnel, a failed upload)
                 // while the server itself stopped cleanly: that is no crash.

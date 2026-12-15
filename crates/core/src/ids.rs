@@ -51,6 +51,10 @@ impl Generation {
         Self(self.0 + 1)
     }
 
+    pub fn number(self) -> u64 {
+        self.0
+    }
+
     /// `000043.json`.
     pub fn file_name(self) -> String {
         format!("{:06}.json", self.0)
