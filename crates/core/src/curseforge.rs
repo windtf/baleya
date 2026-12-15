@@ -12,6 +12,7 @@
 //! API reference: <https://docs.curseforge.com/rest-api/>
 
 use crate::http::Hash;
+use crate::ids::Digest;
 use crate::instance::{ManualDownload, ModMeta, ModpackLink, ServerConfig};
 use crate::loader::Loader;
 use crate::modpack::{Overrides, PackPlan, PlanFile, ServerSide, read_zip_text};
@@ -162,11 +163,11 @@ pub struct Dependency {
 }
 
 impl CfFile {
-    fn sha1(&self) -> Option<String> {
+    fn sha1(&self) -> Option<Digest> {
         self.hashes
             .iter()
             .find(|h| h.algo == 1)
-            .map(|h| h.value.to_lowercase())
+            .and_then(|h| Digest::parse(&h.value))
     }
 
     /// CurseForge tags files with "Client" and "Server" when the author says
@@ -763,7 +764,7 @@ pub async fn install_mod(
 /// let Baleya download.
 async fn modrinth_copy(launcher: &Launcher, file: &CfFile) -> Option<String> {
     let sha1 = file.sha1()?;
-    let found = crate::modrinth::files_by_sha1(launcher, vec![sha1.clone()])
+    let found = crate::modrinth::files_by_sha1(launcher, std::slice::from_ref(&sha1))
         .await
         .map_err(|e| tracing::warn!("could not ask Modrinth for {}: {e:#}", file.file_name))
         .ok()?;

@@ -320,7 +320,7 @@ async fn install_modrinth(
             .download(
                 file.url.as_str(),
                 &dest,
-                Some(&Hash::Sha512(file.hashes.sha512.clone())),
+                Some(&Hash::Sha512(http::Digest::new(&file.hashes.sha512))),
                 &|d, t| progress::fraction(reporter, &message, d, t.unwrap_or(file.size as u64)),
             )
             .await?;
@@ -393,13 +393,11 @@ pub async fn identify_unknown(
     let mut by_hash = Vec::new();
     for entry in &unknown {
         let path = existing_path(&dir, entry);
-        let hash = http::hash_file(&path, &Hash::Sha1(String::new())).await?;
+        let hash = http::hash_file(&path, http::Algorithm::Sha1).await?;
         by_hash.push((hash, entry.file_name.clone()));
     }
-    let versions = launcher
-        .modrinth()
-        .version_get_from_multiple_hashes(by_hash.iter().map(|(h, _)| h.clone()).collect())
-        .await?;
+    let hashes: Vec<_> = by_hash.iter().map(|(h, _)| h.clone()).collect();
+    let versions = crate::modrinth::versions_by_sha1(launcher, &hashes).await?;
     let project_ids: Vec<String> = versions.values().map(|v| v.project_id.clone()).collect();
     let ids: Vec<&str> = project_ids.iter().map(String::as_str).collect();
     let projects = if ids.is_empty() {

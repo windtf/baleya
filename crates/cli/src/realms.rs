@@ -48,7 +48,7 @@ pub enum RealmAction {
         name: String,
         /// Upload this server (its folder name) as the realm's server.
         #[arg(long)]
-        from: Option<String>,
+        from: Option<baleya_core::ids::ServerId>,
     },
     /// Who is hosting a realm.
     Status { realm: String },
@@ -71,7 +71,10 @@ pub enum RealmAction {
     },
     /// Invite a friend by email (owner only). The email carries the realm's
     /// code, which they paste into `realm join`.
-    Invite { realm: String, email: String },
+    Invite {
+        realm: String,
+        email: baleya_core::ids::Email,
+    },
     /// Print a realm's code, for friends you invited (owner only).
     Code { realm: String },
     /// Add a friend's realm, with the code they sent you.
@@ -84,7 +87,10 @@ pub enum RealmAction {
         remove_foreign: bool,
     },
     /// Take someone out of a realm (owner only).
-    Remove { realm: String, email: String },
+    Remove {
+        realm: String,
+        email: baleya_core::ids::Email,
+    },
     /// Delete a realm from your OneDrive, with every save (owner only).
     Delete { realm: String },
 }

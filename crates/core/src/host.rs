@@ -200,7 +200,7 @@ pub async fn publish(
     launcher: &Launcher,
     realm: &Realm,
     me: &Me,
-    server_id: &str,
+    server_id: &crate::ids::ServerId,
     reporter: &Reporter,
 ) -> Result<Manifest> {
     let lock = match hostlock::take(&realm.store, me, Timing::default()).await? {
@@ -506,7 +506,7 @@ impl Session {
             .context("the server folder has no name")?
             .to_string_lossy()
             .to_string();
-        let config = instance::load(&self.launcher, &id)?;
+        let config = instance::load(&self.launcher, &crate::ids::ServerId::parse(&id)?)?;
         if !config.eula_accepted(&self.launcher) {
             bail!("accept the Minecraft EULA to host");
         }

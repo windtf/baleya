@@ -12,6 +12,7 @@
 //! do not. A client-only mod would otherwise crash the server at start.
 
 use crate::http::Hash;
+use crate::ids::Digest;
 use crate::instance::{self, ManualDownload, ModMeta, ModpackLink, NewServer, ServerConfig};
 use crate::loader::{self, LaunchTarget, Loader};
 use crate::progress::{self, Reporter};
@@ -51,7 +52,7 @@ pub struct PlanFile {
     pub urls: Vec<String>,
     pub hash: Option<Hash>,
     /// Used to look the file up on Modrinth.
-    pub sha1: Option<String>,
+    pub sha1: Option<Digest>,
     pub server: ServerSide,
     /// What the source told us about the mod, if anything.
     pub meta: Option<ModMeta>,
@@ -260,11 +261,11 @@ async fn plan(
 /// Modrinth, which does allow it: a file with the same sha1 is the same file.
 /// Moves every such file from the hand-download list to the download list.
 async fn fetch_manual_from_modrinth(launcher: &Launcher, plan: &mut PackPlan) {
-    let hashes: Vec<String> = plan.manual.iter().filter_map(|m| m.sha1.clone()).collect();
+    let hashes: Vec<Digest> = plan.manual.iter().filter_map(|m| m.sha1.clone()).collect();
     if hashes.is_empty() {
         return;
     }
-    let found = match modrinth::files_by_sha1(launcher, hashes).await {
+    let found = match modrinth::files_by_sha1(launcher, &hashes).await {
         Ok(found) => found,
         Err(error) => {
             tracing::warn!("could not look for hand downloads on Modrinth: {error:#}");
@@ -362,7 +363,7 @@ fn is_launch_file(path: &str) -> bool {
 /// Drops files of unknown server support that Modrinth says are client-only.
 /// If Modrinth cannot be reached, keeps every file.
 async fn drop_client_only(launcher: &Launcher, files: Vec<PlanFile>) -> Vec<PlanFile> {
-    let hashes: Vec<String> = files
+    let hashes: Vec<Digest> = files
         .iter()
         .filter(|f| f.server == ServerSide::Unknown)
         .filter_map(|f| f.sha1.clone())
@@ -370,7 +371,7 @@ async fn drop_client_only(launcher: &Launcher, files: Vec<PlanFile>) -> Vec<Plan
     if hashes.is_empty() {
         return files;
     }
-    let client_only = match client_only_hashes(launcher, hashes).await {
+    let client_only = match client_only_hashes(launcher, &hashes).await {
         Ok(set) => set,
         Err(error) => {
             tracing::warn!("could not check which modpack files are client-only: {error:#}");
@@ -391,11 +392,8 @@ async fn drop_client_only(launcher: &Launcher, files: Vec<PlanFile>) -> Vec<Plan
 
 /// Returns the sha1 hashes, out of `hashes`, of files whose Modrinth project
 /// does not run on a server.
-async fn client_only_hashes(launcher: &Launcher, hashes: Vec<String>) -> Result<HashSet<String>> {
-    let versions = launcher
-        .modrinth()
-        .version_get_from_multiple_hashes(hashes)
-        .await?;
+async fn client_only_hashes(launcher: &Launcher, hashes: &[Digest]) -> Result<HashSet<Digest>> {
+    let versions = modrinth::versions_by_sha1(launcher, hashes).await?;
     let mut ids: Vec<&str> = versions.values().map(|v| v.project_id.as_str()).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -552,11 +550,12 @@ impl PackFile {
 
     fn into_plan_file(self) -> PlanFile {
         let server = self.server_side();
-        let sha1 = self.hashes.get("sha1").cloned();
+        let sha1 = self.hashes.get("sha1").and_then(|h| Digest::parse(h));
         let hash = self
             .hashes
             .get("sha512")
-            .map(|h| Hash::Sha512(h.clone()))
+            .and_then(|h| Digest::parse(h))
+            .map(Hash::Sha512)
             .or_else(|| sha1.clone().map(Hash::Sha1));
         PlanFile {
             path: self.path,
@@ -659,7 +658,7 @@ async fn modrinth_plan(
         .download(
             file.url.as_str(),
             &dest,
-            Some(&Hash::Sha1(file.hashes.sha1.clone())),
+            Some(&Hash::Sha1(Digest::new(&file.hashes.sha1))),
             &|d, t| progress::fraction(reporter, &message, d, t.unwrap_or(file.size as u64)),
         )
         .await?;

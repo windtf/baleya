@@ -6,6 +6,7 @@
 
 use crate::prefs::Prefs;
 use crate::runtime;
+use baleya_core::ids::ServerId;
 use baleya_core::instance::{self, NewServer, ServerConfig};
 use baleya_core::join::{self, JoinTarget};
 use baleya_core::modpack::{self, ModpackInstall};
@@ -31,11 +32,11 @@ const CONSOLE_LIMIT: usize = 5_000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Page {
     Servers,
-    Server(String),
+    Server(ServerId),
     /// Browse modpacks to create a server from.
     DiscoverModpacks,
     /// Browse mods to add to this server.
-    DiscoverMods(String),
+    DiscoverMods(ServerId),
     /// How to use Baleya.
     Guide,
 }
@@ -160,7 +161,7 @@ pub struct AppState {
     launcher: Launcher,
     pub page: Page,
     pub servers: Vec<ServerConfig>,
-    pub sessions: HashMap<String, Session>,
+    pub sessions: HashMap<ServerId, Session>,
     pub jobs: Vec<Job>,
     next_job: u64,
     /// The last error a user action produced, shown as a notification.
@@ -168,7 +169,7 @@ pub struct AppState {
     pub prefs: Prefs,
     /// A server page to open on its Mods tab: set after creating a modded
     /// server, which starts with no mods.
-    pub open_mods_for: Option<String>,
+    pub open_mods_for: Option<ServerId>,
     /// The user asked to quit while servers ran. Baleya stops them and quits
     /// once all have exited.
     pub quitting: bool,
@@ -187,7 +188,7 @@ pub struct AppState {
     /// The realm `localhost:35565` leads to.
     pub playing: Option<String>,
     /// Servers being uploaded as realms.
-    pub uploading: std::collections::HashSet<String>,
+    pub uploading: std::collections::HashSet<ServerId>,
     /// A newer Baleya, if one was found.
     pub update: UpdateState,
 }
@@ -255,7 +256,7 @@ impl AppState {
     }
 
     /// Opens a tunnel to the running server `id`, on `port`.
-    pub fn open_tunnel(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn open_tunnel(&mut self, id: &ServerId, cx: &mut Context<Self>) {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
@@ -275,7 +276,7 @@ impl AppState {
             })
             .await
         });
-        let id = id.to_string();
+        let id = id.clone();
         cx.spawn(async move |this, cx| {
             let result = opened.await;
             let keep = this.update(cx, |this, cx| {
@@ -350,11 +351,11 @@ impl AppState {
         &self.launcher
     }
 
-    pub fn server(&self, id: &str) -> Option<&ServerConfig> {
-        self.servers.iter().find(|s| s.id == id)
+    pub fn server(&self, id: &ServerId) -> Option<&ServerConfig> {
+        self.servers.iter().find(|s| s.id == *id)
     }
 
-    pub fn status(&self, id: &str) -> RunStatus {
+    pub fn status(&self, id: &ServerId) -> RunStatus {
         self.sessions
             .get(id)
             .map_or(RunStatus::Stopped, |s| s.status)
@@ -535,7 +536,7 @@ impl AppState {
 
     pub fn install_mod(
         &mut self,
-        server_id: &str,
+        server_id: &ServerId,
         source: Source,
         project_id: String,
         title: String,
@@ -574,7 +575,7 @@ impl AppState {
     // Running servers
     // -----------------------------------------------------------------------
 
-    pub fn start_server(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn start_server(&mut self, id: &ServerId, cx: &mut Context<Self>) {
         if self.status(id).is_live() {
             return;
         }
@@ -600,7 +601,7 @@ impl AppState {
         {
             self.notify_error(format!("Could not save eula.txt: {error}"));
         }
-        let id = id.to_string();
+        let id = id.clone();
         let session = self.sessions.entry(id.clone()).or_insert_with(Session::new);
         session.status = RunStatus::Starting;
         session.players.clear();
@@ -706,7 +707,7 @@ impl AppState {
         .detach();
     }
 
-    pub fn stop_server(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn stop_server(&mut self, id: &ServerId, cx: &mut Context<Self>) {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
@@ -726,7 +727,7 @@ impl AppState {
         runtime::spawn(async move { handle.stop().await });
     }
 
-    pub fn kill_server(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn kill_server(&mut self, id: &ServerId, cx: &mut Context<Self>) {
         if let Some(hosting) = self.sessions.get(id).and_then(|s| s.hosting.clone()) {
             hosting.stop();
         }
@@ -736,7 +737,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn send_command(&mut self, id: &str, command: String, cx: &mut Context<Self>) {
+    pub fn send_command(&mut self, id: &ServerId, command: String, cx: &mut Context<Self>) {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
@@ -754,7 +755,8 @@ impl AppState {
         runtime::spawn(async move { handle.send(&command).await });
     }
 
-    /// Servers whose process is running (starting, running or stopping).
+    /// Names of servers whose process is running (starting, running or
+    /// stopping).
     pub fn live_servers(&self) -> Vec<(String, RunStatus)> {
         self.servers
             .iter()
@@ -768,7 +770,7 @@ impl AppState {
     /// Starts quitting: stops every running server. Returns true when none
     /// runs, so Baleya can quit now; otherwise it quits once they have exited.
     pub fn begin_quit(&mut self, cx: &mut Context<Self>) -> bool {
-        let live: Vec<String> = self
+        let live: Vec<ServerId> = self
             .sessions
             .iter()
             .filter(|(_, s)| s.status.is_live())
@@ -858,7 +860,7 @@ impl AppState {
         });
     }
 
-    pub fn delete_server(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn delete_server(&mut self, id: &ServerId, cx: &mut Context<Self>) {
         if self.status(id).is_live() {
             self.notify_error("Stop the server before deleting it");
             cx.notify();

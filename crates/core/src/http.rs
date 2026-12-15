@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
-use sha1::Digest;
+use sha1::Digest as _;
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -8,26 +8,48 @@ use tokio::io::AsyncWriteExt;
 pub const APP_NAME: &str = "baleya";
 pub const APP_CONTACT: &str = "github.com/windtf/baleya";
 
+pub use crate::ids::Digest;
+
+/// A way of hashing a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Algorithm {
+    Md5,
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+impl Algorithm {
+    fn hasher(self) -> Hasher {
+        match self {
+            Algorithm::Md5 => Hasher::Md5(md5::Md5::new()),
+            Algorithm::Sha1 => Hasher::Sha1(sha1::Sha1::new()),
+            Algorithm::Sha256 => Hasher::Sha256(sha2::Sha256::new()),
+            Algorithm::Sha512 => Hasher::Sha512(sha2::Sha512::new()),
+        }
+    }
+}
+
 /// An expected file hash, used to verify downloads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hash {
-    Md5(String),
-    Sha1(String),
-    Sha256(String),
-    Sha512(String),
+    Md5(Digest),
+    Sha1(Digest),
+    Sha256(Digest),
+    Sha512(Digest),
 }
 
 impl Hash {
-    fn hasher(&self) -> Hasher {
+    fn algorithm(&self) -> Algorithm {
         match self {
-            Hash::Md5(_) => Hasher::Md5(md5::Md5::new()),
-            Hash::Sha1(_) => Hasher::Sha1(sha1::Sha1::new()),
-            Hash::Sha256(_) => Hasher::Sha256(sha2::Sha256::new()),
-            Hash::Sha512(_) => Hasher::Sha512(sha2::Sha512::new()),
+            Hash::Md5(_) => Algorithm::Md5,
+            Hash::Sha1(_) => Algorithm::Sha1,
+            Hash::Sha256(_) => Algorithm::Sha256,
+            Hash::Sha512(_) => Algorithm::Sha512,
         }
     }
 
-    fn expected(&self) -> &str {
+    fn expected(&self) -> &Digest {
         match self {
             Hash::Md5(h) | Hash::Sha1(h) | Hash::Sha256(h) | Hash::Sha512(h) => h,
         }
@@ -51,21 +73,21 @@ impl Hasher {
         }
     }
 
-    fn finish(self) -> String {
+    fn finish(self) -> Digest {
         match self {
-            Hasher::Md5(h) => hex::encode(h.finalize()),
-            Hasher::Sha1(h) => hex::encode(h.finalize()),
-            Hasher::Sha256(h) => hex::encode(h.finalize()),
-            Hasher::Sha512(h) => hex::encode(h.finalize()),
+            Hasher::Md5(h) => Digest::of_bytes(&h.finalize()),
+            Hasher::Sha1(h) => Digest::of_bytes(&h.finalize()),
+            Hasher::Sha256(h) => Digest::of_bytes(&h.finalize()),
+            Hasher::Sha512(h) => Digest::of_bytes(&h.finalize()),
         }
     }
 }
 
 /// Hashes a file on disk. Runs on a blocking thread.
-pub async fn hash_file(path: &Path, kind: &Hash) -> Result<String> {
+pub async fn hash_file(path: &Path, algorithm: Algorithm) -> Result<Digest> {
     let path = path.to_path_buf();
-    let mut hasher = kind.hasher();
-    tokio::task::spawn_blocking(move || -> Result<String> {
+    let mut hasher = algorithm.hasher();
+    tokio::task::spawn_blocking(move || -> Result<Digest> {
         use std::io::Read;
         let mut file = std::fs::File::open(&path)?;
         let mut buf = vec![0u8; 256 * 1024];
@@ -83,8 +105,8 @@ pub async fn hash_file(path: &Path, kind: &Hash) -> Result<String> {
 
 /// True when `path` exists and matches `hash`.
 pub async fn file_matches(path: &Path, hash: &Hash) -> bool {
-    match hash_file(path, hash).await {
-        Ok(actual) => actual.eq_ignore_ascii_case(hash.expected()),
+    match hash_file(path, hash.algorithm()).await {
+        Ok(actual) => &actual == hash.expected(),
         Err(_) => false,
     }
 }
@@ -187,7 +209,7 @@ impl Http {
         let total = response.content_length();
         let part = part_path(dest);
         let mut file = tokio::fs::File::create(&part).await?;
-        let mut hasher = hash.map(Hash::hasher);
+        let mut hasher = hash.map(|h| h.algorithm().hasher());
         let mut done = 0u64;
         while let Some(chunk) = response.chunk().await? {
             file.write_all(&chunk).await?;
@@ -201,7 +223,7 @@ impl Http {
         drop(file);
         if let (Some(hash), Some(hasher)) = (hash, hasher) {
             let actual = hasher.finish();
-            if !actual.eq_ignore_ascii_case(hash.expected()) {
+            if &actual != hash.expected() {
                 let _ = tokio::fs::remove_file(&part).await;
                 bail!(
                     "{url} failed its hash check (expected {}, got {actual})",

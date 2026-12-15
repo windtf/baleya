@@ -4,6 +4,7 @@ use crate::pages::{MEMORY_CHOICES_MB, memory_index, memory_labels};
 use crate::state::{AppState, Page, RunStatus};
 use crate::{format, runtime, widgets};
 use baleya_core::eula::{self, EULA_URL};
+use baleya_core::ids::ServerId;
 use baleya_core::mods::{self, ModEntry};
 use baleya_core::properties::{COMMON_KEYS, ServerProperties};
 use baleya_core::stats::{Sampler, Usage};
@@ -41,7 +42,7 @@ enum TabKind {
 
 pub struct ServerPage {
     state: Entity<AppState>,
-    id: String,
+    id: ServerId,
     tab: TabKind,
     // Console
     command: Entity<InputState>,
@@ -73,7 +74,7 @@ pub struct ServerPage {
 impl ServerPage {
     pub fn new(
         state: Entity<AppState>,
-        id: String,
+        id: ServerId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {

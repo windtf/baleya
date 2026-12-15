@@ -137,7 +137,7 @@ pub async fn download_server_jar(
         .download(
             &server.url,
             dest,
-            Some(&Hash::Sha1(server.sha1.clone())),
+            Some(&Hash::Sha1(crate::ids::Digest::new(&server.sha1))),
             &|done, total| {
                 progress::fraction(reporter, &message, done, total.unwrap_or(server.size));
             },

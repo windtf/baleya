@@ -30,14 +30,14 @@
 
 use crate::Launcher;
 use crate::hostlock::{Beat, HostLock};
-use crate::ids::{Generation, ManifestId};
+use crate::ids::{Digest, Generation, ManifestId};
 use crate::progress::{self, Reporter};
 use crate::region;
 use crate::store::SharedStore;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use sha1::Digest;
+use sha1::Digest as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -546,12 +546,16 @@ pub async fn upload(
     // Jars Modrinth hosts are linked, not uploaded.
     let mut links: HashMap<String, String> = HashMap::new();
     if let Some(launcher) = launcher {
-        let sha1s: Vec<String> = new.values().filter_map(|(_, s)| s.clone()).collect();
+        let sha1s: Vec<Digest> = new
+            .values()
+            .filter_map(|(_, s)| s.as_deref().map(Digest::new))
+            .collect();
         if !sha1s.is_empty() {
-            match crate::modrinth::files_by_sha1(launcher, sha1s).await {
+            match crate::modrinth::files_by_sha1(launcher, &sha1s).await {
                 Ok(found) => {
                     for (sha256, (_, sha1)) in &new {
-                        if let Some(file) = sha1.as_ref().and_then(|s| found.get(s)) {
+                        let file = sha1.as_deref().and_then(|s| found.get(&Digest::new(s)));
+                        if let Some(file) = file {
                             links.insert(sha256.clone(), file.url.clone());
                         }
                     }
@@ -918,7 +922,7 @@ async fn fetch(
         tokio::fs::create_dir_all(parent).await?;
     }
     if let (Some(url), Some(http)) = (&file.url, http) {
-        let hash = crate::http::Hash::Sha256(file.sha256.clone());
+        let hash = crate::http::Hash::Sha256(crate::ids::Digest::new(&file.sha256));
         match http.download(url, target, Some(&hash), &|_, _| {}).await {
             Ok(()) => return Ok(None),
             Err(error) => {

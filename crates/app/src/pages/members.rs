@@ -105,7 +105,7 @@ impl MembersForm {
             return;
         }
         self.run(cx, move |drive, realm| {
-            Box::pin(async move { realm::invite(&drive, &realm, &email).await })
+            Box::pin(async move { realm::invite(&drive, &realm, &email.parse()?).await })
         });
     }
 }
@@ -133,7 +133,7 @@ impl Render for MembersForm {
                             .items_center()
                             .gap_2()
                             .text_sm()
-                            .child(div().truncate().child(member.email.clone()))
+                            .child(div().truncate().child(member.email.to_string()))
                             .child(
                                 Button::new(SharedString::from(format!("remove-{email}")))
                                     .ghost()

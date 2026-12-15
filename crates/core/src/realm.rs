@@ -12,6 +12,7 @@
 //! by `.baleya/realm.json`.
 
 use crate::Launcher;
+use crate::ids::Email;
 use crate::onedrive::{Drive, ItemRef, Permission};
 use crate::snapshot::LOCAL_DIR;
 use crate::store::{OneDriveStore, SharedStore};
@@ -290,7 +291,7 @@ pub fn linked_realm(dir: &std::path::Path) -> Option<(String, String)> {
 }
 
 /// Marks the server folder `id` as the realm's copy on this computer.
-pub fn link(launcher: &Launcher, id: &str, realm: &Realm) -> Result<PathBuf> {
+pub fn link(launcher: &Launcher, id: &crate::ids::ServerId, realm: &Realm) -> Result<PathBuf> {
     let dir = launcher.dirs().servers().join(id);
     if let Some(existing) = local_dir(launcher, realm)
         && existing != dir
@@ -321,7 +322,7 @@ pub fn local_dir_or_new(launcher: &Launcher, realm: &Realm) -> Result<PathBuf> {
 /// Someone the owner invited.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Member {
-    pub email: String,
+    pub email: Email,
     /// The sharing permissions Baleya made for them. OneDrive does not
     /// always say who a permission is for, so Baleya keeps their IDs.
     pub permissions: Vec<String>,
@@ -380,12 +381,8 @@ pub async fn members(drive: &Drive, realm: &Realm) -> Result<Members> {
 }
 
 /// Invites a friend by email to one of your realms.
-pub async fn invite(drive: &Drive, realm: &Realm, email: &str) -> Result<()> {
+pub async fn invite(drive: &Drive, realm: &Realm, email: &Email) -> Result<()> {
     let at = owned_at(realm)?;
-    let email = email.trim();
-    if !email.contains('@') {
-        bail!("{email} is not an email address");
-    }
     let (app_at, path, mut file) = member_file(drive, at).await?;
     let message = format!(
         "Join my Minecraft realm \"{}\" in Baleya. Sign in to Baleya with this \
@@ -402,21 +399,17 @@ pub async fn invite(drive: &Drive, realm: &Realm, email: &str) -> Result<()> {
         .into_iter()
         .map(|p| p.id)
         .collect();
-    let made = drive.invite(at, email, &message).await?;
+    let made = drive.invite(at, email.as_str(), &message).await?;
     let mut ids: Vec<String> = made.into_iter().map(|p| p.id).collect();
     for permission in drive.permissions(at).await? {
         if !before.contains(&permission.id) && !ids.contains(&permission.id) {
             ids.push(permission.id);
         }
     }
-    match file
-        .members
-        .iter_mut()
-        .find(|m| m.email.eq_ignore_ascii_case(email))
-    {
+    match file.members.iter_mut().find(|m| &m.email == email) {
         Some(member) => member.permissions.extend(ids),
         None => file.members.push(Member {
-            email: email.to_string(),
+            email: email.clone(),
             permissions: ids,
         }),
     }
@@ -427,14 +420,10 @@ pub async fn invite(drive: &Drive, realm: &Realm, email: &str) -> Result<()> {
 }
 
 /// Takes a member out of one of your realms.
-pub async fn remove_member(drive: &Drive, realm: &Realm, email: &str) -> Result<()> {
+pub async fn remove_member(drive: &Drive, realm: &Realm, email: &Email) -> Result<()> {
     let at = owned_at(realm)?;
     let (app_at, path, mut file) = member_file(drive, at).await?;
-    let Some(index) = file
-        .members
-        .iter()
-        .position(|m| m.email.eq_ignore_ascii_case(email))
-    else {
+    let Some(index) = file.members.iter().position(|m| &m.email == email) else {
         bail!("{email} is not a member");
     };
     for id in &file.members[index].permissions {

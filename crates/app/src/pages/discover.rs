@@ -5,6 +5,7 @@ use crate::pages::{MEMORY_CHOICES_MB, memory_index, memory_labels};
 use crate::state::{AppState, Page};
 use crate::{format, runtime, widgets};
 use baleya_core::curseforge::NO_KEY;
+use baleya_core::ids::ServerId;
 use baleya_core::modpack::{ModpackInstall, ModpackSource};
 use baleya_core::source::{
     self, PackVersion, ProjectHit, ProjectKind, SearchQuery, SortBy, Source,
@@ -35,7 +36,7 @@ const SORTS: [(SortBy, &str); 3] = [
 pub struct DiscoverPage {
     state: Entity<AppState>,
     /// The server mods are added to; `None` browses modpacks.
-    target: Option<String>,
+    target: Option<ServerId>,
     query: Entity<InputState>,
     source: Source,
     sort: SortBy,
@@ -51,7 +52,7 @@ pub struct DiscoverPage {
 impl DiscoverPage {
     pub fn new(
         state: Entity<AppState>,
-        target: Option<String>,
+        target: Option<ServerId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -96,7 +97,7 @@ impl DiscoverPage {
         this
     }
 
-    pub fn target(&self) -> Option<&String> {
+    pub fn target(&self) -> Option<&ServerId> {
         self.target.as_ref()
     }
 

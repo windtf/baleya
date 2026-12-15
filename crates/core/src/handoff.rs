@@ -6,9 +6,10 @@
 //! counts if it has the expected name, or, when the pack gave its sha1, the
 //! same contents under any name (browsers add " (1)" and the like).
 
+use crate::ids::Digest;
 use crate::instance::ManualDownload;
 use anyhow::{Context, Result};
-use sha1::{Digest, Sha1};
+use sha1::{Digest as _, Sha1};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -86,9 +87,8 @@ fn list_files(dir: &Path) -> Vec<Candidate> {
 }
 
 fn find(item: &ManualDownload, files: &[Candidate]) -> Option<PathBuf> {
-    let expected = item.sha1.as_deref().map(str::to_ascii_lowercase);
-    let matches = |file: &Candidate| match &expected {
-        Some(expected) => sha1_of(file).as_deref() == Some(expected.as_str()),
+    let matches = |file: &Candidate| match &item.sha1 {
+        Some(expected) => sha1_of(file).as_ref() == Some(expected),
         None => true,
     };
     if let Some(file) = files.iter().find(|f| f.name == item.file_name) {
@@ -101,7 +101,7 @@ fn find(item: &ManualDownload, files: &[Candidate]) -> Option<PathBuf> {
         );
     }
     // The same contents under another name.
-    expected.as_ref()?;
+    item.sha1.as_ref()?;
     let extension = Path::new(&item.file_name).extension();
     let now = SystemTime::now();
     files
@@ -115,10 +115,10 @@ fn find(item: &ManualDownload, files: &[Candidate]) -> Option<PathBuf> {
 
 /// Hashes are kept by path, size and time, so a file is only read once.
 type HashKey = (PathBuf, u64, SystemTime);
-static HASHES: LazyLock<Mutex<HashMap<HashKey, String>>> =
+static HASHES: LazyLock<Mutex<HashMap<HashKey, Digest>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn sha1_of(file: &Candidate) -> Option<String> {
+fn sha1_of(file: &Candidate) -> Option<Digest> {
     let key = (file.path.clone(), file.len, file.modified);
     if let Some(hash) = HASHES.lock().ok()?.get(&key) {
         return Some(hash.clone());
@@ -133,7 +133,7 @@ fn sha1_of(file: &Candidate) -> Option<String> {
         }
         hasher.update(&buf[..n]);
     }
-    let hash = hex::encode(hasher.finalize());
+    let hash = Digest::of_bytes(&hasher.finalize());
     HASHES.lock().ok()?.insert(key, hash.clone());
     Some(hash)
 }

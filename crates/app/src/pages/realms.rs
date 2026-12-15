@@ -179,7 +179,7 @@ fn realm_card(
                 .into_any_element()
         }
         RealmStatus::You | RealmStatus::YouStarting => {
-            let (state, id) = (state.clone(), view.local.clone().unwrap_or_default());
+            let (state, id) = (state.clone(), view.local.clone());
             Button::new(button_id("stop"))
                 .small()
                 .outline()
@@ -193,7 +193,11 @@ fn realm_card(
                     run_status,
                     RunStatus::Stopping | RunStatus::Saving
                 ))
-                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.stop_server(&id, cx)))
+                .on_click(move |_, _, cx| {
+                    if let Some(id) = &id {
+                        state.update(cx, |s, cx| s.stop_server(id, cx));
+                    }
+                })
                 .into_any_element()
         }
         RealmStatus::Hosted(_) | RealmStatus::Starting(_) => {

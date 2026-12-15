@@ -1,6 +1,7 @@
 //! Servers on disk. Each server is one folder under `<root>/servers/` holding
 //! the server files and a `baleya.json` describing it.
 
+use crate::ids::ServerId;
 use crate::loader::{self, InstallRequest, LaunchTarget, Loader};
 use crate::progress::{self, Reporter};
 use crate::source::Source;
@@ -17,7 +18,7 @@ pub const DEFAULT_MEMORY_MB: u32 = 4096;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerConfig {
     /// The folder name. Stable; used to refer to the server.
-    pub id: String,
+    pub id: ServerId,
     pub name: String,
     pub game_version: String,
     pub loader: Loader,
@@ -82,7 +83,7 @@ pub struct ManualDownload {
     pub path: crate::util::RelPath,
     /// Used to find the same file elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sha1: Option<String>,
+    pub sha1: Option<crate::ids::Digest>,
 }
 
 impl ManualDownload {
@@ -97,7 +98,7 @@ impl ManualDownload {
 
 impl ServerConfig {
     pub fn dir(&self, launcher: &Launcher) -> PathBuf {
-        launcher.dirs().servers().join(&self.id)
+        launcher.dirs().servers().join(self.id.as_str())
     }
 
     pub fn mods_dir(&self, launcher: &Launcher) -> PathBuf {
@@ -141,7 +142,10 @@ pub fn list(launcher: &Launcher) -> Result<Vec<ServerConfig>> {
         match serde_json::from_slice::<ServerConfig>(&bytes) {
             Ok(mut config) => {
                 // The folder name wins if the two disagree (folder renamed by hand).
-                config.id = entry.file_name().to_string_lossy().to_string();
+                let Some(id) = ServerId::new(&entry.file_name().to_string_lossy()) else {
+                    continue;
+                };
+                config.id = id;
                 servers.push(config);
             }
             Err(error) => tracing::warn!("skipping {}: {error}", path.display()),
@@ -151,17 +155,21 @@ pub fn list(launcher: &Launcher) -> Result<Vec<ServerConfig>> {
     Ok(servers)
 }
 
-pub fn load(launcher: &Launcher, id: &str) -> Result<ServerConfig> {
-    let path = launcher.dirs().servers().join(id).join(CONFIG_FILE);
+pub fn load(launcher: &Launcher, id: &ServerId) -> Result<ServerConfig> {
+    let path = launcher
+        .dirs()
+        .servers()
+        .join(id.as_str())
+        .join(CONFIG_FILE);
     let bytes = std::fs::read(&path).with_context(|| format!("no server named {id}"))?;
     let mut config: ServerConfig = serde_json::from_slice(&bytes)?;
-    config.id = id.to_string();
+    config.id = id.clone();
     Ok(config)
 }
 
 /// Deletes a server folder and everything in it, worlds included.
-pub fn delete(launcher: &Launcher, id: &str) -> Result<()> {
-    let dir = launcher.dirs().servers().join(id);
+pub fn delete(launcher: &Launcher, id: &ServerId) -> Result<()> {
+    let dir = launcher.dirs().servers().join(id.as_str());
     if !dir.join(CONFIG_FILE).is_file() {
         bail!("{} is not a Baleya server folder", dir.display());
     }
@@ -170,7 +178,7 @@ pub fn delete(launcher: &Launcher, id: &str) -> Result<()> {
 }
 
 /// Picks a free folder name based on `name` and creates the folder.
-pub(crate) fn allocate(launcher: &Launcher, name: &str) -> Result<(String, PathBuf)> {
+pub(crate) fn allocate(launcher: &Launcher, name: &str) -> Result<(ServerId, PathBuf)> {
     let base = slugify(name);
     for n in 1.. {
         let id = if n == 1 {
@@ -178,7 +186,8 @@ pub(crate) fn allocate(launcher: &Launcher, name: &str) -> Result<(String, PathB
         } else {
             format!("{base}-{n}")
         };
-        let dir = launcher.dirs().servers().join(&id);
+        let id = ServerId::parse(&id)?;
+        let dir = launcher.dirs().servers().join(id.as_str());
         if !dir.exists() {
             std::fs::create_dir_all(&dir)?;
             return Ok((id, dir));
@@ -215,12 +224,12 @@ pub async fn create(
 /// then not installed, and the server starts that way.
 pub(crate) async fn install_base(
     launcher: &Launcher,
-    id: &str,
+    id: &ServerId,
     new: &NewServer,
     bundled: Option<LaunchTarget>,
     reporter: &Reporter,
 ) -> Result<ServerConfig> {
-    let dir = launcher.dirs().servers().join(id);
+    let dir = launcher.dirs().servers().join(id.as_str());
     progress::step(
         reporter,
         format!("Looking up Minecraft {}", new.game_version),
@@ -269,7 +278,7 @@ pub(crate) async fn install_base(
     }
 
     Ok(ServerConfig {
-        id: id.to_string(),
+        id: id.clone(),
         name: new.name.clone(),
         game_version: new.game_version.clone(),
         loader: new.loader,

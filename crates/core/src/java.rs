@@ -78,7 +78,11 @@ pub async fn ensure(launcher: &Launcher, major: u32, reporter: &Reporter) -> Res
 
     let archive = launcher.dirs().cache().join(&package.name);
     let message = format!("Downloading Java {major}");
-    let hash = package.checksum.clone().map(Hash::Sha256);
+    let hash = package
+        .checksum
+        .as_deref()
+        .and_then(crate::ids::Digest::parse)
+        .map(Hash::Sha256);
     launcher
         .http()
         .download(&package.link, &archive, hash.as_ref(), &|done, total| {

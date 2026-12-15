@@ -4,6 +4,7 @@ use super::*;
 use baleya_core::account::{Account, Profile};
 use baleya_core::host::{self, HostEvent, HostOptions, Hosting, Start};
 use baleya_core::hostlock::{self, Holder, HostState, Me, Timing};
+use baleya_core::ids::ServerId;
 use baleya_core::join::Destination;
 use baleya_core::onedrive::Drive;
 use baleya_core::realm::{self, Realm};
@@ -31,7 +32,7 @@ pub struct RealmView {
     /// `None` until checked.
     pub holder: Option<Holder>,
     /// The server folder on this computer, if it has one.
-    pub local: Option<String>,
+    pub local: Option<ServerId>,
 }
 
 impl RealmView {
@@ -226,8 +227,10 @@ impl AppState {
                 .into_iter()
                 .zip(holders)
                 .map(|(realm, holder)| {
-                    let local = realm::local_dir(&launcher, &realm)
-                        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()));
+                    let local = realm::local_dir(&launcher, &realm).and_then(|d| {
+                        d.file_name()
+                            .and_then(|n| ServerId::new(&n.to_string_lossy()))
+                    });
                     RealmView {
                         realm,
                         holder,
@@ -260,14 +263,14 @@ impl AppState {
     }
 
     /// The realm a server folder belongs to.
-    pub fn realm_of_server(&self, server_id: &str) -> Option<&RealmView> {
+    pub fn realm_of_server(&self, server_id: &ServerId) -> Option<&RealmView> {
         let dir = self.launcher.dirs().servers().join(server_id);
         let (key, _) = realm::linked_realm(&dir)?;
         self.realm(&key)
     }
 
     /// Whether a server folder belongs to a realm (known or not).
-    pub fn is_realm_server(&self, server_id: &str) -> bool {
+    pub fn is_realm_server(&self, server_id: &ServerId) -> bool {
         realm::linked_realm(&self.launcher.dirs().servers().join(server_id)).is_some()
     }
 
@@ -390,11 +393,13 @@ impl AppState {
         mut events: tokio::sync::mpsc::UnboundedReceiver<HostEvent>,
         cx: &mut Context<Self>,
     ) {
-        let id = hosting
+        let Some(id) = hosting
             .dir()
             .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+            .and_then(|n| ServerId::new(&n.to_string_lossy()))
+        else {
+            return;
+        };
         if let Some(view) = self.realms.iter_mut().find(|r| r.realm.key == key) {
             view.local = Some(id.clone());
         }
@@ -429,7 +434,13 @@ impl AppState {
         .detach();
     }
 
-    fn on_host_event(&mut self, id: &str, key: &str, event: HostEvent, cx: &mut Context<Self>) {
+    fn on_host_event(
+        &mut self,
+        id: &ServerId,
+        key: &str,
+        event: HostEvent,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
@@ -541,7 +552,7 @@ impl AppState {
     }
 
     /// Makes a realm from a server on this computer and uploads it.
-    pub fn upload_as_realm(&mut self, server_id: &str, cx: &mut Context<Self>) {
+    pub fn upload_as_realm(&mut self, server_id: &ServerId, cx: &mut Context<Self>) {
         let (Some(drive), Some(config)) = (self.drive.clone(), self.server(server_id).cloned())
         else {
             return;
@@ -557,7 +568,7 @@ impl AppState {
         if self.uploading.contains(server_id) {
             return;
         }
-        self.uploading.insert(server_id.to_string());
+        self.uploading.insert(server_id.clone());
         // A free name among your realms.
         let taken: Vec<String> = self
             .realms
@@ -572,7 +583,7 @@ impl AppState {
             n += 1;
         }
         let launcher = self.launcher.clone();
-        let id = server_id.to_string();
+        let id = server_id.clone();
         self.start_job(
             format!("Uploading {name}"),
             None,
@@ -585,7 +596,7 @@ impl AppState {
                 }
                 Ok((name, id))
             },
-            |this, (name, id): (String, String), cx| {
+            |this, (name, id): (String, ServerId), cx| {
                 this.uploading.remove(&id);
                 this.notify_info(format!("{name} is a realm now"));
                 this.refresh_realms(cx);
@@ -601,7 +612,7 @@ impl AppState {
         }
         self.prefs.migrated = true;
         self.save_prefs();
-        let unlinked: Vec<String> = self
+        let unlinked: Vec<ServerId> = self
             .servers
             .iter()
             .filter(|s| !self.is_realm_server(&s.id))

@@ -100,3 +100,146 @@ impl ManifestId {
         })
     }
 }
+
+/// A file's hash as hex text. Sources spell hashes in upper or lower case;
+/// a `Digest` is always lower case, so two digests of the same bytes are
+/// equal.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct Digest(String);
+
+impl Digest {
+    pub fn new(hex: &str) -> Self {
+        Self(hex.trim().to_ascii_lowercase())
+    }
+
+    /// `None` for an empty string, which some sources send for "unknown".
+    pub fn parse(hex: &str) -> Option<Self> {
+        let digest = Self::new(hex);
+        (!digest.0.is_empty()).then_some(digest)
+    }
+
+    pub fn of_bytes(bytes: &[u8]) -> Self {
+        Self(hex::encode(bytes))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for Digest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::new(&String::deserialize(deserializer)?))
+    }
+}
+
+impl fmt::Display for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// An email address, as typed to invite someone. It has a name, an `@` and
+/// a domain, and is kept in lower case: Microsoft accounts ignore case, so
+/// `May@Example.com` and `may@example.com` are one person.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct Email(String);
+
+impl Email {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for Email {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        let text = text.trim();
+        match text.split_once('@') {
+            Some((name, domain))
+                if !name.is_empty() && domain.contains('.') && !domain.contains('@') =>
+            {
+                Ok(Self(text.to_lowercase()))
+            }
+            _ => anyhow::bail!("{text} is not an email address"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Email {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl fmt::Display for Email {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A server's folder name under `servers/`, and how Baleya refers to the
+/// server. It is one plain folder name: no separators, no `..`, no drive
+/// letter, so joining it onto the servers folder stays inside.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct ServerId(String);
+
+impl ServerId {
+    pub fn new(name: &str) -> Option<Self> {
+        let plain = !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains(['/', '\\', ':'])
+            && name.trim() == name;
+        plain.then(|| Self(name.to_string()))
+    }
+
+    pub fn parse(name: &str) -> anyhow::Result<Self> {
+        Self::new(name).ok_or_else(|| anyhow::anyhow!("{name} is not a server folder name"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for ServerId {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for ServerId {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> anyhow::Result<Self> {
+        Self::parse(name)
+    }
+}
+
+/// Safe to join onto a folder: a `ServerId` is one plain folder name.
+impl AsRef<std::path::Path> for ServerId {
+    fn as_ref(&self) -> &std::path::Path {
+        std::path::Path::new(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ServerId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl fmt::Display for ServerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}

@@ -2,6 +2,7 @@
 //! a screen, and testing installs.
 
 use anyhow::{Context, Result};
+use baleya_core::ids::ServerId;
 use baleya_core::instance::{self, DEFAULT_MEMORY_MB};
 use baleya_core::modpack::{self, ModpackInstall, ModpackSource};
 use baleya_core::runner::{self, ServerEvent};
@@ -90,16 +91,16 @@ enum Command {
     },
     /// Install a mod (and its required dependencies) into a server.
     AddMod {
-        server: String,
+        server: ServerId,
         project: String,
         #[arg(long, default_value = "modrinth", value_parser = parse_source)]
         source: Source,
     },
     /// List a server's mods.
-    Mods { server: String },
+    Mods { server: ServerId },
     /// Run a server in the foreground. Lines typed on stdin are sent as commands.
     Run {
-        server: String,
+        server: ServerId,
         /// Send `stop` as soon as the server is ready. For smoke tests.
         #[arg(long)]
         stop_when_ready: bool,
@@ -116,7 +117,7 @@ enum Command {
         port: u16,
     },
     /// Delete a server and its worlds.
-    Delete { server: String },
+    Delete { server: ServerId },
     /// Microsoft sign-in, for realms.
     Account {
         #[command(subcommand)]

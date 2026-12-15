@@ -9,6 +9,7 @@
 
 use crate::Launcher;
 use crate::http::Hash;
+use crate::ids::Digest;
 use crate::instance::{ManualDownload, ModpackLink};
 use crate::loader::Loader;
 use crate::modpack::{PackPlan, PlanFile, ServerSide};
@@ -420,11 +421,11 @@ fn plan_files(files: &[File]) -> Result<(Vec<PlanFile>, Vec<ManualDownload>)> {
                 file_name: file.name.clone(),
                 page_url,
                 path,
-                sha1: (!file.sha1.is_empty()).then(|| file.sha1.to_lowercase()),
+                sha1: Digest::parse(&file.sha1),
             });
             continue;
         }
-        let sha1 = (!file.sha1.is_empty()).then(|| file.sha1.to_lowercase());
+        let sha1 = Digest::parse(&file.sha1);
         planned.push(PlanFile {
             path,
             urls,

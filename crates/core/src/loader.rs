@@ -437,7 +437,8 @@ async fn install_quilt(
     let hash = installer
         .hashes
         .as_ref()
-        .and_then(|h| h.sha256.clone())
+        .and_then(|h| h.sha256.as_deref())
+        .and_then(crate::ids::Digest::parse)
         .map(Hash::Sha256);
     progress::step(reporter, "Downloading the Quilt installer");
     launcher

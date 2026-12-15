@@ -12,6 +12,7 @@
 
 use crate::Launcher;
 use crate::http::Hash;
+use crate::ids::Digest;
 use crate::instance::{ManualDownload, ModpackLink};
 use crate::loader::Loader;
 use crate::modpack::{Overrides, PackPlan, PlanFile, ServerSide};
@@ -364,10 +365,7 @@ impl Mod {
     }
 
     fn hash(&self) -> Option<Hash> {
-        self.md5
-            .as_ref()
-            .filter(|h| !h.is_empty())
-            .map(|h| Hash::Md5(h.to_lowercase()))
+        self.md5.as_deref().and_then(Digest::parse).map(Hash::Md5)
     }
 
     /// For `extract` mods: where to unpack, and which folder of the zip.
@@ -491,7 +489,8 @@ pub async fn plan(
         let hash = config
             .configs
             .as_ref()
-            .and_then(|c| c.sha1.clone())
+            .and_then(|c| c.sha1.as_deref())
+            .and_then(Digest::parse)
             .map(Hash::Sha1);
         let message = format!("Downloading {}'s configs", pack.name);
         launcher

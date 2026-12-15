@@ -4,6 +4,7 @@
 //! the UI does not depend on the client library.
 
 use crate::Launcher;
+use crate::ids::Digest;
 use crate::loader::Loader;
 use crate::source::{
     PackVersion, ProjectHit, ProjectKind, SearchPage, SearchQuery, SortBy, Source,
@@ -11,6 +12,7 @@ use crate::source::{
 use anyhow::{Context, Result};
 use ferinth::structures::search::{Facet, Sort};
 use ferinth::structures::version::{Version, VersionType};
+use std::collections::HashMap;
 
 fn kind_facet(kind: ProjectKind) -> &'static str {
     match kind {
@@ -130,6 +132,25 @@ pub async fn modpack_versions(launcher: &Launcher, project_id: &str) -> Result<V
         .collect())
 }
 
+/// The Modrinth versions that hold files with these sha1 hashes.
+pub async fn versions_by_sha1(
+    launcher: &Launcher,
+    hashes: &[Digest],
+) -> Result<HashMap<Digest, Version>> {
+    if hashes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let hashes = hashes.iter().map(|h| h.as_str().to_string()).collect();
+    let versions = launcher
+        .modrinth()
+        .version_get_from_multiple_hashes(hashes)
+        .await?;
+    Ok(versions
+        .into_iter()
+        .map(|(hash, version)| (Digest::new(&hash), version))
+        .collect())
+}
+
 /// A file on Modrinth found by its hash.
 #[derive(Clone, Debug)]
 pub struct HashedFile {
@@ -144,22 +165,16 @@ pub struct HashedFile {
 /// bytes, so it can come from there instead.
 pub async fn files_by_sha1(
     launcher: &Launcher,
-    hashes: Vec<String>,
-) -> Result<std::collections::HashMap<String, HashedFile>> {
-    if hashes.is_empty() {
-        return Ok(Default::default());
-    }
-    let versions = launcher
-        .modrinth()
-        .version_get_from_multiple_hashes(hashes)
-        .await?;
+    hashes: &[Digest],
+) -> Result<HashMap<Digest, HashedFile>> {
+    let versions = versions_by_sha1(launcher, hashes).await?;
     Ok(versions
         .into_iter()
         .filter_map(|(hash, version)| {
             let file = version
                 .files
                 .iter()
-                .find(|f| f.hashes.sha1.eq_ignore_ascii_case(&hash))?;
+                .find(|f| Digest::new(&f.hashes.sha1) == hash)?;
             let found = HashedFile {
                 url: file.url.to_string(),
                 project_id: version.project_id.clone(),
