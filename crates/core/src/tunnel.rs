@@ -293,3 +293,29 @@ impl StreamOrigin<WebSocketResponder> for ToServer {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_tunnel() {
+        let body = br#"{"success":true,"result":{"id":"6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f","name":"qt-x","hostname":"big-red-fox.trycloudflare.com","account_tag":"abc","secret":"c2VjcmV0"},"errors":[]}"#;
+        let tunnel = parse_reply(200, body).unwrap();
+        assert_eq!(tunnel.hostname, "big-red-fox.trycloudflare.com");
+        assert_eq!(tunnel.tunnel_secret, b"secret");
+        assert!(tunnel.tunnel_identifier_bytes().is_ok());
+    }
+
+    #[test]
+    fn explains_a_refusal() {
+        let body = br#"{"success":false,"result":null,"errors":[{"code":10000,"message":"Tunnelstore request failed"}]}"#;
+        let error = parse_reply(429, body).unwrap_err().to_string();
+        assert!(error.contains("limiting new tunnels"), "{error}");
+        let error = parse_reply(429, b"error code: 1015")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("limiting new tunnels"), "{error}");
+        assert!(parse_reply(502, b"<html>bad gateway</html>").is_err());
+    }
+}

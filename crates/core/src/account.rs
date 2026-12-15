@@ -494,3 +494,96 @@ fn random_token(bytes: usize) -> String {
     getrandom::fill(&mut buf).expect("the operating system's random source");
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_are_random_and_url_safe() {
+        let a = random_token(32);
+        assert_ne!(a, random_token(32));
+        assert_eq!(a.len(), 43);
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
+    }
+
+    #[test]
+    fn account_file_round_trips_and_is_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = Dirs::new(dir.path());
+        let saved = Saved {
+            profile: Profile {
+                id: crate::ids::AccountId::new("1"),
+                name: "Alex".into(),
+                email: None,
+            },
+            tokens: Tokens {
+                access_token: "a".into(),
+                refresh_token: "r".into(),
+                expires_at: now() + 3600,
+            },
+        };
+        save(&Account::path(&dirs), &saved).unwrap();
+        let account = Account::load(&dirs).unwrap().unwrap();
+        assert_eq!(account.profile().name, "Alex");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(Account::path(&dirs))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        Account::sign_out(&dirs).unwrap();
+        assert!(Account::load(&dirs).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn browser_redirect_hands_over_the_code() {
+        let v4 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let waiting = tokio::spawn(async move {
+            let (code, mut browser) = wait_for_code(v4, None, "s1").await.unwrap();
+            answer(
+                &mut browser,
+                "200 OK",
+                &Page::SignedIn("Alex <3".into()).html(),
+            )
+            .await;
+            code
+        });
+        let get = |path: &'static str| async move {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        assert!(get("/favicon.ico").await.starts_with("HTTP/1.1 404"));
+        assert!(get("/?code=abc&state=wrong").await.contains("out of date"));
+        let page = get("/?code=c%2Fd&state=s1").await;
+        assert!(page.contains("Signed in as Alex &lt;3"), "{page}");
+        assert_eq!(waiting.await.unwrap(), "c/d");
+    }
+
+    #[test]
+    #[ignore = "writes the browser pages to $BALEYA_PAGES for a look"]
+    fn write_pages() {
+        let dir = std::path::PathBuf::from(std::env::var("BALEYA_PAGES").unwrap());
+        for (name, page) in [
+            ("signed-in", Page::SignedIn("Sam".into())),
+            ("failed", Page::Failed),
+            ("wrong-link", Page::WrongLink),
+        ] {
+            std::fs::write(dir.join(format!("{name}.html")), page.html()).unwrap();
+        }
+    }
+}

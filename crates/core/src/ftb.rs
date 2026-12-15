@@ -437,3 +437,93 @@ fn plan_files(files: &[File]) -> Result<(Vec<PlanFile>, Vec<ManualDownload>)> {
     }
     Ok((planned, manual))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, name: &str, kind: &str, clientonly: bool, url: &str) -> File {
+        File {
+            path: path.into(),
+            name: name.into(),
+            url: url.into(),
+            mirrors: vec![],
+            sha1: "ABC".into(),
+            clientonly,
+            serveronly: false,
+            kind: kind.into(),
+            curseforge: None,
+        }
+    }
+
+    #[test]
+    fn paths() {
+        assert_eq!(
+            file("./mods", "a.jar", "mod", false, "").relative_path(),
+            "mods/a.jar"
+        );
+        assert_eq!(
+            file("./", "a.txt", "config", false, "").relative_path(),
+            "a.txt"
+        );
+        assert_eq!(
+            file("./config/x/", "y.toml", "config", false, "").relative_path(),
+            "config/x/y.toml"
+        );
+    }
+
+    #[test]
+    fn plans_files() {
+        let files = vec![
+            file(
+                "./mods",
+                "a.jar",
+                "mod",
+                false,
+                "https://files.feed-the-beast.com/a",
+            ),
+            file("./mods", "client.jar", "mod", true, "https://x/c"),
+            file("./config", "c.toml", "config", false, "https://x/t"),
+            file("./mods", "gone.jar", "mod", false, ""),
+        ];
+        let (planned, manual) = plan_files(&files).unwrap();
+        let paths: Vec<&str> = planned.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["mods/a.jar", "config/c.toml"]);
+        assert_eq!(planned[0].server, ServerSide::Needed);
+        assert_eq!(planned[1].server, ServerSide::Needed);
+        assert_eq!(planned[0].sha1.as_ref().map(Digest::as_str), Some("abc"));
+        assert_eq!(manual.len(), 1);
+        assert!(plan_files(&[file("./../x", "a", "mod", false, "u")]).is_err());
+    }
+
+    #[test]
+    fn targets() {
+        let t = |name: &str, version: &str, kind: &str| Target {
+            name: name.into(),
+            version: version.into(),
+            kind: kind.into(),
+        };
+        let (game, loader, version) = target(&[
+            t("minecraft", "1.21.1", "game"),
+            t("neoforge", "21.1.268", "modloader"),
+            t("java", "21", "runtime"),
+        ])
+        .unwrap();
+        assert_eq!(
+            (game.as_str(), loader, version.as_deref()),
+            ("1.21.1", Loader::NeoForge, Some("21.1.268"))
+        );
+    }
+
+    #[test]
+    fn curseforge_ids_as_numbers_or_text() {
+        let r: CurseForgeRef = serde_json::from_str(r#"{"project":"609977","file":5}"#).unwrap();
+        assert_eq!((r.project, r.file), (609977, 5));
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(1_796_372_402), "2026-12-04");
+    }
+}

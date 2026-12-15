@@ -157,10 +157,16 @@ app, driven on a virtual display.
 
 Not yet tested by hand on macOS or Windows, though CI builds on both.
 
-Baleya has no unit tests. Rules that matter are kept by types instead
-(see [ARCHITECTURE.md](ARCHITECTURE.md)), and the tests that remain run
-the real thing: `crates/core/tests/` hosts a real server and takes the
-host lock on real OneDrive, and `.github/workflows/tunnel.yml` sends real
-Minecraft clients through a real Cloudflare tunnel. They are ignored by
-default; run them with `cargo test -p baleya-core --test <name> --
---ignored`.
+Types and tests do different jobs. Types keep rules that would quietly
+corrupt data if broken, such as a path that leaves its folder or an upload
+by a host that lost its lock (see [ARCHITECTURE.md](ARCHITECTURE.md)).
+Tests check what no type can: that a region file compresses and comes back
+byte for byte, that a chunk patch rebuilds the right file, that old
+Minecraft handshakes parse, that a snapshot moves a world between hosts.
+`cargo test` runs these in a few seconds.
+
+Other tests run the real thing: `crates/core/tests/` hosts a real server
+and takes the host lock on real OneDrive, and
+`.github/workflows/tunnel.yml` sends real Minecraft clients through a real
+Cloudflare tunnel. They are ignored by default; run them with
+`cargo test -p baleya-core --test <name> -- --ignored`.

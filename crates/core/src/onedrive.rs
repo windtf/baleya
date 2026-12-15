@@ -4,6 +4,7 @@
 //! realm in your own OneDrive and one a friend shared with you.
 
 use crate::account::Account;
+use crate::util::Retry;
 use anyhow::{Context, Result, anyhow, bail};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Method, StatusCode};
@@ -12,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const GRAPH: &str = "https://graph.microsoft.com/v1.0";
-const RETRIES: u32 = 5;
+/// Tries while OneDrive is busy or a transfer breaks: six in all, 1, 2, 4,
+/// 8 and 16 seconds apart.
+const BUSY: Retry = Retry::doubling(6, Duration::from_secs(1));
 
 /// Characters left as they are in a path segment.
 const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -191,16 +194,16 @@ impl Drive {
                 || status == StatusCode::SERVICE_UNAVAILABLE
                 || status == StatusCode::BAD_GATEWAY
                 || status == StatusCode::GATEWAY_TIMEOUT;
-            if busy && attempt < RETRIES {
-                let wait = response
+            attempt += 1;
+            if let (true, Some(wait)) = (busy, BUSY.after(attempt)) {
+                // OneDrive may say how long to wait.
+                let asked = response
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(1 << attempt)
-                    .min(60);
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                attempt += 1;
+                    .map(Duration::from_secs);
+                tokio::time::sleep(asked.unwrap_or(wait).min(Duration::from_secs(60))).await;
                 continue;
             }
             return Ok(response);
@@ -583,12 +586,14 @@ impl Drive {
                     {
                         break r;
                     }
-                    _ if attempt < RETRIES => {
-                        tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                    sent => {
                         attempt += 1;
+                        match (BUSY.after(attempt), sent) {
+                            (Some(wait), _) => tokio::time::sleep(wait).await,
+                            (None, Ok(r)) => break r,
+                            (None, Err(e)) => return Err(e).context("could not reach OneDrive"),
+                        }
                     }
-                    Ok(r) => break r,
-                    Err(e) => return Err(e).context("could not reach OneDrive"),
                 }
             };
             match response.status() {
@@ -645,13 +650,15 @@ impl Drive {
             .await;
             match result {
                 Ok(()) => break,
-                Err(_) if attempt < RETRIES => {
-                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
-                    attempt += 1;
-                }
                 Err(e) => {
-                    let _ = tokio::fs::remove_file(&tmp).await;
-                    return Err(e);
+                    attempt += 1;
+                    match BUSY.after(attempt) {
+                        Some(wait) => tokio::time::sleep(wait).await,
+                        None => {
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }
@@ -803,5 +810,50 @@ async fn graph_error(status: StatusCode, response: reqwest::Response) -> String 
             w.error.message, w.error.code
         ),
         Err(_) => format!("OneDrive error {status}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_encode_names() {
+        let at = ItemRef {
+            drive: "d1".into(),
+            item: "i1".into(),
+        };
+        assert_eq!(
+            child_path(&at, "My realm/x?.json", ""),
+            "/drives/d1/items/i1:/My%20realm/x%3F.json:"
+        );
+        assert_eq!(
+            child_path(&at, "000001.json", ":/content?a=b"),
+            "/drives/d1/items/i1:/000001.json:/content?a=b"
+        );
+    }
+
+    #[test]
+    fn shared_items_point_to_the_original() {
+        let shared: Item = serde_json::from_value(serde_json::json!({
+            "id": "local", "name": "Realm", "lastModifiedDateTime": "2026-12-14T03:21:08Z",
+            "parentReference": {"driveId": "mine"},
+            "remoteItem": {"id": "theirs-item", "parentReference": {"driveId": "theirs"}, "folder": {}}
+        }))
+        .unwrap();
+        assert!(shared.is_folder());
+        assert_eq!(
+            shared.at(),
+            Some(ItemRef {
+                drive: "theirs".into(),
+                item: "theirs-item".into()
+            })
+        );
+    }
+
+    #[test]
+    fn reads_http_dates() {
+        let date = jiff::fmt::rfc2822::parse("Mon, 14 Dec 2026 03:21:08 GMT").unwrap();
+        assert_eq!(date.timestamp().to_string(), "2026-12-14T03:21:08Z");
     }
 }

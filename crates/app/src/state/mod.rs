@@ -102,21 +102,33 @@ enum Runner {
     Local {
         server: RunningServer,
         tunnel: Option<HostTunnel>,
+        stage: LocalStage,
     },
     /// A realm this computer hosts; its server and tunnel live inside.
-    Realm(baleya_core::host::Hosting),
+    Realm {
+        hosting: baleya_core::host::Hosting,
+        stage: RealmStage,
+    },
 }
 
-/// How far a live server is.
+/// How far a local server is. It has no tunnel stage and nothing to save
+/// to OneDrive, so it cannot be "opening" or "saving".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stage {
+enum LocalStage {
     Starting,
-    /// A realm's server is up, but friends cannot join until the tunnel
-    /// connects.
+    Running,
+    Stopping,
+}
+
+/// How far a hosted realm is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RealmStage {
+    Starting,
+    /// The server is up, but friends cannot join until the tunnel connects.
     Opening,
     Running,
     Stopping,
-    /// A realm's server stopped; its world is uploading.
+    /// The server stopped; its world is uploading.
     Saving,
 }
 
@@ -124,7 +136,6 @@ pub enum Stage {
 /// only here, so a stopped server cannot have any.
 pub struct Live {
     runner: Runner,
-    pub stage: Stage,
     /// When it started.
     pub since: Instant,
     /// The port it listens on, once known.
@@ -165,7 +176,6 @@ impl Session {
         self.end(false);
         self.run = Run::Live(Box::new(Live {
             runner,
-            stage: Stage::Starting,
             since: Instant::now(),
             port: None,
             players: BTreeSet::new(),
@@ -208,13 +218,7 @@ impl Session {
         match &self.run {
             Run::Stopped { crashed: false } => RunStatus::Stopped,
             Run::Stopped { crashed: true } => RunStatus::Crashed,
-            Run::Live(live) => match live.stage {
-                Stage::Starting => RunStatus::Starting,
-                Stage::Opening => RunStatus::Opening,
-                Stage::Running => RunStatus::Running,
-                Stage::Stopping => RunStatus::Stopping,
-                Stage::Saving => RunStatus::Saving,
-            },
+            Run::Live(live) => live.status(),
         }
     }
 
@@ -232,7 +236,42 @@ impl Session {
         match &self.live()?.runner {
             Runner::Launching => None,
             Runner::Local { server, .. } => server.pid(),
-            Runner::Realm(hosting) => hosting.pid(),
+            Runner::Realm { hosting, .. } => hosting.pid(),
+        }
+    }
+}
+
+impl Live {
+    fn status(&self) -> RunStatus {
+        match &self.runner {
+            Runner::Launching => RunStatus::Starting,
+            Runner::Local { stage, .. } => match stage {
+                LocalStage::Starting => RunStatus::Starting,
+                LocalStage::Running => RunStatus::Running,
+                LocalStage::Stopping => RunStatus::Stopping,
+            },
+            Runner::Realm { stage, .. } => match stage {
+                RealmStage::Starting => RunStatus::Starting,
+                RealmStage::Opening => RunStatus::Opening,
+                RealmStage::Running => RunStatus::Running,
+                RealmStage::Stopping => RunStatus::Stopping,
+                RealmStage::Saving => RunStatus::Saving,
+            },
+        }
+    }
+
+    /// A hosted realm's stage; `None` for a local server.
+    pub fn realm_stage(&self) -> Option<RealmStage> {
+        match &self.runner {
+            Runner::Realm { stage, .. } => Some(*stage),
+            _ => None,
+        }
+    }
+
+    /// Moves a hosted realm on; does nothing to a local server.
+    pub fn set_realm_stage(&mut self, to: RealmStage) {
+        if let Runner::Realm { stage, .. } = &mut self.runner {
+            *stage = to;
         }
     }
 }
@@ -747,6 +786,7 @@ impl AppState {
                     live.runner = Runner::Local {
                         server: handle,
                         tunnel: None,
+                        stage: LocalStage::Starting,
                     };
                     live.port = Some(port);
                 }
@@ -784,8 +824,12 @@ impl AppState {
                                 }
                             }
                             ServerEvent::Ready => {
-                                if let Some(live) = session.live_mut() {
-                                    live.stage = Stage::Running;
+                                if let Some(Live {
+                                    runner: Runner::Local { stage, .. },
+                                    ..
+                                }) = session.live_mut()
+                                {
+                                    *stage = LocalStage::Running;
                                 }
                             }
                             ServerEvent::Exited(code) => {
@@ -817,18 +861,18 @@ impl AppState {
         let Some(live) = self.sessions.get_mut(id).and_then(Session::live_mut) else {
             return;
         };
-        match &live.runner {
+        match &mut live.runner {
             // Not up yet; nothing to stop.
             Runner::Launching => {}
-            Runner::Realm(hosting) => {
-                if live.stage != Stage::Saving {
-                    live.stage = Stage::Stopping;
+            Runner::Realm { hosting, stage } => {
+                if *stage != RealmStage::Saving {
+                    *stage = RealmStage::Stopping;
                 }
                 hosting.stop();
             }
-            Runner::Local { server, .. } => {
+            Runner::Local { server, stage, .. } => {
                 let server = server.clone();
-                live.stage = Stage::Stopping;
+                *stage = LocalStage::Stopping;
                 runtime::spawn(async move { server.stop().await });
             }
         }
@@ -837,7 +881,7 @@ impl AppState {
 
     pub fn kill_server(&mut self, id: &ServerId, cx: &mut Context<Self>) {
         match self.sessions.get(id).and_then(Session::runner) {
-            Some(Runner::Realm(hosting)) => hosting.stop(),
+            Some(Runner::Realm { hosting, .. }) => hosting.stop(),
             Some(Runner::Local { server, .. }) => server.kill(),
             Some(Runner::Launching) | None => {}
         }
@@ -851,7 +895,7 @@ impl AppState {
         let line = format!("> {command}");
         match session.runner() {
             Some(Runner::Launching) | None => return,
-            Some(Runner::Realm(hosting)) => {
+            Some(Runner::Realm { hosting, .. }) => {
                 let hosting = hosting.clone();
                 runtime::spawn(async move { hosting.send(&command).await });
             }
@@ -911,7 +955,7 @@ impl AppState {
         for session in self.sessions.values() {
             match session.runner() {
                 // A realm still saves: its newest world is only here.
-                Some(Runner::Realm(hosting)) => hosting.stop(),
+                Some(Runner::Realm { hosting, .. }) => hosting.stop(),
                 Some(Runner::Local { server, .. }) => server.kill(),
                 Some(Runner::Launching) | None => {}
             }
@@ -929,7 +973,7 @@ impl AppState {
             .sessions
             .values()
             .filter_map(|s| match s.runner()? {
-                Runner::Realm(hosting) => Some(hosting.clone()),
+                Runner::Realm { hosting, .. } => Some(hosting.clone()),
                 _ => None,
             })
             .collect();

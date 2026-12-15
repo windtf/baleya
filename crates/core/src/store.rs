@@ -317,3 +317,41 @@ impl Store for LocalStore {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_store_creates_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path());
+        assert!(store.list("locks").await.unwrap().is_empty());
+        assert!(
+            store
+                .create_new("locks/1.json", b"a".to_vec())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .create_new("locks/1.json", b"b".to_vec())
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.read("locks/1.json").await.unwrap().unwrap(), b"a");
+        store.put("locks/1.json", b"c".to_vec()).await.unwrap();
+        assert_eq!(store.read("locks/1.json").await.unwrap().unwrap(), b"c");
+        let names: Vec<_> = store
+            .list("locks")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, vec!["1.json"]);
+        store.delete("locks/1.json").await.unwrap();
+        store.delete("locks/1.json").await.unwrap();
+        assert!(store.read("locks/1.json").await.unwrap().is_none());
+    }
+}

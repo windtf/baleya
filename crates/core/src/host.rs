@@ -16,7 +16,8 @@ use crate::hostlock::{self, Beat, HostLock, HostState, LockInfo, Me, Take, Timin
 use crate::progress::{Progress, Reporter};
 use crate::realm::{self, Realm};
 use crate::runner::{self, RunningServer, ServerEvent};
-use crate::snapshot::{self, LocalState, Manifest};
+use crate::snapshot::{self, LocalState, Manifest, UploadError};
+use crate::util::Retry;
 use crate::{eula, instance, network, tunnel};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -24,12 +25,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
-/// How many times hosting tries to open the tunnel before it gives up. A
-/// realm counts as hosted only once its tunnel is open: without one, friends
-/// could see it hosted but never get in.
-const TUNNEL_TRIES: u32 = 3;
-/// The pause between tries.
-const TUNNEL_RETRY: Duration = Duration::from_secs(10);
+/// Tries at opening the tunnel before hosting gives up: three, ten seconds
+/// apart. A realm counts as hosted only once its tunnel is open: without
+/// one, friends could see it hosted but never get in.
+const TUNNEL: Retry = Retry::steady(3, Duration::from_secs(10));
+/// Tries at the last upload, after the server stopped: five, 10, 20, 40 and
+/// 80 seconds apart. That copy is the one everyone gets next.
+const LAST_SAVE: Retry = Retry::doubling(5, Duration::from_secs(10));
 
 /// What happens while hosting.
 #[derive(Clone, Debug)]
@@ -231,9 +233,28 @@ pub async fn publish(
         )
         .await
         .map(|uploaded| uploaded.manifest)
+        .map_err(anyhow::Error::from)
     }
     .await;
     lock.release().await?;
+    result
+}
+
+/// Runs `body` while the server's own saving is paused (`save-off`), after
+/// it has saved everything (`save-all flush`). Saving is always turned back
+/// on, however `body` ends, so a failed copy cannot leave the world
+/// unsaved. The only way Baleya pauses saving.
+async fn with_saves_paused<T>(
+    server: &RunningServer,
+    body: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    server.send("save-off").await?;
+    let result = async {
+        server.send("save-all flush").await?;
+        body.await
+    }
+    .await;
+    let _ = server.send("save-on").await;
     result
 }
 
@@ -483,14 +504,14 @@ impl Session {
 
     /// After a failed try: wait and try again, or give up after the last.
     fn retry_tunnel(&self, tries: u32, error: String) -> Result<Tunnel, String> {
-        if tries >= TUNNEL_TRIES {
+        let Some(wait) = TUNNEL.after(tries) else {
             return Err(error);
-        }
+        };
         self.status(retrying(&error));
         self.say(HostEvent::TunnelDown(error));
         Ok(Tunnel::Waiting {
             tries,
-            retry: Box::pin(tokio::time::sleep(TUNNEL_RETRY)),
+            retry: Box::pin(tokio::time::sleep(wait)),
         })
     }
 
@@ -531,8 +552,9 @@ impl Session {
         Ok(config)
     }
 
-    /// Saves while the server runs: save-off, save-all flush, copy, save-on,
-    /// upload. Returns the lost lock if someone took over.
+    /// Saves while the server runs: pauses the server's own saving, has it
+    /// save everything, copies what changed aside, and uploads it. Returns
+    /// the lost lock if someone took over.
     async fn save_running(
         &self,
         server: &RunningServer,
@@ -543,42 +565,89 @@ impl Session {
         saves: &mut u64,
     ) -> Result<Option<LockInfo>> {
         let before = *saved.borrow_and_update();
-        server.send("save-off").await?;
-        server.send("save-all flush").await?;
-        // Keep reading the console while waiting for the save.
-        let waited = tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                match console.recv().await {
-                    Some(ServerEvent::Output(line)) => {
-                        if is_saved_line(&line) {
-                            *saves += 1;
-                            let _ = saved_tx.send(*saves);
+        let staged = with_saves_paused(server, async {
+            // Keep reading the console while waiting for the save.
+            let waited = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    match console.recv().await {
+                        Some(ServerEvent::Output(line)) => {
+                            if is_saved_line(&line) {
+                                *saves += 1;
+                                let _ = saved_tx.send(*saves);
+                            }
+                            self.say(HostEvent::Console(line));
+                            if *saved.borrow() > before {
+                                return true;
+                            }
                         }
-                        self.say(HostEvent::Console(line));
-                        if *saved.borrow() > before {
-                            return true;
-                        }
+                        Some(ServerEvent::Ready) => {}
+                        Some(ServerEvent::Exited(_)) | None => return false,
                     }
-                    Some(ServerEvent::Ready) => {}
-                    Some(ServerEvent::Exited(_)) | None => return false,
                 }
+            })
+            .await;
+            match waited {
+                Ok(true) => snapshot::stage(&self.dir, state).await,
+                Ok(false) => bail!("the server stopped while saving"),
+                Err(_) => bail!("the server did not finish saving within a minute"),
             }
         })
-        .await;
-        let staged = match waited {
-            Ok(true) => snapshot::stage(&self.dir, state).await,
-            Ok(false) => Err(anyhow::anyhow!("the server stopped while saving")),
-            Err(_) => Err(anyhow::anyhow!(
-                "the server did not finish saving within a minute"
-            )),
-        };
-        let _ = server.send("save-on").await;
-        let staged = staged?;
+        .await?;
         if staged.unchanged_from(state.remote.as_ref()) {
             return Ok(None);
         }
         let files = staged.files.len();
-        match snapshot::upload(
+        match self.upload(state, staged).await {
+            Ok(uploaded) => {
+                self.say(HostEvent::Saved {
+                    files,
+                    bytes: uploaded.sent,
+                });
+                Ok(None)
+            }
+            Err(UploadError::LockLost(by)) => Ok(Some(by)),
+            Err(UploadError::Failed(error)) => Err(error),
+        }
+    }
+
+    /// The last upload, after the server stopped. Retries for a while: this
+    /// is the copy everyone gets next.
+    async fn save_stopped(&self, state: &mut LocalState) -> Result<()> {
+        let mut failed = 0;
+        loop {
+            let staged = snapshot::stage(&self.dir, state).await?;
+            if staged.unchanged_from(state.remote.as_ref()) {
+                return Ok(());
+            }
+            let files = staged.files.len();
+            let error = match self.upload(state, staged).await {
+                Ok(uploaded) => {
+                    self.say(HostEvent::Saved {
+                        files,
+                        bytes: uploaded.sent,
+                    });
+                    return Ok(());
+                }
+                Err(error @ UploadError::LockLost(_)) => return Err(error.into()),
+                Err(UploadError::Failed(error)) => error,
+            };
+            failed += 1;
+            let Some(wait) = LAST_SAVE.after(failed) else {
+                return Err(error);
+            };
+            tracing::warn!("saving failed, trying again: {error:#}");
+            tokio::time::sleep(wait).await;
+            self.status(format!("Saving the world (try {})", failed + 1));
+        }
+    }
+
+    /// Uploads a staged snapshot as this host.
+    async fn upload(
+        &self,
+        state: &mut LocalState,
+        staged: snapshot::Staged,
+    ) -> Result<snapshot::Uploaded, UploadError> {
+        snapshot::upload(
             &self.realm.store,
             &self.lock,
             &self.dir,
@@ -588,64 +657,6 @@ impl Session {
             &self.reporter(),
         )
         .await
-        {
-            Ok(uploaded) => {
-                self.say(HostEvent::Saved {
-                    files,
-                    bytes: uploaded.sent,
-                });
-                Ok(None)
-            }
-            Err(error) => {
-                if let Ok(Beat::Lost(by)) = self.lock.check().await {
-                    return Ok(Some(by));
-                }
-                Err(error)
-            }
-        }
-    }
-
-    /// The last upload, after the server stopped. Retries for a while: this
-    /// is the copy everyone gets next.
-    async fn save_stopped(&self, state: &mut LocalState) -> Result<()> {
-        let mut last_error = None;
-        for attempt in 0..5 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_secs(5 << attempt)).await;
-                self.status(format!("Saving the world (try {})", attempt + 1));
-            }
-            let staged = snapshot::stage(&self.dir, state).await?;
-            if staged.unchanged_from(state.remote.as_ref()) {
-                return Ok(());
-            }
-            let files = staged.files.len();
-            match snapshot::upload(
-                &self.realm.store,
-                &self.lock,
-                &self.dir,
-                state,
-                staged,
-                Some(&self.launcher),
-                &self.reporter(),
-            )
-            .await
-            {
-                Ok(uploaded) => {
-                    self.say(HostEvent::Saved {
-                        files,
-                        bytes: uploaded.sent,
-                    });
-                    return Ok(());
-                }
-                Err(error) => {
-                    if let Ok(Beat::Lost(_)) = self.lock.check().await {
-                        return Err(error);
-                    }
-                    last_error = Some(error);
-                }
-            }
-        }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("could not save")))
     }
 }
 
@@ -723,4 +734,21 @@ fn retrying(error: &str) -> String {
         "The tunnel for friends is down ({}); trying again",
         error.trim_end_matches('.')
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_lines_of_every_era() {
+        assert!(is_saved_line(
+            "[12:00:00] [Server thread/INFO]: Saved the game"
+        ));
+        assert!(is_saved_line("[12:00:00 INFO]: Saved the world"));
+        assert!(is_saved_line("2013-01-01 12:00:00 [INFO] Save complete."));
+        assert!(!is_saved_line(
+            "[12:00:00] [Server thread/INFO]: Saving the game (this may take a moment!)"
+        ));
+    }
 }

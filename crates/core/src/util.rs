@@ -121,3 +121,121 @@ pub fn now_unix() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+/// How often to try something that can fail for a while, and how long to
+/// wait between tries. Every retry in Baleya goes through one of these, so
+/// the rules are in one place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retry {
+    tries: u32,
+    first: std::time::Duration,
+    doubling: bool,
+}
+
+impl Retry {
+    /// `tries` tries in all, `wait` apart.
+    pub const fn steady(tries: u32, wait: std::time::Duration) -> Self {
+        Self {
+            tries,
+            first: wait,
+            doubling: false,
+        }
+    }
+
+    /// `tries` tries in all; the first wait is `first`, and each wait after
+    /// is twice the one before.
+    pub const fn doubling(tries: u32, first: std::time::Duration) -> Self {
+        Self {
+            tries,
+            first,
+            doubling: true,
+        }
+    }
+
+    /// The wait before the next try, once `failed` tries have failed; `None`
+    /// once every try is used up.
+    pub fn after(&self, failed: u32) -> Option<std::time::Duration> {
+        if failed == 0 {
+            return Some(std::time::Duration::ZERO);
+        }
+        if failed >= self.tries {
+            return None;
+        }
+        Some(if self.doubling {
+            self.first * 2u32.saturating_pow(failed - 1)
+        } else {
+            self.first
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare_numerically() {
+        assert_eq!(compare_versions("1.21.10", "1.21.9"), Ordering::Greater);
+        assert_eq!(compare_versions("21.1.100", "21.1.99"), Ordering::Greater);
+        assert_eq!(
+            compare_versions("26.4.0.25-beta", "26.4.0.3-beta"),
+            Ordering::Greater
+        );
+        assert_eq!(compare_versions("1.0", "1.0.1"), Ordering::Less);
+        assert_eq!(compare_versions("0.20.0-beta.9", "0.20.0"), Ordering::Less);
+        assert_eq!(
+            compare_versions("0.20.0", "0.20.0-beta.9"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_versions("0.29.2", "0.20.0-beta.9"),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn a_rel_path_cannot_leave_its_folder() {
+        let inside = |p: &str| RelPath::new(p).map(|r| r.as_str().to_string());
+        assert_eq!(inside("mods/a.jar").as_deref(), Some("mods/a.jar"));
+        assert_eq!(inside("./mods//a.jar").as_deref(), Some("mods/a.jar"));
+        assert_eq!(inside("config\\x.toml").as_deref(), Some("config/x.toml"));
+        for escape in [
+            "../etc/passwd",
+            "mods/../../x",
+            "..\\x",
+            "/etc/passwd",
+            "\\x",
+            "C:x",
+            "C:\\x",
+            "",
+            ".",
+        ] {
+            assert_eq!(inside(escape), None, "{escape}");
+        }
+    }
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slugify("My Cool Server!"), "my-cool-server");
+        assert_eq!(slugify("???"), "server");
+    }
+
+    #[test]
+    fn retry_waits_and_gives_up() {
+        use std::time::Duration;
+        let steady = Retry::steady(3, Duration::from_secs(10));
+        assert_eq!(steady.after(1), Some(Duration::from_secs(10)));
+        assert_eq!(steady.after(2), Some(Duration::from_secs(10)));
+        assert_eq!(steady.after(3), None);
+        let doubling = Retry::doubling(5, Duration::from_secs(10));
+        let waits: Vec<_> = (1..6).map(|n| doubling.after(n)).collect();
+        assert_eq!(
+            waits,
+            [10, 20, 40, 80]
+                .map(|s| Some(Duration::from_secs(s)))
+                .into_iter()
+                .chain([None])
+                .collect::<Vec<_>>()
+        );
+    }
+}

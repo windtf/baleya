@@ -243,3 +243,10 @@ impl fmt::Display for ServerId {
         f.write_str(&self.0)
     }
 }
+
+#[cfg(test)]
+impl From<u64> for Generation {
+    fn from(n: u64) -> Self {
+        Self(n)
+    }
+}

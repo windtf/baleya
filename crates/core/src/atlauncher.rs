@@ -559,3 +559,118 @@ fn existing_folder(archive: &Path, folder: String) -> Result<String> {
         .any(|n| n.replace('\\', "/").starts_with(&folder));
     Ok(if found { folder } else { String::new() })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(json: &str) -> Config {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn m(name: &str, extra: &str) -> String {
+        format!(
+            r#"{{"name":"{name}","url":"packs/P/files/{name}.jar","file":"{name}.jar",
+                "download":"server","type":"mods","md5":"AB"{extra}}}"#
+        )
+    }
+
+    #[test]
+    fn safe_names() {
+        assert_eq!(safe_name("SkyFactory One"), "SkyFactoryOne");
+        assert_eq!(
+            safe_name("Magicality: The Next Dimension"),
+            "MagicalityTheNextDimension"
+        );
+    }
+
+    #[test]
+    fn loaders() {
+        let c = config(
+            r#"{"version":"1","minecraft":"1.7.10","mods":[],
+                "loader":{"type":"forge","metadata":{"version":"1.7.10-10.13.4.1614-1.7.10"}}}"#,
+        );
+        assert_eq!(
+            c.target().unwrap(),
+            (Loader::Forge, Some("10.13.4.1614".into()))
+        );
+        let c = config(
+            r#"{"version":"1","minecraft":"1.20.1","mods":[],
+                "loader":{"type":"fabric","metadata":{"loader":"0.16.7"}}}"#,
+        );
+        assert_eq!(c.target().unwrap(), (Loader::Fabric, Some("0.16.7".into())));
+        let c = config(
+            r#"{"version":"1","minecraft":"1.12.2","mods":[],
+                "loader":{"type":"forge","metadata":{"latest":true}}}"#,
+        );
+        assert_eq!(c.target().unwrap(), (Loader::Forge, None));
+        let c = config(&format!(
+            r#"{{"version":"1","minecraft":"1.6.4","mods":[{}]}}"#,
+            m("forge", r#","type":"forge","version":"1.6.4-9.11.1.953""#)
+                .replace(r#""type":"mods","#, "")
+        ));
+        assert_eq!(
+            c.target().unwrap(),
+            (Loader::Forge, Some("9.11.1.953".into()))
+        );
+        let c = config(r#"{"version":"1","minecraft":"1.2.5","mods":[]}"#);
+        assert_eq!(c.target().unwrap(), (Loader::Vanilla, None));
+    }
+
+    #[test]
+    fn picks_server_mods() {
+        let mods = [
+            m("base", r#","depends":["lib"]"#),
+            m("lib", r#","optional":true"#),
+            m("client", r#","server":false"#),
+            m("extra", r#","optional":true"#),
+            m("picked", r#","optional":true,"selected":true"#),
+            m("addon", r#","optional":true,"linked":"picked""#),
+            m("orphan", r#","optional":true,"linked":"extra""#),
+            m("srvopt", r#","serverOptional":true"#),
+        ];
+        let c = config(&format!(
+            r#"{{"version":"1","minecraft":"1.7.10","mods":[{}]}}"#,
+            mods.join(",")
+        ));
+        let mut names: Vec<&str> = c.server_mods().iter().map(|m| m.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["addon", "base", "lib", "picked"]);
+    }
+
+    #[test]
+    fn plans_folders_and_downloads() {
+        let mods = [
+            m("a", ""),
+            m("dep", r#","type":"dependency""#).replace(r#""type":"mods","#, ""),
+            m("res", r#","type":"resourcepack""#).replace(r#""type":"mods","#, ""),
+            m(
+                "web",
+                r#","download":"browser","url":"https://example.com/x""#,
+            )
+            .replace(r#""download":"server","#, "")
+            .replace(r#""url":"packs/P/files/web.jar","#, ""),
+            m(
+                "zip",
+                r#","type":"extract","extractTo":"root","extractFolder":"%s%""#,
+            )
+            .replace(r#""type":"mods","#, ""),
+        ];
+        let c = config(&format!(
+            r#"{{"version":"1","minecraft":"1.7.10","mods":[{}]}}"#,
+            mods.join(",")
+        ));
+        let plan = plan_mods(&c).unwrap();
+        let paths: Vec<&str> = plan.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["mods/a.jar", "mods/1.7.10/dep.jar"]);
+        assert_eq!(plan.files[0].urls, [format!("{CDN}/packs/P/files/a.jar")]);
+        assert_eq!(plan.files[0].hash, Some(Hash::Md5(Digest::new("ab"))));
+        assert_eq!(plan.manual.len(), 1);
+        assert_eq!(plan.manual[0].page_url, "https://example.com/x");
+        assert_eq!(plan.extracts.len(), 1);
+        assert_eq!(
+            plan.extracts[0].extract_paths(),
+            (String::new(), String::new())
+        );
+    }
+}

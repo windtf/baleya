@@ -344,3 +344,222 @@ pub fn pack(bytes: &[u8]) -> Result<Vec<u8>> {
 pub fn unpack(packed: &[u8]) -> Result<Vec<u8>> {
     Region::unpack(packed)?.write()
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A region file with a few chunks, written the way Minecraft does.
+    pub(crate) fn sample() -> Vec<u8> {
+        let mut file = vec![0u8; 2 * SECTOR];
+        let mut next = 2usize;
+        let mut seed = 7u32;
+        let slots = [(0usize, 3000usize), (5, 9000), (1023, 10)]
+            .into_iter()
+            .chain((100..160).map(|slot| (slot, 4000)));
+        for (slot, size) in slots {
+            // Chunk NBT stand-in: repetitive like real chunks, with some
+            // noise so that chunks differ.
+            let plain: Vec<u8> = (0..size)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    if i % 8 == 0 {
+                        (seed >> 24) as u8
+                    } else {
+                        ((i % 7) as u8).wrapping_add(slot as u8)
+                    }
+                })
+                .collect();
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            e.write_all(&plain).unwrap();
+            let data = e.finish().unwrap();
+            let mut chunk = ((data.len() + 1) as u32).to_be_bytes().to_vec();
+            chunk.push(ZLIB);
+            chunk.extend_from_slice(&data);
+            let sectors = chunk.len().div_ceil(SECTOR);
+            chunk.resize(sectors * SECTOR, 0xAA);
+            let off = (next as u32).to_be_bytes();
+            file[slot * 4..slot * 4 + 4].copy_from_slice(&[off[1], off[2], off[3], sectors as u8]);
+            file[SECTOR + slot * 4..SECTOR + slot * 4 + 4]
+                .copy_from_slice(&(1_700_000_000u32 + slot as u32).to_be_bytes());
+            file.extend_from_slice(&chunk);
+            next += sectors;
+        }
+        file
+    }
+
+    /// `sample()` with chunk 5 changed by `n`, as a server would after a save.
+    pub(crate) fn sample_changed(n: u8) -> Vec<u8> {
+        let mut region = Region::read(&sample()).unwrap();
+        region.slots[5].data[100] = region.slots[5].data[100].wrapping_add(n);
+        region.slots[5].timestamp = (1_800_000_000u32 + n as u32).to_be_bytes();
+        region.write().unwrap()
+    }
+
+    fn chunks(file: &[u8]) -> Vec<(usize, u32, Vec<u8>)> {
+        let mut found = Vec::new();
+        for slot in 0..SLOTS {
+            let loc = &file[slot * 4..slot * 4 + 4];
+            let offset = u32::from_be_bytes([0, loc[0], loc[1], loc[2]]) as usize;
+            if offset == 0 {
+                continue;
+            }
+            let start = offset * SECTOR;
+            let len = u32::from_be_bytes(file[start..start + 4].try_into().unwrap()) as usize;
+            let mut plain = Vec::new();
+            flate2::read::ZlibDecoder::new(&file[start + 5..start + 4 + len])
+                .read_to_end(&mut plain)
+                .unwrap();
+            let ts = u32::from_be_bytes(
+                file[SECTOR + slot * 4..SECTOR + slot * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            found.push((slot, ts, plain));
+        }
+        found
+    }
+
+    #[test]
+    fn packs_and_unpacks_the_same_chunks() {
+        let original = sample();
+        let packed = pack(&original).unwrap();
+        assert!(
+            packed.len() < original.len() / 4,
+            "{} vs {}",
+            packed.len(),
+            original.len()
+        );
+        let back = unpack(&packed).unwrap();
+        assert_eq!(chunks(&back), chunks(&original));
+        assert_eq!(back.len() % SECTOR, 0);
+    }
+
+    /// How much packing saves on a real world:
+    /// `BALEYA_REGIONS=/path/to/world cargo test -p baleya-core --lib region::tests::measure -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a world"]
+    fn measure() {
+        let root = std::path::PathBuf::from(std::env::var("BALEYA_REGIONS").unwrap());
+        let (mut files, mut raw, mut packed) = (0, 0u64, 0u64);
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if is_region_path(&path.to_string_lossy()) {
+                    let bytes = std::fs::read(&path).unwrap();
+                    let Ok(small) = pack(&bytes) else { continue };
+                    assert_eq!(chunks(&unpack(&small).unwrap()), chunks(&bytes));
+                    files += 1;
+                    raw += bytes.len() as u64;
+                    packed += small.len() as u64;
+                }
+            }
+        }
+        println!(
+            "{files} region files: {:.1} MB as Minecraft keeps them, {:.1} MB packed ({:.0}%)",
+            raw as f64 / 1e6,
+            packed as f64 / 1e6,
+            packed as f64 * 100.0 / raw as f64
+        );
+    }
+
+    #[test]
+    fn a_patch_carries_only_what_changed() {
+        let before = Region::read(&sample()).unwrap();
+        let mut after = before.clone();
+        after.slots[5].data[100] ^= 1;
+        after.slots[5].timestamp = 1_800_000_000u32.to_be_bytes();
+        after.slots[7] = after.slots[0].clone();
+        after.slots[1023] = Slot::default();
+
+        let (patch, changed) = after.patch_from(&before).unwrap();
+        assert_eq!(changed, 3);
+        let whole = after.pack().unwrap().len();
+        assert!(patch.len() * 4 < whole, "{} vs {whole}", patch.len());
+        let mut rebuilt = before.clone();
+        rebuilt.apply(&patch).unwrap();
+        assert_eq!(rebuilt, after);
+
+        // Nothing changed: an empty patch.
+        let (_, changed) = after.patch_from(&after).unwrap();
+        assert_eq!(changed, 0);
+
+        // Damaged, or cut short: refused.
+        let mut damaged = patch.clone();
+        let n = damaged.len();
+        damaged[n / 2] ^= 0xFF;
+        assert!(before.clone().apply(&damaged).is_err());
+        assert!(before.clone().apply(&patch[..n - 1]).is_err());
+    }
+
+    /// How big patches are between two copies of a world:
+    /// `BALEYA_OLD=/world/before BALEYA_NEW=/world/after cargo test -p baleya-core --lib region::tests::measure_patches -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs two copies of a world"]
+    fn measure_patches() {
+        let old_root = std::path::PathBuf::from(std::env::var("BALEYA_OLD").unwrap());
+        let new_root = std::path::PathBuf::from(std::env::var("BALEYA_NEW").unwrap());
+        let (mut whole, mut patched, mut against_old, mut fresh) = (0u64, 0u64, 0u64, 0u64);
+        let (mut changed_chunks, mut all_chunks) = (0, 0);
+        let mut stack = vec![new_root.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if !is_region_path(&path.to_string_lossy()) {
+                    continue;
+                }
+                let Ok(new) = Region::read(&std::fs::read(&path).unwrap()) else {
+                    continue;
+                };
+                let old_path = old_root.join(path.strip_prefix(&new_root).unwrap());
+                let Some(old) = std::fs::read(&old_path)
+                    .ok()
+                    .and_then(|b| Region::read(&b).ok())
+                else {
+                    fresh += new.pack().unwrap().len() as u64;
+                    continue;
+                };
+                if old == new {
+                    continue;
+                }
+                whole += new.pack().unwrap().len() as u64;
+                let (patch, changed) = new.patch_from(&old).unwrap();
+                patched += patch.len() as u64;
+                changed_chunks += changed;
+                all_chunks += new.slots.iter().filter(|s| s.kind != 0).count();
+                // Each changed chunk compressed against its last version.
+                for (n, o) in new.slots.iter().zip(&old.slots) {
+                    if n == o {
+                        continue;
+                    }
+                    let mut c = zstd::bulk::Compressor::with_dictionary(LEVEL, &o.data).unwrap();
+                    against_old += c.compress(&n.data).unwrap().len() as u64 + 11;
+                }
+            }
+        }
+        println!(
+            "changed regions: {:.0} KB whole, {:.0} KB as patches, {:.0} KB chunk by chunk; \
+             {changed_chunks} of {all_chunks} chunks changed; new regions {:.0} KB",
+            whole as f64 / 1e3,
+            patched as f64 / 1e3,
+            against_old as f64 / 1e3,
+            fresh as f64 / 1e3
+        );
+    }
+
+    #[test]
+    fn refuses_damage() {
+        let mut packed = pack(&sample()).unwrap();
+        let n = packed.len();
+        packed[n / 2] ^= 0xFF;
+        assert!(unpack(&packed).is_err());
+        assert!(pack(b"short").is_err());
+    }
+}

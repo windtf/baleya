@@ -84,3 +84,39 @@ pub fn player_event(line: &str) -> Option<PlayerEvent> {
         PlayerEvent::Left(name)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_joins_and_leaves() {
+        assert_eq!(
+            player_event("[12:00:01] [Server thread/INFO]: Steve joined the game"),
+            Some(PlayerEvent::Joined("Steve".into()))
+        );
+        assert_eq!(
+            player_event(
+                "[12:00:01] [Server thread/INFO] [minecraft/MinecraftServer]: Alex_2 left the game"
+            ),
+            Some(PlayerEvent::Left("Alex_2".into()))
+        );
+        // Minecraft 1.6 and older.
+        assert_eq!(
+            player_event("2013-05-01 12:00:01 [INFO] Notch joined the game"),
+            Some(PlayerEvent::Joined("Notch".into()))
+        );
+        assert_eq!(
+            player_event("[12:00:01] [Server thread/INFO]: <Steve> Alex left the game"),
+            None
+        );
+        assert_eq!(player_event("[12:00:01] [Server thread/INFO]: Hello"), None);
+    }
+
+    #[test]
+    fn measures_this_process() {
+        let mut sampler = Sampler::new();
+        let usage = sampler.sample(std::process::id()).unwrap();
+        assert!(usage.memory_bytes > 0);
+    }
+}

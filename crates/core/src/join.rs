@@ -534,3 +534,112 @@ fn legacy_kick(text: &str) -> Vec<u8> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_share_codes() {
+        assert_eq!(
+            share_code("https://big-red-fox-jumps.trycloudflare.com"),
+            "big-red-fox-jumps"
+        );
+        assert_eq!(
+            tunnel_host(" Big-Red-Fox-Jumps ").as_deref(),
+            Some("big-red-fox-jumps.trycloudflare.com")
+        );
+        assert_eq!(
+            tunnel_host("https://big-red-fox.trycloudflare.com/").as_deref(),
+            Some("big-red-fox.trycloudflare.com")
+        );
+        assert_eq!(tunnel_host("mc.hypixel.net"), None);
+        assert_eq!(tunnel_host(""), None);
+        let target = JoinTarget::default();
+        assert!(!target.set("not a code"));
+        assert!(target.set("big-red-fox"));
+        assert_eq!(
+            target.get().as_deref(),
+            Some("big-red-fox.trycloudflare.com")
+        );
+    }
+
+    #[test]
+    fn finds_the_ping() {
+        let mut buf = frame(0x00, &[]); // status request
+        buf.extend(frame(0x01, &42u64.to_be_bytes()));
+        assert_eq!(find_ping(&buf), Some(42u64.to_be_bytes().to_vec()));
+    }
+
+    #[tokio::test]
+    async fn follows_a_realm_from_host_to_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: SharedStore = Arc::new(crate::store::LocalStore::new(dir.path()));
+        let message = |e: Result<(String, Option<String>), JoinError>| match e {
+            Ok((host, _)) => host,
+            Err(e) => e.message(),
+        };
+        let first = message(realm_host("Island", &store).await);
+        assert!(first.starts_with("Nobody is hosting Island"), "{first}");
+
+        let me = hostlock::Me {
+            account: crate::ids::AccountId::new("a"),
+            name: "Alex".into(),
+            machine: "m".into(),
+        };
+        let hostlock::Take::Taken(lock) = hostlock::take(&store, &me, Timing::default())
+            .await
+            .unwrap()
+        else {
+            panic!("free");
+        };
+        assert!(message(realm_host("Island", &store).await).starts_with("Alex is starting"));
+        lock.set_state(HostState::Running {
+            tunnel: "big-red-fox.trycloudflare.com".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            message(realm_host("Island", &store).await),
+            "big-red-fox.trycloudflare.com"
+        );
+        lock.set_state(HostState::Saving).await.unwrap();
+        assert!(message(realm_host("Island", &store).await).contains("saving the world"));
+        lock.release().await.unwrap();
+        assert!(message(realm_host("Island", &store).await).starts_with("Nobody is hosting"));
+    }
+
+    #[tokio::test]
+    async fn your_own_server_without_cloudflare() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let target = JoinTarget::default();
+        target.point(Destination::Local(port));
+        tokio::spawn(serve(proxy, target));
+        // A modern status handshake, then the status request.
+        let mut hello = frame(
+            0x00,
+            &[
+                0xFF, 0x05, 9, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't', 0x63, 0xDD,
+                0x01,
+            ],
+        );
+        hello.extend(frame(0x00, &[]));
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        client.write_all(&hello).await.unwrap();
+        let (mut upstream, _) = server.accept().await.unwrap();
+        let mut got = vec![0u8; hello.len()];
+        upstream.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, hello, "the handshake arrives as the game sent it");
+    }
+
+    #[test]
+    fn kick_packets() {
+        assert_eq!(legacy_kick("Hi"), vec![0xFF, 0, 2, 0, b'H', 0, b'i']);
+        let packet = login_disconnect("x");
+        assert_eq!(packet[1], 0x00);
+        assert!(String::from_utf8_lossy(&packet).contains(r#"{"text":"x"}"#));
+    }
+}

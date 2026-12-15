@@ -714,6 +714,7 @@ dependencies = [
  "image",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

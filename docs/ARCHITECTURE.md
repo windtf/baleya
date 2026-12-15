@@ -129,7 +129,7 @@ crates/app    baleya: the GPUI desktop app
   and account come from OneDrive's record of who created the lock file,
   not from what the lock file says, so nobody can host under another
   name. Tested live: `tests/hostlock_live.rs`.
-- `ids` and `util::RelPath`: rules kept by types rather than by tests.
+- `ids` and `util::RelPath`: rules kept by types.
   Each value is checked or normalized once, where it enters Baleya, so
   code that holds one never checks it again.
   - `AccountId`, `Email` and `Digest` (a file hash) are lower case from
@@ -147,8 +147,16 @@ crates/app    baleya: the GPUI desktop app
     while waiting). The loop ends for one named reason, and that reason
     alone decides whether to save, hand back, or bail.
   - In the app, a server is stopped (and maybe crashed) or live. Only a
-    live server has a stage, a start time, players and a `Runner`, and a
-    `Runner` is a local server or a hosted realm, never both.
+    live server has a start time, players and a `Runner`. A `Runner` is a
+    local server or a hosted realm, never both, and each carries its own
+    stage: only a realm can be opening its tunnel or saving to OneDrive.
+  - `host::with_saves_paused` is the only way to pause the server's own
+    saving while Baleya copies the world, and it always turns saving back
+    on, however the copy ends.
+  - `snapshot::upload` fails with `UploadError::LockLost` when someone took
+    over hosting, so the host knows to stop at once rather than retry.
+  - `util::Retry` holds every retry rule: how many tries, and how long to
+    wait between them.
   - A job is running with progress or failed with a message, and a dialog
     is idle, busy, or failed, so no screen can show both.
 - `handshake`: reads the first packet of every Minecraft protocol: 1.7 and

@@ -674,3 +674,67 @@ async fn modrinth_plan(
     plan.name = project.title;
     Ok(plan)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(env: Option<(&str, &str)>) -> PackFile {
+        PackFile {
+            path: RelPath::parse("mods/a.jar").unwrap(),
+            hashes: HashMap::new(),
+            env: env.map(|(c, s)| {
+                HashMap::from([("client".into(), c.into()), ("server".into(), s.into())])
+            }),
+            downloads: vec![],
+        }
+    }
+
+    #[test]
+    fn mrpack_server_side() {
+        assert_eq!(file(None).server_side(), ServerSide::Unknown);
+        assert_eq!(
+            file(Some(("required", "required"))).server_side(),
+            ServerSide::Needed
+        );
+        assert_eq!(
+            file(Some(("required", "optional"))).server_side(),
+            ServerSide::Needed
+        );
+        assert_eq!(
+            file(Some(("required", "unknown"))).server_side(),
+            ServerSide::Unknown
+        );
+        assert_eq!(
+            file(Some(("required", "unsupported"))).server_side(),
+            ServerSide::Unsupported
+        );
+    }
+
+    #[test]
+    fn client_folders() {
+        assert!(is_client_path("shaderpacks/x/shaders/a.fsh"));
+        assert!(is_client_path("kubejs/assets/kubejs/textures/a.png"));
+        assert!(!is_client_path("kubejs/server_scripts/a.js"));
+        assert!(!is_client_path("datapacks/ftb/data/a.json"));
+    }
+
+    #[test]
+    fn target_from_dependencies() {
+        let index = PackIndex {
+            game: "minecraft".into(),
+            version_id: "1".into(),
+            name: "Pack".into(),
+            files: vec![],
+            dependencies: HashMap::from([
+                ("minecraft".into(), "1.21.1".into()),
+                ("fabric-loader".into(), "0.16.5".into()),
+            ]),
+        };
+        let (game, loader, version) = index.target().unwrap();
+        assert_eq!(
+            (game.as_str(), loader, version.as_deref()),
+            ("1.21.1", Loader::Fabric, Some("0.16.5"))
+        );
+    }
+}

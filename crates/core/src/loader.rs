@@ -788,3 +788,63 @@ fn truncate(s: &str, max: usize) -> String {
         format!("{}…", s.chars().take(max).collect::<String>())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neoforge_prefixes() {
+        assert_eq!(neoforge_prefix("1.21.1"), "21.1.");
+        assert_eq!(neoforge_prefix("1.21"), "21.0.");
+        assert_eq!(neoforge_prefix("1.20.4"), "20.4.");
+        assert_eq!(neoforge_prefix("26.4"), "26.4.0.");
+        assert_eq!(neoforge_prefix("26.1.2"), "26.1.2.");
+    }
+
+    #[test]
+    fn reads_forge_run_scripts() {
+        let sh = "#!/usr/bin/env sh\n# comment\njava @user_jvm_args.txt @libraries/net/neoforged/neoforge/21.1.1/unix_args.txt \"$@\"\n";
+        assert_eq!(
+            args_from_script(sh).unwrap(),
+            vec!["@libraries/net/neoforged/neoforge/21.1.1/unix_args.txt"]
+        );
+        let bat = "REM comment\njava @user_jvm_args.txt @libraries/net/neoforged/neoforge/21.1.1/win_args.txt %*\npause\n";
+        assert_eq!(
+            args_from_script(bat).unwrap(),
+            vec!["@libraries/net/neoforged/neoforge/21.1.1/win_args.txt"]
+        );
+        let exec = "#!/usr/bin/env sh\nexec java @user_jvm_args.txt @libraries/net/neoforged/neoforge/26.4.0.25-beta/unix_args.txt \"$@\"\n";
+        assert_eq!(
+            args_from_script(exec).unwrap(),
+            vec!["@libraries/net/neoforged/neoforge/26.4.0.25-beta/unix_args.txt"]
+        );
+        let forge = "#!/usr/bin/env sh\njava -jar forge-1.21.1-52.1.20-shim.jar --onlyCheckJava || exit 1\njava @user_jvm_args.txt @libraries/net/minecraftforge/forge/1.21.1-52.1.20/unix_args.txt \"$@\"\n";
+        assert_eq!(
+            args_from_script(forge).unwrap(),
+            vec!["@libraries/net/minecraftforge/forge/1.21.1-52.1.20/unix_args.txt"]
+        );
+        let shim = "java @user_jvm_args.txt -jar forge-1.20.4-49.0.1-shim.jar \"$@\"";
+        assert_eq!(
+            args_from_script(shim).unwrap(),
+            vec!["-jar", "forge-1.20.4-49.0.1-shim.jar"]
+        );
+    }
+
+    #[test]
+    fn default_prefers_recommended_then_stable() {
+        let v = |id: &str, stable, recommended| LoaderVersion {
+            id: id.into(),
+            stable,
+            recommended,
+        };
+        let list = vec![
+            v("3", false, false),
+            v("2", true, false),
+            v("1", true, true),
+        ];
+        assert_eq!(default_version(&list).unwrap().id, "1");
+        let list = vec![v("3", false, false), v("2", true, false)];
+        assert_eq!(default_version(&list).unwrap().id, "2");
+    }
+}

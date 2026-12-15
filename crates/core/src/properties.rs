@@ -169,3 +169,28 @@ fn escape(s: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_keeps_comments_and_order() {
+        let text = "#Minecraft server properties\n#Sat Dec 12\nmotd=A Minecraft Server\nserver-port=25565\n";
+        let mut props = ServerProperties::parse(text);
+        assert_eq!(props.get("server-port"), Some("25565"));
+        props.set("server-port", "25570");
+        props.set("max-players", "10");
+        assert_eq!(
+            props.to_text(),
+            "#Minecraft server properties\n#Sat Dec 12\nmotd=A Minecraft Server\nserver-port=25570\nmax-players=10\n"
+        );
+    }
+
+    #[test]
+    fn unicode_motd() {
+        let props = ServerProperties::parse("motd=Caf\\u00E9 \\u00A7aGreen\n");
+        assert_eq!(props.get("motd"), Some("Café §aGreen"));
+        assert_eq!(props.to_text(), "motd=Caf\\u00E9 \\u00A7aGreen\n");
+    }
+}

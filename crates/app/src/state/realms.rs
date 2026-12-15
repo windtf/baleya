@@ -276,11 +276,12 @@ impl AppState {
 
     pub fn realm_status(&self, view: &RealmView) -> RealmStatus {
         if let Some(id) = &view.local
-            && let Some(live) = self.sessions.get(id).and_then(Session::live)
+            && let Some(session) = self.sessions.get(id)
+            && session.live().is_some()
         {
-            return match live.stage {
-                Stage::Starting | Stage::Opening => RealmStatus::YouStarting,
-                Stage::Running | Stage::Stopping | Stage::Saving => RealmStatus::You,
+            return match session.status() {
+                RunStatus::Starting | RunStatus::Opening => RealmStatus::YouStarting,
+                _ => RealmStatus::You,
             };
         }
         match &view.holder {
@@ -402,7 +403,13 @@ impl AppState {
             view.local = Some(id.clone());
         }
         let session = self.sessions.entry(id.clone()).or_insert_with(Session::new);
-        session.start(Runner::Realm(hosting), TunnelState::Opening);
+        session.start(
+            Runner::Realm {
+                hosting,
+                stage: RealmStage::Starting,
+            },
+            TunnelState::Opening,
+        );
         session.lines.push_back("Getting the realm ready…".into());
         self.reload_servers(cx);
         cx.notify();
@@ -467,7 +474,7 @@ impl AppState {
             }
             HostEvent::Ready { port } => {
                 // Running only once friends can join too.
-                live.stage = Stage::Opening;
+                live.set_realm_stage(RealmStage::Opening);
                 live.port = Some(port);
                 live.progress = None;
                 // You play your own realm straight, without Cloudflare.
@@ -476,17 +483,17 @@ impl AppState {
                 self.reload_servers(cx);
             }
             HostEvent::Tunnel(host) => {
-                live.stage = Stage::Running;
+                live.set_realm_stage(RealmStage::Running);
                 live.tunnel = TunnelState::Ready(host.into());
             }
             HostEvent::TunnelDown(error) => {
                 live.tunnel = TunnelState::Failed(error.into());
-                if live.stage == Stage::Running {
-                    live.stage = Stage::Opening;
+                if live.realm_stage() == Some(RealmStage::Running) {
+                    live.set_realm_stage(RealmStage::Opening);
                 }
             }
             HostEvent::Saving => {
-                live.stage = Stage::Saving;
+                live.set_realm_stage(RealmStage::Saving);
                 live.tunnel = TunnelState::Off;
                 live.players.clear();
             }

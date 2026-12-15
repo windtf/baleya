@@ -540,3 +540,90 @@ fn forge_version_in_jar(jar: Vec<u8>) -> Option<ForgeJar> {
         game_version: get(&fml, "fmlbuild.mcversion"),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_loader() {
+        let forge = [
+            "mods/a.jar",
+            "libraries/net/minecraftforge/forge/1.12.2-14.23.5.2860/forge-1.12.2-14.23.5.2860.jar",
+        ];
+        assert_eq!(
+            loader_from_names(&forge, "1.12.2"),
+            Some((Loader::Forge, Some("14.23.5.2860".into())))
+        );
+        let old = [
+            "forge-1.7.10-10.13.4.1614-1.7.10-universal.jar",
+            "mods/a.jar",
+        ];
+        assert_eq!(
+            loader_from_names(&old, "1.7.10"),
+            Some((Loader::Forge, Some("10.13.4.1614".into())))
+        );
+        let neo = ["libraries/net/neoforged/neoforge/21.1.83/x.jar"];
+        assert_eq!(
+            loader_from_names(&neo, "1.21.1"),
+            Some((Loader::NeoForge, Some("21.1.83".into())))
+        );
+        let fabric = ["libraries/net/fabricmc/fabric-loader/0.16.7/x.jar"];
+        assert_eq!(
+            loader_from_names(&fabric, "1.20.1"),
+            Some((Loader::Fabric, Some("0.16.7".into())))
+        );
+        assert_eq!(
+            loader_from_names(&["Tekkit.jar", "mods/a.jar"], "1.6.4"),
+            None
+        );
+    }
+
+    #[test]
+    fn finds_the_game_version_and_start_jar() {
+        assert_eq!(
+            game_version_from_names(&["minecraft_server.1.6.4.jar", "Tekkit.jar"]),
+            Some("1.6.4".into())
+        );
+        assert_eq!(
+            game_version_from_names(&["libraries/net/minecraft/server/1.7.10/x.jar"]),
+            Some("1.7.10".into())
+        );
+        assert_eq!(game_version_from_names(&["minecraft_server.jar"]), None);
+        let names = ["minecraft_server.jar", "Voltz.jar", "launch.sh"];
+        let script = "#!/bin/sh\njava -Xmx3G -jar \"Voltz.jar\" nogui\n".to_string();
+        assert_eq!(start_jar(&names, &[script]), Some("Voltz.jar".into()));
+        assert_eq!(start_jar(&names, &[]), Some("Voltz.jar".into()));
+        assert_eq!(start_jar(&["a.jar", "b.jar"], &[]), None);
+    }
+
+    #[test]
+    fn finds_the_common_folder() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(common_folder(&names(&["mods/a.jar", "config/b"])), "");
+        assert_eq!(
+            common_folder(&names(&["Srv/", "Srv/mods/a.jar", "__MACOSX/x"])),
+            "Srv/"
+        );
+        assert_eq!(common_folder(&names(&["start.sh", "Srv/mods/a.jar"])), "");
+    }
+
+    #[test]
+    fn reads_forge_jar_version() {
+        let mut jar = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        jar.start_file(
+            "forgeversion.properties",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        std::io::Write::write_all(
+            &mut jar,
+            b"forge.major.number=9\nforge.minor.number=11\nforge.revision.number=1\nforge.build.number=965\n",
+        )
+        .unwrap();
+        let bytes = jar.finish().unwrap().into_inner();
+        let found = forge_version_in_jar(bytes).unwrap();
+        assert_eq!(found.version, "9.11.1.965");
+        assert_eq!(found.game_version, None);
+    }
+}

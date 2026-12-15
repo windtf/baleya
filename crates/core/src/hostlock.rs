@@ -425,3 +425,169 @@ pub fn machine_id(dirs: &crate::paths::Dirs) -> Result<String> {
     std::fs::write(&file, &id).with_context(|| format!("could not write {}", file.display()))?;
     Ok(id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_id_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = crate::paths::Dirs::new(dir.path());
+        let id = machine_id(&dirs).unwrap();
+        assert_eq!(id.len(), 32);
+        assert_eq!(machine_id(&dirs).unwrap(), id);
+    }
+
+    /// Heartbeats on OneDrive must read the same in every Baleya version.
+    #[test]
+    fn heartbeats_read_as_baleya_0_2_0_wrote_them() {
+        let read = |text: &str| serde_json::from_str::<Heartbeat>(text).unwrap().state;
+        let running =
+            r#"{"generation":3,"state":"running","tunnel":"a.trycloudflare.com","released":false}"#;
+        assert_eq!(
+            read(running),
+            HostState::Running {
+                tunnel: "a.trycloudflare.com".into()
+            }
+        );
+        let beat = Heartbeat {
+            generation: 3.into(),
+            state: read(running),
+        };
+        assert_eq!(serde_json::to_string(&beat).unwrap(), running);
+        // Mixes the old format allowed, read as what they mean.
+        let no_tunnel = r#"{"generation":3,"state":"running","tunnel":null,"released":false}"#;
+        assert_eq!(read(no_tunnel), HostState::Starting);
+        let let_go = r#"{"generation":3,"state":"running","tunnel":null,"released":true}"#;
+        assert_eq!(read(let_go), HostState::Released);
+    }
+
+    fn me(machine: &str) -> Me {
+        Me {
+            account: AccountId::new("acct"),
+            name: "Alex".into(),
+            machine: machine.into(),
+        }
+    }
+
+    /// A store that, like OneDrive, records who created each file: here
+    /// always the same account.
+    struct Signed(crate::store::LocalStore);
+
+    #[async_trait::async_trait]
+    impl crate::store::Store for Signed {
+        fn now(&self) -> jiff::Timestamp {
+            self.0.now()
+        }
+        async fn list(&self, dir: &str) -> Result<Vec<Entry>> {
+            let mut entries = self.0.list(dir).await?;
+            for entry in &mut entries {
+                entry.author = Some(crate::store::Author {
+                    id: "A38CE7A03FF8BCC4".into(),
+                    name: "Reyne".into(),
+                });
+            }
+            Ok(entries)
+        }
+        async fn stat(&self, path: &str) -> Result<Option<Entry>> {
+            self.0.stat(path).await
+        }
+        async fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
+            self.0.read(path).await
+        }
+        async fn create_new(&self, path: &str, bytes: Vec<u8>) -> Result<bool> {
+            self.0.create_new(path, bytes).await
+        }
+        async fn put(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
+            self.0.put(path, bytes).await
+        }
+        async fn upload_new(&self, path: &str, file: &std::path::Path) -> Result<bool> {
+            self.0.upload_new(path, file).await
+        }
+        async fn download(&self, path: &str, to: &std::path::Path) -> Result<()> {
+            self.0.download(path, to).await
+        }
+        async fn delete(&self, path: &str) -> Result<()> {
+            self.0.delete(path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_host_is_who_the_store_says_not_who_the_lock_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: SharedStore = Arc::new(Signed(crate::store::LocalStore::new(dir.path())));
+        let timing = Timing::default();
+        let liar = Me {
+            account: AccountId::new("b0b"),
+            name: "Bob".into(),
+            machine: "m1".into(),
+        };
+        let Take::Taken(_lock) = take(&store, &liar, timing).await.unwrap() else {
+            panic!("the realm was free");
+        };
+        let Holder::Host { lock, .. } = holder(&store, timing).await.unwrap() else {
+            panic!("someone hosts");
+        };
+        assert_eq!(lock.name, "Reyne");
+        assert_eq!(lock.account, AccountId::new("A38CE7A03FF8BCC4"));
+    }
+
+    #[tokio::test]
+    async fn one_host_at_a_time_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: SharedStore = Arc::new(crate::store::LocalStore::new(dir.path()));
+        let timing = Timing {
+            beat_every: Duration::from_millis(100),
+            stale_after: Duration::from_secs(2),
+        };
+        let attempts = (0..10).map(|i| {
+            let store = store.clone();
+            tokio::spawn(async move { take(&store, &me(&format!("m{i}")), timing).await })
+        });
+        let mut winners = Vec::new();
+        for attempt in futures_util::future::join_all(attempts).await {
+            if let Take::Taken(lock) = attempt.unwrap().unwrap() {
+                winners.push(lock);
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        let first = winners.remove(0);
+
+        // Others are refused; the same computer takes its own lock back.
+        assert!(matches!(
+            take(&store, &me("other"), timing).await.unwrap(),
+            Take::Held { .. }
+        ));
+        let Take::Taken(again) = take(&store, &me(&first.info().machine), timing)
+            .await
+            .unwrap()
+        else {
+            panic!("a computer may take back its own lock");
+        };
+        assert_eq!(
+            first.check().await.unwrap(),
+            Beat::Lost(again.info().clone())
+        );
+
+        // Released: anyone may host.
+        again.release().await.unwrap();
+        assert!(matches!(
+            holder(&store, timing).await.unwrap(),
+            Holder::Nobody { .. }
+        ));
+        let Take::Taken(quiet) = take(&store, &me("quiet"), timing).await.unwrap() else {
+            panic!("a released realm is free");
+        };
+
+        // A host that goes quiet loses the lock and learns it on its next beat.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let Take::Taken(eager) = take(&store, &me("eager"), timing).await.unwrap() else {
+            panic!("a quiet host's lock is free to take");
+        };
+        assert_eq!(
+            quiet.beat().await.unwrap(),
+            Beat::Lost(eager.info().clone())
+        );
+    }
+}
