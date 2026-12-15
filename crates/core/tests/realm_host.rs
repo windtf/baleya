@@ -177,11 +177,20 @@ async fn try_player(port: u16, version: &str, args: &[&str]) -> Result<String, S
     }
 }
 
-/// Like [`try_player`], but the player must succeed.
+/// Like [`try_player`], but the player must succeed. The client itself
+/// sometimes crashes before it joins (mineflayer misreads a packet): that
+/// is tried again. A verdict, PASS or FAIL, is final.
 async fn player(port: u16, version: &str, args: &[&str]) -> String {
-    try_player(port, version, args)
-        .await
-        .expect("the player failed")
+    for attempt in 1..=3 {
+        match try_player(port, version, args).await {
+            Ok(said) => return said,
+            Err(said) if said.contains("FAIL") || attempt == 3 => {
+                panic!("the player failed: {said}")
+            }
+            Err(_) => println!("the client crashed before a verdict; trying again"),
+        }
+    }
+    unreachable!()
 }
 
 /// Like [`player`], but tries a few times: a new quick tunnel can take a
