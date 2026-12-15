@@ -3,12 +3,12 @@
 //! CurseForge `.zip`).
 
 use crate::pages::{MEMORY_CHOICES_MB, memory_index, memory_labels};
-use crate::runtime;
 use crate::state::AppState;
-use crate::widgets;
-use baleya_core::modpack::{ModpackInstall, ModpackSource};
-use baleya_core::mojang::GameVersion;
-use baleya_core::{Loader, LoaderVersion, NewServer, loader, mojang};
+use crate::system::runtime;
+use crate::ui::widgets;
+use baleya_core::content::modpack::{ModpackInstall, ModpackSource};
+use baleya_core::server::mojang::GameVersion;
+use baleya_core::{Loader, LoaderVersion, NewServer, server::loader, server::mojang};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -74,10 +74,9 @@ impl CreateServerForm {
         let memory = cx.new(|cx| {
             SelectState::new(
                 memory_labels(),
-                Some(
-                    IndexPath::default()
-                        .row(memory_index(baleya_core::instance::DEFAULT_MEMORY_MB)),
-                ),
+                Some(IndexPath::default().row(memory_index(
+                    baleya_core::server::instance::DEFAULT_MEMORY_MB,
+                ))),
                 window,
                 cx,
             )

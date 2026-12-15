@@ -7,7 +7,7 @@
 //! same contents under any name (browsers add " (1)" and the like).
 
 use crate::ids::Digest;
-use crate::instance::ManualDownload;
+use crate::server::instance::ManualDownload;
 use anyhow::{Context, Result};
 use sha1::{Digest as _, Sha1};
 use std::collections::HashMap;

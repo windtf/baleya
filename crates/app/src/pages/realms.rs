@@ -3,7 +3,7 @@
 
 use crate::pages::servers;
 use crate::state::{AppState, Page, RealmStatus, RealmView, RunStatus};
-use crate::widgets;
+use crate::ui::widgets;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -91,7 +91,13 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> im
         .overflow_y_scrollbar()
         .child(widgets::page_header(
             "Realms",
-            Some(format!("Play them at localhost:{}", baleya_core::join::PROXY_PORT).into()),
+            Some(
+                format!(
+                    "Play them at localhost:{}",
+                    baleya_core::net::join::PROXY_PORT
+                )
+                .into(),
+            ),
             h_flex().gap_2().child(join_button).child(new_button),
             cx,
         ))
@@ -382,7 +388,9 @@ pub fn host(state: &Entity<AppState>, key: &str, window: &mut Window, cx: &mut A
                             Button::new("read-eula")
                                 .link()
                                 .label("Read the EULA")
-                                .on_click(|_, _, cx| cx.open_url(baleya_core::eula::EULA_URL)),
+                                .on_click(|_, _, cx| {
+                                    cx.open_url(baleya_core::server::eula::EULA_URL)
+                                }),
                         )
                         .child(
                             Button::new("agree-host")

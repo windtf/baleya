@@ -19,7 +19,7 @@ use std::time::Duration;
 const ENDPOINT: &str = "https://github.com/windtf/baleya/releases/latest/download/latest.json";
 
 /// The public half of the key that signs releases.
-const PUBLIC_KEY: &str = include_str!("../assets/update-key.pub");
+const PUBLIC_KEY: &str = include_str!("../../assets/update-key.pub");
 
 /// The running copy, if it is one that can update itself. Found once: after
 /// an update replaces the file, the system reports the old, deleted one.

@@ -353,8 +353,8 @@ async fn install_vanilla(
     request: &InstallRequest<'_>,
     reporter: &Reporter,
 ) -> Result<LaunchTarget> {
-    let detail = crate::mojang::version_detail(launcher, request.game_version).await?;
-    crate::mojang::download_server_jar(
+    let detail = crate::server::mojang::version_detail(launcher, request.game_version).await?;
+    crate::server::mojang::download_server_jar(
         launcher,
         &detail,
         &request.server_dir.join("server.jar"),
@@ -496,11 +496,11 @@ async fn install_forge_like(
     // is already there. Fetch it from the current manifest so the installer
     // does not depend on those URLs.
     if compare_versions(request.game_version, "1.17") == std::cmp::Ordering::Less {
-        let detail = crate::mojang::version_detail(launcher, request.game_version).await?;
+        let detail = crate::server::mojang::version_detail(launcher, request.game_version).await?;
         let vanilla = request
             .server_dir
             .join(format!("minecraft_server.{}.jar", request.game_version));
-        crate::mojang::download_server_jar(launcher, &detail, &vanilla, reporter).await?;
+        crate::server::mojang::download_server_jar(launcher, &detail, &vanilla, reporter).await?;
         // Forge for 1.5.2 finds the vanilla server by its old plain name.
         if compare_versions(request.game_version, "1.6") == std::cmp::Ordering::Less {
             std::fs::copy(&vanilla, request.server_dir.join("minecraft_server.jar"))?;
@@ -734,7 +734,7 @@ async fn run_installer(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    crate::runner::hide_console_window(&mut command);
+    crate::server::runner::hide_console_window(&mut command);
     let mut child = command
         .spawn()
         .with_context(|| format!("could not start {}", java.display()))?;

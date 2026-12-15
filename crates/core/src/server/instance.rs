@@ -1,12 +1,12 @@
 //! Servers on disk. Each server is one folder under `<root>/servers/` holding
 //! the server files and a `baleya.json` describing it.
 
+use crate::content::source::Source;
 use crate::ids::ServerId;
-use crate::loader::{self, InstallRequest, LaunchTarget, Loader};
 use crate::progress::{self, Reporter};
-use crate::source::Source;
+use crate::server::loader::{self, InstallRequest, LaunchTarget, Loader};
 use crate::util::{now_unix, slugify};
-use crate::{Launcher, eula, java, mojang};
+use crate::{Launcher, server::eula, server::java, server::mojang};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

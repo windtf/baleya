@@ -8,11 +8,11 @@
 //! Makes a throwaway realm folder in the account's `Apps/Baleya`, and
 //! deletes it afterwards.
 
-use baleya_core::account::Account;
-use baleya_core::hostlock::{self, Beat, Holder, Me, Take, Timing};
-use baleya_core::onedrive::Drive;
+use baleya_core::microsoft::account::Account;
+use baleya_core::microsoft::onedrive::Drive;
 use baleya_core::paths::Dirs;
-use baleya_core::store::{OneDriveStore, SharedStore};
+use baleya_core::realm::hostlock::{self, Beat, Holder, Me, Take, Timing};
+use baleya_core::realm::store::{OneDriveStore, SharedStore};
 use std::sync::Arc;
 use std::time::Duration;
 

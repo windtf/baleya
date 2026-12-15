@@ -4,11 +4,11 @@
 //! the UI does not depend on the client library.
 
 use crate::Launcher;
-use crate::ids::Digest;
-use crate::loader::Loader;
-use crate::source::{
+use crate::content::source::{
     PackVersion, ProjectHit, ProjectKind, SearchPage, SearchQuery, SortBy, Source,
 };
+use crate::ids::Digest;
+use crate::server::loader::Loader;
 use anyhow::{Context, Result};
 use ferinth::structures::search::{Facet, Sort};
 use ferinth::structures::version::{Version, VersionType};

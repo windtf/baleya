@@ -4,11 +4,11 @@
 //! `name.trycloudflare.com` host) with [`libcfd`], which dials out to
 //! Cloudflare and so passes through home routers. The host shares `name`,
 //! the share code. A friend's Baleya reaches the tunnel through its
-//! [join proxy](crate::join) and asks for a WebSocket upgrade. Baleya accepts it, connects to the Minecraft server, and from
+//! [join proxy](crate::net::join) and asks for a WebSocket upgrade. Baleya accepts it, connects to the Minecraft server, and from
 //! then on copies raw bytes both ways. Neither end uses WebSocket framing;
 //! Cloudflare forwards the bytes as they are.
 
-use crate::join;
+use crate::net::join;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use libcfd::{

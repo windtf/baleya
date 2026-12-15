@@ -5,10 +5,12 @@
 //! cargo test -p baleya-core --test realm_host -- --ignored --nocapture
 //! ```
 
-use baleya_core::host::{self, HostEvent, HostOptions, Start};
-use baleya_core::hostlock::{Me, Timing};
+use baleya_core::realm::host::{self, HostEvent, HostOptions, Start};
+use baleya_core::realm::hostlock::{Me, Timing};
 use baleya_core::realm::{self, Realm};
-use baleya_core::{Launcher, Loader, NewServer, instance, paths::Dirs, progress, snapshot};
+use baleya_core::{
+    Launcher, Loader, NewServer, paths::Dirs, progress, realm::snapshot, server::instance,
+};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 

@@ -9,8 +9,8 @@
 //! cargo test -p baleya-core --test tunnel_live -- --ignored --nocapture
 //! ```
 
-use baleya_core::join::{self, JoinTarget};
-use baleya_core::tunnel::{self, TunnelEvent};
+use baleya_core::net::join::{self, JoinTarget};
+use baleya_core::net::tunnel::{self, TunnelEvent};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

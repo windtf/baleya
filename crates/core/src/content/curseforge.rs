@@ -11,17 +11,17 @@
 //!
 //! API reference: <https://docs.curseforge.com/rest-api/>
 
-use crate::http::Hash;
-use crate::ids::Digest;
-use crate::instance::{ManualDownload, ModMeta, ModpackLink, ServerConfig};
-use crate::loader::Loader;
-use crate::modpack::{Overrides, PackPlan, PlanFile, ServerSide, read_zip_text};
-use crate::progress::{self, Reporter};
-use crate::source::{
+use crate::content::modpack::{Overrides, PackPlan, PlanFile, ServerSide, read_zip_text};
+use crate::content::source::{
     PackVersion, ProjectHit, ProjectKind, SearchPage, SearchQuery, SortBy, Source,
 };
+use crate::http::Hash;
+use crate::ids::Digest;
+use crate::progress::{self, Reporter};
+use crate::server::instance::{ManualDownload, ModMeta, ModpackLink, ServerConfig};
+use crate::server::loader::Loader;
 use crate::util::RelPath;
-use crate::{Launcher, mods};
+use crate::{Launcher, content::mods};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -764,7 +764,7 @@ pub async fn install_mod(
 /// let Baleya download.
 async fn modrinth_copy(launcher: &Launcher, file: &CfFile) -> Option<String> {
     let sha1 = file.sha1()?;
-    let found = crate::modrinth::files_by_sha1(launcher, std::slice::from_ref(&sha1))
+    let found = crate::content::modrinth::files_by_sha1(launcher, std::slice::from_ref(&sha1))
         .await
         .map_err(|e| tracing::warn!("could not ask Modrinth for {}: {e:#}", file.file_name))
         .ok()?;

@@ -4,11 +4,11 @@
 //! handle plus a channel of [`ServerEvent`]s: console lines, a "ready" signal
 //! when the server finishes loading, and the exit.
 
-use crate::instance::ServerConfig;
 use crate::progress;
-use crate::properties::ServerProperties;
+use crate::server::instance::ServerConfig;
+use crate::server::properties::ServerProperties;
 use crate::util::now_unix;
-use crate::{Launcher, guard, java, join, network};
+use crate::{Launcher, net::join, server::guard, server::java, server::network};
 use anyhow::{Context, Result, bail};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -205,7 +205,7 @@ pub async fn start(
 ///
 /// Minecraft's default port, 25565, is the one every other server and LAN
 /// game reaches for first, so a server on it moves to a free port the system
-/// picks. So does a server on the [join proxy's](crate::join) port, or on a
+/// picks. So does a server on the [join proxy's](crate::net::join) port, or on a
 /// port something else holds. After that the port stays the same from one
 /// start to the next, so players on the local network keep the same address.
 pub fn choose_port(dir: &std::path::Path) -> Result<u16> {

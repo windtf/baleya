@@ -6,20 +6,20 @@
 //! code to `code.trycloudflare.com`, opens TLS to it, and asks for a
 //! WebSocket upgrade. Once Cloudflare answers `101`, both sides send raw
 //! Minecraft bytes: Cloudflare forwards them without checking for WebSocket
-//! framing, and the other end is Baleya too ([`crate::tunnel`]).
+//! framing, and the other end is Baleya too ([`crate::net::tunnel`]).
 //!
 //! `localhost` is answered by the computer itself, never by the router, so
 //! this works on networks whose routers block public names that point to
 //! 127.0.0.1 (DNS rebinding protection).
 //!
-//! The proxy still reads the game's first packet ([`crate::handshake`]), to
+//! The proxy still reads the game's first packet ([`crate::net::handshake`]), to
 //! know how to answer it: when something goes wrong, the friend sees why in
 //! Minecraft itself, as the kick message when joining or as the server's
 //! description in the server list.
 
-use crate::handshake::{self, Kind, Parsed};
-use crate::hostlock::{self, Holder, HostState, Timing};
-use crate::store::SharedStore;
+use crate::net::handshake::{self, Kind, Parsed};
+use crate::realm::hostlock::{self, Holder, HostState, Timing};
+use crate::realm::store::SharedStore;
 use anyhow::Result;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -182,7 +182,7 @@ impl JoinError {
 /// Serves friends joining the shared server `target` points to, until the
 /// listener fails.
 pub async fn serve(listener: TcpListener, target: JoinTarget) -> Result<()> {
-    crate::tunnel::install_crypto_provider();
+    crate::net::tunnel::install_crypto_provider();
     let tls = Arc::new(tls_config());
     loop {
         let (socket, _) = listener.accept().await?;
@@ -574,7 +574,7 @@ mod tests {
     #[tokio::test]
     async fn follows_a_realm_from_host_to_host() {
         let dir = tempfile::tempdir().unwrap();
-        let store: SharedStore = Arc::new(crate::store::LocalStore::new(dir.path()));
+        let store: SharedStore = Arc::new(crate::realm::store::LocalStore::new(dir.path()));
         let message = |e: Result<(String, Option<String>), JoinError>| match e {
             Ok((host, _)) => host,
             Err(e) => e.message(),

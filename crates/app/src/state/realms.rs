@@ -1,12 +1,12 @@
 //! Signing in, realms, hosting and playing.
 
 use super::*;
-use baleya_core::account::{Account, Profile};
-use baleya_core::host::{self, HostEvent, HostOptions, Hosting, Start};
-use baleya_core::hostlock::{self, Holder, HostState, Me, Timing};
 use baleya_core::ids::ServerId;
-use baleya_core::join::Destination;
-use baleya_core::onedrive::Drive;
+use baleya_core::microsoft::account::{Account, Profile};
+use baleya_core::microsoft::onedrive::Drive;
+use baleya_core::net::join::Destination;
+use baleya_core::realm::host::{self, HostEvent, HostOptions, Hosting, Start};
+use baleya_core::realm::hostlock::{self, Holder, HostState, Me, Timing};
 use baleya_core::realm::{self, Realm};
 use std::time::Duration;
 
@@ -502,7 +502,7 @@ impl AppState {
                 if bytes > 0 {
                     line(
                         session,
-                        format!("» Saved to OneDrive ({})", crate::format::bytes(bytes)),
+                        format!("» Saved to OneDrive ({})", crate::ui::format::bytes(bytes)),
                     );
                 }
             }
@@ -527,7 +527,7 @@ impl AppState {
                         "» Saved and handed back: anyone in the realm can host it now".into(),
                     ),
                     Err(error) => {
-                        let error = crate::format::sentence(&error.to_string());
+                        let error = crate::ui::format::sentence(&error.to_string());
                         line(session, format!("» {error}"));
                         self.notify_error(error);
                     }
@@ -643,7 +643,7 @@ impl AppState {
                         this.refresh_realms(cx);
                         None
                     }
-                    Err(error) => Some(crate::format::sentence(&format!("{error:#}")).into()),
+                    Err(error) => Some(crate::ui::format::sentence(&format!("{error:#}")).into()),
                 };
                 done(error, cx);
             });

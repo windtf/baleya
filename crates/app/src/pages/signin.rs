@@ -104,7 +104,7 @@ pub fn render(state: &Entity<AppState>, cx: &mut App) -> impl IntoElement {
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(crate::widgets::logo(px(40.), cx))
+                        .child(crate::ui::widgets::logo(px(40.), cx))
                         .child(div().text_lg().font_semibold().child("Baleya")),
                 )
                 .child(

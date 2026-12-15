@@ -1,10 +1,10 @@
 //! The window's root view: navigation sidebar on the left, the current page on
 //! the right.
 
-use crate::appearance::Appearance;
 use crate::pages::{discover::DiscoverPage, server::ServerPage};
 use crate::state::{AppState, JobState, Page, RunStatus, UpdateState};
-use crate::widgets;
+use crate::ui::appearance::Appearance;
+use crate::ui::widgets;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::NotificationType;

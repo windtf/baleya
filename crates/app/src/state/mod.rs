@@ -4,21 +4,24 @@
 //! servers, installing mods, running servers) are started here, so their
 //! progress survives navigating between pages.
 
-use crate::prefs::Prefs;
-use crate::runtime;
+use crate::state::prefs::Prefs;
+use crate::system::runtime;
+use baleya_core::content::modpack::{self, ModpackInstall};
 use baleya_core::ids::ServerId;
-use baleya_core::instance::{self, NewServer, ServerConfig};
-use baleya_core::join::{self, JoinTarget};
-use baleya_core::modpack::{self, ModpackInstall};
-use baleya_core::runner::{self, RunningServer, ServerEvent};
-use baleya_core::stats::{self, PlayerEvent};
-use baleya_core::tunnel::{self, HostTunnel, TunnelEvent};
-use baleya_core::{Launcher, Progress, Reporter, Source, eula, mods, network};
+use baleya_core::net::join::{self, JoinTarget};
+use baleya_core::net::tunnel::{self, HostTunnel, TunnelEvent};
+use baleya_core::server::instance::{self, NewServer, ServerConfig};
+use baleya_core::server::runner::{self, RunningServer, ServerEvent};
+use baleya_core::server::stats::{self, PlayerEvent};
+use baleya_core::{
+    Launcher, Progress, Reporter, Source, content::mods, server::eula, server::network,
+};
 use gpui_kit::*;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
+pub mod prefs;
 mod realms;
 mod update;
 
@@ -80,7 +83,7 @@ impl RunStatus {
     }
 }
 
-/// Sharing a running server over the internet (see `baleya_core::tunnel`).
+/// Sharing a running server over the internet (see `baleya_core::net::tunnel`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TunnelState {
     Off,
@@ -106,7 +109,7 @@ enum Runner {
     },
     /// A realm this computer hosts; its server and tunnel live inside.
     Realm {
-        hosting: baleya_core::host::Hosting,
+        hosting: baleya_core::realm::host::Hosting,
         stage: RealmStage,
     },
 }
@@ -317,7 +320,7 @@ pub struct AppState {
     /// Why the join proxy is not running, if it is not.
     pub proxy_error: Option<SharedString>,
     pub auth: Auth,
-    drive: Option<baleya_core::onedrive::Drive>,
+    drive: Option<baleya_core::microsoft::onedrive::Drive>,
     pub realms: Vec<RealmView>,
     pub realms_loaded: bool,
     realms_loading: bool,
@@ -969,7 +972,7 @@ impl AppState {
     /// the macOS Dock; closing the window uses [`Self::begin_quit`] instead.
     /// Servers still running after the stop timeout are killed.
     pub fn stop_all_and_wait(&mut self) {
-        let hostings: Vec<baleya_core::host::Hosting> = self
+        let hostings: Vec<baleya_core::realm::host::Hosting> = self
             .sessions
             .values()
             .filter_map(|s| match s.runner()? {

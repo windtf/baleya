@@ -3,13 +3,13 @@
 
 use crate::pages::{MEMORY_CHOICES_MB, memory_index, memory_labels};
 use crate::state::{AppState, Page};
-use crate::{format, runtime, widgets};
-use baleya_core::curseforge::NO_KEY;
-use baleya_core::ids::ServerId;
-use baleya_core::modpack::{ModpackInstall, ModpackSource};
-use baleya_core::source::{
+use crate::{system::runtime, ui::format, ui::widgets};
+use baleya_core::content::curseforge::NO_KEY;
+use baleya_core::content::modpack::{ModpackInstall, ModpackSource};
+use baleya_core::content::source::{
     self, PackVersion, ProjectHit, ProjectKind, SearchQuery, SortBy, Source,
 };
+use baleya_core::ids::ServerId;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::form::{Field, Form};

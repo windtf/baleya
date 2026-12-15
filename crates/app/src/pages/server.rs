@@ -2,13 +2,13 @@
 
 use crate::pages::{MEMORY_CHOICES_MB, memory_index, memory_labels};
 use crate::state::{AppState, Page, RunStatus};
-use crate::{format, runtime, widgets};
-use baleya_core::eula::{self, EULA_URL};
+use crate::{system::runtime, ui::format, ui::widgets};
+use baleya_core::content::mods::{self, ModEntry};
 use baleya_core::ids::ServerId;
-use baleya_core::mods::{self, ModEntry};
-use baleya_core::properties::{COMMON_KEYS, ServerProperties};
-use baleya_core::stats::{Sampler, Usage};
-use baleya_core::{handoff, mojang, network};
+use baleya_core::server::eula::{self, EULA_URL};
+use baleya_core::server::properties::{COMMON_KEYS, ServerProperties};
+use baleya_core::server::stats::{Sampler, Usage};
+use baleya_core::{content::handoff, server::mojang, server::network};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::form::{Field, Form};

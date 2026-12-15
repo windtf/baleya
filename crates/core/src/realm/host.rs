@@ -12,13 +12,13 @@
 //! lock still held (players see "saving"), and then the lock is released.
 
 use crate::Launcher;
-use crate::hostlock::{self, Beat, HostLock, HostState, LockInfo, Me, Take, Timing};
 use crate::progress::{Progress, Reporter};
+use crate::realm::hostlock::{self, Beat, HostLock, HostState, LockInfo, Me, Take, Timing};
+use crate::realm::snapshot::{self, LocalState, Manifest, UploadError};
 use crate::realm::{self, Realm};
-use crate::runner::{self, RunningServer, ServerEvent};
-use crate::snapshot::{self, LocalState, Manifest, UploadError};
+use crate::server::runner::{self, RunningServer, ServerEvent};
 use crate::util::Retry;
-use crate::{eula, instance, network, tunnel};
+use crate::{net::tunnel, server::eula, server::instance, server::network};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

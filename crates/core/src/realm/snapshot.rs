@@ -18,7 +18,7 @@
 //! it from there. Everything else is uploaded, CurseForge files included.
 //!
 //! **Regions change a little at a time.** Region files are packed smaller
-//! (see [`crate::region`]). When one changes, only what changed in its
+//! (see [`crate::realm::region`]). When one changes, only what changed in its
 //! chunks uploads, as a patch on the copy already stored; readers apply the
 //! patches in order. To make a patch, each computer keeps a packed copy of
 //! every region as it last synced it, in `.baleya/synced`. Once the patches add up to the size of the copy itself, the
@@ -29,11 +29,11 @@
 //! each computer keeps what it last synced.
 
 use crate::Launcher;
-use crate::hostlock::{Beat, HostLock, LockInfo};
 use crate::ids::{Digest, Generation, ManifestId};
 use crate::progress::{self, Reporter};
-use crate::region;
-use crate::store::SharedStore;
+use crate::realm::hostlock::{Beat, HostLock, LockInfo};
+use crate::realm::region;
+use crate::realm::store::SharedStore;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -104,7 +104,7 @@ pub struct Patch {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Encoding {
-    /// A region file, packed by [`crate::region`].
+    /// A region file, packed by [`crate::realm::region`].
     Region,
 }
 
@@ -551,7 +551,7 @@ pub async fn upload(
             .filter_map(|(_, s)| s.as_deref().map(Digest::new))
             .collect();
         if !sha1s.is_empty() {
-            match crate::modrinth::files_by_sha1(launcher, &sha1s).await {
+            match crate::content::modrinth::files_by_sha1(launcher, &sha1s).await {
                 Ok(found) => {
                     for (sha256, (_, sha1)) in &new {
                         let file = sha1.as_deref().and_then(|s| found.get(&Digest::new(s)));
@@ -1054,8 +1054,8 @@ pub async fn prune(store: &SharedStore, keep: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hostlock::{self, Me, Take, Timing};
-    use crate::store::LocalStore;
+    use crate::realm::hostlock::{self, Me, Take, Timing};
+    use crate::realm::store::LocalStore;
     use std::sync::Arc;
 
     #[test]
@@ -1116,7 +1116,7 @@ mod tests {
         write(a.path(), "mods/x.jar", "jar");
         write(a.path(), "logs/latest.log", "log");
         write(a.path(), "eula.txt", "eula=true");
-        let region = crate::region::tests::sample();
+        let region = crate::realm::region::tests::sample();
         std::fs::create_dir_all(a.path().join("world/region")).unwrap();
         std::fs::write(a.path().join("world/region/r.0.0.mca"), &region).unwrap();
         let lock = host(&store, "a").await;
@@ -1169,7 +1169,7 @@ mod tests {
         assert!(packed.len() < region.len() / 4);
         let back = std::fs::read(b.path().join("world/region/r.0.0.mca")).unwrap();
         assert_eq!(
-            crate::region::unpack(&crate::region::pack(&back).unwrap())
+            crate::realm::region::unpack(&crate::realm::region::pack(&back).unwrap())
                 .unwrap()
                 .len(),
             back.len()
@@ -1208,7 +1208,7 @@ mod tests {
     }
     #[tokio::test]
     async fn a_changed_region_uploads_only_its_changed_chunks() {
-        use crate::region::{Region, tests::sample_changed};
+        use crate::realm::region::{Region, tests::sample_changed};
         let remote = tempfile::tempdir().unwrap();
         let store: SharedStore = Arc::new(LocalStore::new(remote.path()));
         let quiet = progress::silent();
@@ -1221,7 +1221,7 @@ mod tests {
         // A stores the region whole.
         let a = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(a.path().join("world/region")).unwrap();
-        std::fs::write(a.path().join(path), crate::region::tests::sample()).unwrap();
+        std::fs::write(a.path().join(path), crate::realm::region::tests::sample()).unwrap();
         let lock = host(&store, "a").await;
         let mut state = LocalState::load(a.path());
         let staged = stage(a.path(), &mut state).await.unwrap();

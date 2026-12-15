@@ -11,14 +11,19 @@
 //! which knows whether most mods run on a server, and skip the ones it says
 //! do not. A client-only mod would otherwise crash the server at start.
 
+use crate::content::source::Source;
 use crate::http::Hash;
 use crate::ids::Digest;
-use crate::instance::{self, ManualDownload, ModMeta, ModpackLink, NewServer, ServerConfig};
-use crate::loader::{self, LaunchTarget, Loader};
 use crate::progress::{self, Reporter};
-use crate::source::Source;
+use crate::server::instance::{
+    self, ManualDownload, ModMeta, ModpackLink, NewServer, ServerConfig,
+};
+use crate::server::loader::{self, LaunchTarget, Loader};
 use crate::util::RelPath;
-use crate::{Launcher, atlauncher, curseforge, ftb, modrinth, mods, mojang, technic};
+use crate::{
+    Launcher, content::atlauncher, content::curseforge, content::ftb, content::modrinth,
+    content::mods, content::technic, server::mojang,
+};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde::Deserialize;

@@ -59,16 +59,16 @@ pub const LOGO_TEAL: u32 = 0x33CCCC;
 
 /// Baleya's own pictures, by path.
 const OWN: &[(&str, &[u8])] = &[
-    (LOGO_LINES, include_bytes!("../assets/logo-lines.svg")),
-    (LOGO_ACCENT, include_bytes!("../assets/logo-accent.svg")),
+    (LOGO_LINES, include_bytes!("../../assets/logo-lines.svg")),
+    (LOGO_ACCENT, include_bytes!("../../assets/logo-accent.svg")),
     (
         SERVER_DEFAULT,
-        include_bytes!("../assets/unknown_server.png"),
+        include_bytes!("../../assets/unknown_server.png"),
     ),
 ];
 
 /// The window icon: the PNG Windows and macOS also use, at 256 pixels.
-pub const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+pub const ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
 
 pub struct AppAssets;
 

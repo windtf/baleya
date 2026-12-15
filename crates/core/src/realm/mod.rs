@@ -3,7 +3,7 @@
 //!
 //! A realm is a folder in Baleya's app folder in the owner's OneDrive
 //! (`Apps/Baleya/<name>`). The owner invites friends by email, which lets
-//! them open the folder, and gives them the realm's [code](code). A friend
+//! them open the folder, and gives them the realm's [code](RealmCode). A friend
 //! pastes the code into Baleya once ([`join`]); Baleya keeps the realms you
 //! joined in `.joined.json` in your own app folder, so every computer you
 //! sign in on knows them. (OneDrive's own "Shared with me" list does not
@@ -11,11 +11,17 @@
 //! computer, a realm has a server folder of its own under `servers/`, marked
 //! by `.baleya/realm.json`.
 
+pub mod host;
+pub mod hostlock;
+pub mod region;
+pub mod snapshot;
+pub mod store;
+
 use crate::Launcher;
 use crate::ids::Email;
-use crate::onedrive::{Drive, ItemRef, Permission};
-use crate::snapshot::LOCAL_DIR;
-use crate::store::{OneDriveStore, SharedStore};
+use crate::microsoft::onedrive::{Drive, ItemRef, Permission};
+use crate::realm::snapshot::LOCAL_DIR;
+use crate::realm::store::{OneDriveStore, SharedStore};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -81,7 +87,7 @@ impl Realm {
             mine: true,
             owner: None,
             at: None,
-            store: Arc::new(crate::store::LocalStore::new(folder)),
+            store: Arc::new(crate::realm::store::LocalStore::new(folder)),
         }
     }
 }
@@ -315,7 +321,7 @@ pub fn local_dir_or_new(launcher: &Launcher, realm: &Realm) -> Result<PathBuf> {
     if let Some(dir) = local_dir(launcher, realm) {
         return Ok(dir);
     }
-    let (id, _) = crate::instance::allocate(launcher, &realm.name)?;
+    let (id, _) = crate::server::instance::allocate(launcher, &realm.name)?;
     link(launcher, &id, realm)
 }
 
@@ -462,7 +468,7 @@ mod code_tests {
             mine: true,
             owner: None,
             at: Some(at.clone()),
-            store: Arc::new(crate::store::LocalStore::new("/nowhere")),
+            store: Arc::new(crate::realm::store::LocalStore::new("/nowhere")),
         };
         let code = RealmCode::of(&realm).unwrap().to_string();
         assert!(code.starts_with(CODE_PREFIX));

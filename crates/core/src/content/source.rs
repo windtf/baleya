@@ -4,8 +4,11 @@
 //! Every source returns the same types, so the UI treats them alike. Each
 //! source lives in its own module; the functions here pick the right one.
 
-use crate::loader::Loader;
-use crate::{Launcher, atlauncher, curseforge, ftb, modrinth, technic};
+use crate::server::loader::Loader;
+use crate::{
+    Launcher, content::atlauncher, content::curseforge, content::ftb, content::modrinth,
+    content::technic,
+};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt;

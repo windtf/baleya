@@ -2,13 +2,13 @@
 
 use anyhow::{Context, Result, bail};
 use baleya_core::Launcher;
-use baleya_core::account::Account;
-use baleya_core::host::{self, HostEvent, HostOptions, Start};
-use baleya_core::hostlock::{self, Holder, HostState, Me, Timing};
-use baleya_core::join::{self, Destination, JoinTarget};
-use baleya_core::onedrive::Drive;
+use baleya_core::microsoft::account::Account;
+use baleya_core::microsoft::onedrive::Drive;
+use baleya_core::net::join::{self, Destination, JoinTarget};
 use baleya_core::paths::Dirs;
 use baleya_core::realm;
+use baleya_core::realm::host::{self, HostEvent, HostOptions, Start};
+use baleya_core::realm::hostlock::{self, Holder, HostState, Me, Timing};
 use clap::Subcommand;
 use std::sync::Arc;
 use tokio::io::AsyncBufReadExt;
@@ -66,7 +66,7 @@ pub enum RealmAction {
     /// Play a realm: join localhost:35565 in Minecraft.
     Play {
         realm: String,
-        #[arg(long, default_value_t = baleya_core::join::PROXY_PORT)]
+        #[arg(long, default_value_t = baleya_core::net::join::PROXY_PORT)]
         port: u16,
     },
     /// Invite a friend by email (owner only). The email carries the realm's
@@ -382,7 +382,7 @@ fn print_holder(holder: &Holder) {
     }
 }
 
-fn describe(profile: &baleya_core::account::Profile) -> String {
+fn describe(profile: &baleya_core::microsoft::account::Profile) -> String {
     match &profile.email {
         Some(email) => format!("{} <{email}>", profile.name),
         None => profile.name.clone(),

@@ -6,11 +6,11 @@
 //! `ServerConfig::mods` adds what we know from Modrinth or CurseForge (title,
 //! icon, ids).
 
+use crate::content::source::Source;
 use crate::http::{self, Hash};
-use crate::instance::{ModMeta, ServerConfig};
 use crate::progress::{self, Reporter};
-use crate::source::Source;
-use crate::{Launcher, curseforge, modrinth};
+use crate::server::instance::{ModMeta, ServerConfig};
+use crate::{Launcher, content::curseforge, content::modrinth};
 use anyhow::{Context, Result, bail};
 use ferinth::structures::version::DependencyType;
 use std::collections::{HashSet, VecDeque};
@@ -397,7 +397,7 @@ pub async fn identify_unknown(
         by_hash.push((hash, entry.file_name.clone()));
     }
     let hashes: Vec<_> = by_hash.iter().map(|(h, _)| h.clone()).collect();
-    let versions = crate::modrinth::versions_by_sha1(launcher, &hashes).await?;
+    let versions = crate::content::modrinth::versions_by_sha1(launcher, &hashes).await?;
     let project_ids: Vec<String> = versions.values().map(|v| v.project_id.clone()).collect();
     let ids: Vec<&str> = project_ids.iter().map(String::as_str).collect();
     let projects = if ids.is_empty() {

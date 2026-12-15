@@ -1,7 +1,7 @@
 //! How players reach a server: its port and this computer's address on the
-//! local network. Over the internet, see [`crate::tunnel`].
+//! local network. Over the internet, see [`crate::net::tunnel`].
 
-use crate::properties::ServerProperties;
+use crate::server::properties::ServerProperties;
 use std::net::{IpAddr, UdpSocket};
 use std::path::Path;
 

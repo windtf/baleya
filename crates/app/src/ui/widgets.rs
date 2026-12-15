@@ -1,9 +1,9 @@
 //! Small pieces of UI shared by several pages.
 
-use crate::icons;
 use crate::state::RunStatus;
+use crate::ui::icons;
 use baleya_core::Launcher;
-use baleya_core::eula::EULA_URL;
+use baleya_core::server::eula::EULA_URL;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
@@ -38,7 +38,7 @@ pub fn project_icon(
             .text_color(theme.muted_foreground)
             .font_semibold()
             .text_size(size * 0.42)
-            .child(crate::format::initial(name))
+            .child(crate::ui::format::initial(name))
             .into_any_element(),
     }
 }
@@ -62,7 +62,7 @@ pub fn server_icon(
             return picture(path, size);
         }
     }
-    picture(crate::assets::SERVER_DEFAULT, size)
+    picture(crate::ui::assets::SERVER_DEFAULT, size)
 }
 
 /// An image as a square tile with rounded corners.
@@ -217,10 +217,10 @@ pub fn logo(size: gpui_kit::Pixels, cx: &gpui_kit::App) -> gpui_kit::Div {
         .relative()
         .flex_none()
         .size(size)
-        .child(layer(crate::assets::LOGO_LINES, cx.theme().foreground))
+        .child(layer(crate::ui::assets::LOGO_LINES, cx.theme().foreground))
         .child(layer(
-            crate::assets::LOGO_ACCENT,
-            gpui_kit::rgb(crate::assets::LOGO_TEAL).into(),
+            crate::ui::assets::LOGO_ACCENT,
+            gpui_kit::rgb(crate::ui::assets::LOGO_TEAL).into(),
         ))
 }
 

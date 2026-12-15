@@ -18,7 +18,7 @@
 //! the players' computers' clocks.
 
 use crate::ids::{AccountId, Generation};
-use crate::store::{Entry, SharedStore};
+use crate::realm::store::{Entry, SharedStore};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -473,17 +473,17 @@ mod tests {
 
     /// A store that, like OneDrive, records who created each file: here
     /// always the same account.
-    struct Signed(crate::store::LocalStore);
+    struct Signed(crate::realm::store::LocalStore);
 
     #[async_trait::async_trait]
-    impl crate::store::Store for Signed {
+    impl crate::realm::store::Store for Signed {
         fn now(&self) -> jiff::Timestamp {
             self.0.now()
         }
         async fn list(&self, dir: &str) -> Result<Vec<Entry>> {
             let mut entries = self.0.list(dir).await?;
             for entry in &mut entries {
-                entry.author = Some(crate::store::Author {
+                entry.author = Some(crate::realm::store::Author {
                     id: "A38CE7A03FF8BCC4".into(),
                     name: "Reyne".into(),
                 });
@@ -516,7 +516,7 @@ mod tests {
     #[tokio::test]
     async fn the_host_is_who_the_store_says_not_who_the_lock_says() {
         let dir = tempfile::tempdir().unwrap();
-        let store: SharedStore = Arc::new(Signed(crate::store::LocalStore::new(dir.path())));
+        let store: SharedStore = Arc::new(Signed(crate::realm::store::LocalStore::new(dir.path())));
         let timing = Timing::default();
         let liar = Me {
             account: AccountId::new("b0b"),
@@ -536,7 +536,7 @@ mod tests {
     #[tokio::test]
     async fn one_host_at_a_time_on_disk() {
         let dir = tempfile::tempdir().unwrap();
-        let store: SharedStore = Arc::new(crate::store::LocalStore::new(dir.path()));
+        let store: SharedStore = Arc::new(crate::realm::store::LocalStore::new(dir.path()));
         let timing = Timing {
             beat_every: Duration::from_millis(100),
             stale_after: Duration::from_secs(2),

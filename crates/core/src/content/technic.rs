@@ -12,11 +12,11 @@
 //! well-known packs is shown instead.
 
 use crate::Launcher;
-use crate::instance::ModpackLink;
-use crate::loader::Loader;
-use crate::modpack::{Overrides, PackPlan};
+use crate::content::modpack::{Overrides, PackPlan};
+use crate::content::source::{PackVersion, ProjectHit, SearchPage, SearchQuery, SortBy, Source};
 use crate::progress::{self, Reporter};
-use crate::source::{PackVersion, ProjectHit, SearchPage, SearchQuery, SortBy, Source};
+use crate::server::instance::ModpackLink;
+use crate::server::loader::Loader;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -366,7 +366,7 @@ fn inspect(archive: &Path, listed_version: &str) -> Result<Inspection> {
     let has_mods = relative
         .iter()
         .any(|n| n.starts_with("mods/") || n.starts_with("coremods/"));
-    let too_old = crate::loader::forge_is_jar_mod(&game_version);
+    let too_old = crate::server::loader::forge_is_jar_mod(&game_version);
     let (loader, loader_version, bundled_jar) = match detected {
         Some((loader, version)) if !(too_old && loader == Loader::Forge) => (loader, version, None),
         detected if has_mods => {

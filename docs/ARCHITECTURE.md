@@ -11,7 +11,22 @@ crates/cli    baleya-cli: a thin command-line front end
 crates/app    baleya: the GPUI desktop app
 ```
 
-**`baleya-core`** has one module per job:
+**`baleya-core`** keeps one module per job, in five folders:
+
+```text
+src/server/     making and running a server: mojang, java, loader,
+                instance, properties, eula, network, runner, stats, guard
+src/content/    mods and modpacks: source, modrinth, curseforge, ftb,
+                atlauncher, technic, modpack, mods, handoff
+src/microsoft/  sign-in and OneDrive: account, onedrive
+src/realm/      shared worlds: realm (mod.rs), host, hostlock, snapshot,
+                region, store
+src/net/        letting friends in: tunnel, join, handshake
+src/            shared pieces: http, ids, paths, progress, util
+```
+
+The modules, in the order a server needs them:
+
 
 - `mojang`: Minecraft versions and vanilla server jars.
 - `java`: downloads Temurin from the Adoptium API, one runtime per Java major
@@ -173,11 +188,14 @@ crates/app    baleya: the GPUI desktop app
 - `instance`, `properties`, `eula`: server folders and their files.
 
 **`baleya`** (the app) runs the core on a small background Tokio runtime and
-awaits its results from GPUI tasks (`runtime.rs`). `state/` holds the shared
-state: the servers, running consoles and installs in progress, so they survive
-moving between pages; `state/realms.rs` adds signing in, realms, hosting and
-playing. Each page is a file in `pages/`. Widgets come from GPUI
-Kit; icons are Lucide, and only the ones used are embedded (`assets.rs`).
+awaits its results from GPUI tasks (`system/runtime.rs`). `state/` holds the
+shared state: the servers, running consoles and installs in progress, so they
+survive moving between pages; `state/realms.rs` adds signing in, realms,
+hosting and playing, and `state/prefs.rs` the saved settings. Each page is a
+file in `pages/`. `ui/` holds the window's frame (`workspace.rs`) and the
+pieces pages share: widgets, icons, formatting and the theme. Widgets come
+from GPUI Kit; icons are Lucide, and only the ones used are embedded
+(`ui/assets.rs`). `system/update.rs` updates Baleya itself.
 
 ## Known limits
 

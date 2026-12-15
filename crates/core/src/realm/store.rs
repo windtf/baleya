@@ -9,7 +9,7 @@
 //! - [`OneDriveStore`]: a realm folder in someone's OneDrive.
 //! - [`LocalStore`]: a folder on disk, for tests.
 
-use crate::onedrive::{Drive, ItemRef};
+use crate::microsoft::onedrive::{Drive, ItemRef};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -35,7 +35,7 @@ pub struct Author {
     pub name: String,
 }
 
-fn author(item: &crate::onedrive::Item) -> Option<Author> {
+fn author(item: &crate::microsoft::onedrive::Item) -> Option<Author> {
     let user = item.created_by.as_ref()?.user.as_ref()?;
     Some(Author {
         id: user.id.clone()?,

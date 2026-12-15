@@ -9,11 +9,9 @@ on:
     # minutes on three systems, macOS at ten times the rate.
     branches: [main]
     paths:
-      - crates/core/src/tunnel.rs
-      - crates/core/src/join.rs
-      - crates/core/src/handshake.rs
+      - crates/core/src/net/**
       - crates/core/tests/tunnel_live.rs
-      - crates/core/src/runner.rs
+      - crates/core/src/server/runner.rs
       - tests/clients/**
       - .github/workflows/tunnel.yml
   workflow_dispatch:

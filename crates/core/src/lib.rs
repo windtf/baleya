@@ -6,49 +6,62 @@
 //! the resulting server as a child process. The GUI and the CLI are thin layers
 //! on top of [`Launcher`].
 
-pub mod account;
-pub mod atlauncher;
-pub mod curseforge;
-pub mod eula;
-pub mod ftb;
-pub mod guard;
-pub mod handoff;
-pub mod handshake;
-pub mod host;
-pub mod hostlock;
+// Shared pieces.
 pub mod http;
-pub mod icons;
 pub mod ids;
-pub mod instance;
-pub mod java;
-pub mod join;
-pub mod loader;
-pub mod modpack;
-pub mod modrinth;
-pub mod mods;
-pub mod mojang;
-pub mod network;
-pub mod onedrive;
 pub mod paths;
 pub mod progress;
-pub mod properties;
-pub mod realm;
-pub mod region;
-pub mod runner;
-pub mod snapshot;
-pub mod source;
-pub mod stats;
-pub mod store;
-pub mod technic;
-pub mod tunnel;
 pub mod util;
+
+/// Making and running a server on this computer.
+pub mod server {
+    pub mod eula;
+    pub mod guard;
+    pub mod icons;
+    pub mod instance;
+    pub mod java;
+    pub mod loader;
+    pub mod mojang;
+    pub mod network;
+    pub mod properties;
+    pub mod runner;
+    pub mod stats;
+}
+
+/// Mods and modpacks, from every place Baleya installs them.
+pub mod content {
+    pub mod atlauncher;
+    pub mod curseforge;
+    pub mod ftb;
+    pub mod handoff;
+    pub mod modpack;
+    pub mod modrinth;
+    pub mod mods;
+    pub mod source;
+    pub mod technic;
+}
+
+/// Microsoft sign-in and OneDrive, where realms live.
+pub mod microsoft {
+    pub mod account;
+    pub mod onedrive;
+}
+
+pub mod realm;
+
+/// Letting friends join: the tunnel, and the join proxy on this computer.
+pub mod net {
+    pub mod handshake;
+    pub mod join;
+    pub mod tunnel;
+}
 
 use std::sync::Arc;
 
-pub use instance::{NewServer, ServerConfig};
-pub use loader::{LaunchTarget, Loader, LoaderVersion};
+pub use content::source::Source;
 pub use progress::{Progress, Reporter};
-pub use source::Source;
+pub use server::instance::{NewServer, ServerConfig};
+pub use server::loader::{LaunchTarget, Loader, LoaderVersion};
 
 /// Shared handles every operation needs. Cheap to clone.
 #[derive(Clone)]

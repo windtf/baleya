@@ -2,7 +2,7 @@
 //!
 //! Baleya follows the system's appearance unless the user picks light or
 //! dark from the button in the sidebar. The choice is kept with the other
-//! [preferences](crate::prefs).
+//! [preferences](crate::state::prefs).
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;

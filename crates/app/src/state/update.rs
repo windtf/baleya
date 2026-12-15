@@ -1,7 +1,7 @@
 //! Finding, downloading and installing a newer Baleya.
 
 use super::AppState;
-use crate::{runtime, update};
+use crate::{system::runtime, system::update};
 use cargo_packager_updater::Update;
 use gpui_kit::*;
 use std::sync::Arc;

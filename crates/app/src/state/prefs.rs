@@ -1,6 +1,6 @@
 //! The app's own preferences, kept in `app.json` in Baleya's data folder.
 
-use crate::appearance::Appearance;
+use crate::ui::appearance::Appearance;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 

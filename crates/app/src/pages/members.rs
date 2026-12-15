@@ -1,8 +1,8 @@
 //! The Members dialog: the owner invites friends by email and removes them.
 
-use crate::runtime;
 use crate::state::AppState;
-use crate::widgets::Submit;
+use crate::system::runtime;
+use crate::ui::widgets::Submit;
 use baleya_core::realm::{self, Members, Realm};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,7 +15,7 @@ use gpui_kit::*;
 pub struct MembersForm {
     state: Entity<AppState>,
     confirm_delete: bool,
-    drive: baleya_core::onedrive::Drive,
+    drive: baleya_core::microsoft::onedrive::Drive,
     realm: Realm,
     email: Entity<InputState>,
     members: Option<Members>,
@@ -26,7 +26,7 @@ pub struct MembersForm {
 impl MembersForm {
     fn new(
         state: Entity<AppState>,
-        drive: baleya_core::onedrive::Drive,
+        drive: baleya_core::microsoft::onedrive::Drive,
         realm: Realm,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -56,7 +56,7 @@ impl MembersForm {
         &mut self,
         cx: &mut Context<Self>,
         change: impl FnOnce(
-            baleya_core::onedrive::Drive,
+            baleya_core::microsoft::onedrive::Drive,
             Realm,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,

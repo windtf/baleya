@@ -8,13 +8,13 @@
 //! are cut from the full id list and each pack's details are fetched.
 
 use crate::Launcher;
+use crate::content::modpack::{PackPlan, PlanFile, ServerSide};
+use crate::content::source::{PackVersion, ProjectHit, SearchPage, SearchQuery, SortBy, Source};
 use crate::http::Hash;
 use crate::ids::Digest;
-use crate::instance::{ManualDownload, ModpackLink};
-use crate::loader::Loader;
-use crate::modpack::{PackPlan, PlanFile, ServerSide};
 use crate::progress::{self, Reporter};
-use crate::source::{PackVersion, ProjectHit, SearchPage, SearchQuery, SortBy, Source};
+use crate::server::instance::{ManualDownload, ModpackLink};
+use crate::server::loader::Loader;
 use crate::util::RelPath;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;

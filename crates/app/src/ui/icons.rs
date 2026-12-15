@@ -4,7 +4,7 @@
 //! and the windows redraw when it arrives. Later requests are answered from
 //! memory, and later launches from the disk cache.
 
-use crate::runtime;
+use crate::system::runtime;
 use baleya_core::Launcher;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -36,7 +36,7 @@ pub fn get(launcher: &Launcher, url: &str, cx: &mut App) -> Option<Arc<std::path
         None => {}
     }
     // Already on disk from an earlier run: no download, no redraw needed.
-    let cached: PathBuf = baleya_core::icons::cache_path(launcher, url);
+    let cached: PathBuf = baleya_core::server::icons::cache_path(launcher, url);
     if cached.is_file() {
         let path: Arc<std::path::Path> = cached.into();
         cx.global_mut::<IconCache>()
@@ -49,7 +49,8 @@ pub fn get(launcher: &Launcher, url: &str, cx: &mut App) -> Option<Arc<std::path
         .insert(url.to_string(), Slot::Loading);
     let launcher = launcher.clone();
     let key = url.to_string();
-    let fetch = runtime::run(async move { baleya_core::icons::fetch(&launcher, &key).await });
+    let fetch =
+        runtime::run(async move { baleya_core::server::icons::fetch(&launcher, &key).await });
     let key = url.to_string();
     cx.spawn(async move |cx| {
         let result = fetch.await;

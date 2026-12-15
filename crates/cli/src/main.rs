@@ -2,12 +2,14 @@
 //! a screen, and testing installs.
 
 use anyhow::{Context, Result};
+use baleya_core::content::modpack::{self, ModpackInstall, ModpackSource};
+use baleya_core::content::source::{self, ProjectKind, SearchQuery, SortBy, Source};
 use baleya_core::ids::ServerId;
-use baleya_core::instance::{self, DEFAULT_MEMORY_MB};
-use baleya_core::modpack::{self, ModpackInstall, ModpackSource};
-use baleya_core::runner::{self, ServerEvent};
-use baleya_core::source::{self, ProjectKind, SearchQuery, SortBy, Source};
-use baleya_core::{Launcher, Loader, NewServer, Progress, Reporter, loader, mods, mojang};
+use baleya_core::server::instance::{self, DEFAULT_MEMORY_MB};
+use baleya_core::server::runner::{self, ServerEvent};
+use baleya_core::{
+    Launcher, Loader, NewServer, Progress, Reporter, content::mods, server::loader, server::mojang,
+};
 use clap::{Parser, Subcommand};
 use std::io::Write;
 use std::path::PathBuf;
@@ -113,7 +115,7 @@ enum Command {
     Join {
         /// The share code the friend's Baleya shows.
         code: String,
-        #[arg(long, default_value_t = baleya_core::join::PROXY_PORT)]
+        #[arg(long, default_value_t = baleya_core::net::join::PROXY_PORT)]
         port: u16,
     },
     /// Delete a server and its worlds.
@@ -164,7 +166,7 @@ fn parse_loader(s: &str) -> Result<Loader> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    baleya_core::guard::run_watchdog_if_asked();
+    baleya_core::server::guard::run_watchdog_if_asked();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
@@ -365,15 +367,15 @@ async fn main() -> Result<()> {
         } => {
             let mut config = instance::load(&launcher, &server)?;
             let (handle, mut events) = runner::start(&launcher, &mut config).await?;
-            let port = baleya_core::network::port(&config.dir(&launcher));
+            let port = baleya_core::server::network::port(&config.dir(&launcher));
             eprintln!(">> listening on port {port}");
             // Kept alive until the process exits.
             let _tunnel = if share {
-                let tunnel = baleya_core::tunnel::open(port, |event| match event {
-                    baleya_core::tunnel::TunnelEvent::Connected => {
+                let tunnel = baleya_core::net::tunnel::open(port, |event| match event {
+                    baleya_core::net::tunnel::TunnelEvent::Connected => {
                         eprintln!(">> tunnel connected: friends can join")
                     }
-                    baleya_core::tunnel::TunnelEvent::Failed(e) => {
+                    baleya_core::net::tunnel::TunnelEvent::Failed(e) => {
                         eprintln!(">> tunnel failed: {e}")
                     }
                 })
@@ -413,7 +415,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Join { code, port } => {
-            let target = baleya_core::join::JoinTarget::default();
+            let target = baleya_core::net::join::JoinTarget::default();
             if !target.set(&code) {
                 anyhow::bail!("{code} is not a share code");
             }
@@ -421,7 +423,7 @@ async fn main() -> Result<()> {
                 .await
                 .with_context(|| format!("port {port} is in use"))?;
             eprintln!("join localhost:{port} in Minecraft");
-            baleya_core::join::serve(listener, target).await?;
+            baleya_core::net::join::serve(listener, target).await?;
         }
         Command::Account { action } => realms::account(launcher.dirs(), action).await?,
         Command::Realm { action } => realms::realm(&launcher, action).await?,

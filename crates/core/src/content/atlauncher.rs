@@ -11,13 +11,13 @@
 //! from reading the published JSON.
 
 use crate::Launcher;
+use crate::content::modpack::{Overrides, PackPlan, PlanFile, ServerSide};
+use crate::content::source::{PackVersion, ProjectHit, SearchPage, SearchQuery, SortBy, Source};
 use crate::http::Hash;
 use crate::ids::Digest;
-use crate::instance::{ManualDownload, ModpackLink};
-use crate::loader::Loader;
-use crate::modpack::{Overrides, PackPlan, PlanFile, ServerSide};
 use crate::progress::{self, Reporter};
-use crate::source::{PackVersion, ProjectHit, SearchPage, SearchQuery, SortBy, Source};
+use crate::server::instance::{ManualDownload, ModpackLink};
+use crate::server::loader::Loader;
 use crate::util::RelPath;
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -275,7 +275,8 @@ impl Config {
     /// Whether a mod goes into the server jar itself. Before Forge had an
     /// installer, Forge was one such mod.
     fn is_jar_mod(&self, m: &Mod) -> bool {
-        m.kind == "jar" || (m.kind == "forge" && crate::loader::forge_is_jar_mod(&self.minecraft))
+        m.kind == "jar"
+            || (m.kind == "forge" && crate::server::loader::forge_is_jar_mod(&self.minecraft))
     }
 
     /// Strips the Minecraft version some Forge versions carry on either side

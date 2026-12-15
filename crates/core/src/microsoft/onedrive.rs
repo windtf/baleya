@@ -3,7 +3,7 @@
 //! Folders are addressed by drive and item ID, which works the same for a
 //! realm in your own OneDrive and one a friend shared with you.
 
-use crate::account::Account;
+use crate::microsoft::account::Account;
 use crate::util::Retry;
 use anyhow::{Context, Result, anyhow, bail};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};

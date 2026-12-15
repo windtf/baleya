@@ -1,7 +1,7 @@
 //! The Join a realm dialog: paste the code a friend sent to add their realm.
 
 use crate::state::AppState;
-use crate::widgets::Submit;
+use crate::ui::widgets::Submit;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -41,7 +41,8 @@ impl JoinForm {
         let code = match text.parse::<baleya_core::realm::RealmCode>() {
             Ok(code) => code,
             Err(error) => {
-                self.submit = Submit::Failed(crate::format::sentence(&error.to_string()).into());
+                self.submit =
+                    Submit::Failed(crate::ui::format::sentence(&error.to_string()).into());
                 cx.notify();
                 return;
             }

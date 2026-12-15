@@ -14,7 +14,7 @@ pub const MEMORY_CHOICES_MB: [u32; 7] = [2048, 3072, 4096, 6144, 8192, 12288, 16
 pub fn memory_labels() -> Vec<gpui_kit::SharedString> {
     MEMORY_CHOICES_MB
         .iter()
-        .map(|mb| crate::format::memory(*mb).into())
+        .map(|mb| crate::ui::format::memory(*mb).into())
         .collect()
 }
 

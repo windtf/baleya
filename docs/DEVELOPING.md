@@ -61,7 +61,7 @@ Installed copies of Baleya update themselves. At launch, Baleya fetches
 `latest.json` from the newest GitHub release. If that names a newer version,
 a card in the sidebar offers **Update and restart**. Baleya downloads the
 update, stops any running servers (they save first), installs it and starts
-again. The code is in `crates/app/src/update.rs`; it uses
+again. The code is in `crates/app/src/system/update.rs`; it uses
 [cargo-packager-updater](https://crates.io/crates/cargo-packager-updater).
 
 Only the copies that installers put in place update: the Windows installer's
