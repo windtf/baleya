@@ -303,8 +303,12 @@ Places where the code and the model differ on purpose, each written into
   lands. The code hears later, and until it does, it counts its lease from
   the heartbeat before. So it may fence before the model would, and the
   replay allows that: fencing early is always safe.
-- A host may read the locks just before its connection drops, then send
-  its lock or snapshot request offline. That request fails at once.
+- A host may read the locks or the realm just before its connection
+  drops. It then starts its server, which needs no network, or sends a
+  lock, snapshot or release request offline, which fails at once.
+- The model fences a millisecond early, to allow for clocks cut to whole
+  milliseconds. The code may still act on a lease one millisecond younger
+  than the fence time, so the replay tests freshness as the code does.
 - The code looks at its lease's age every `watch_every`, not at every
   moment, so the replay lets it fence that much late. The real margin
   covers this: a lease expires `max_delay` before the lock goes stale.
@@ -387,11 +391,17 @@ something sensible, not about breaking a rule:
   and the player was told the world was kept here. Everything was uploaded
   by then; hosting is simply done.
 
-Replaying the runs found one mistake in the model itself. A host that
-fenced still counted a heartbeat it had sent under its old lock, so after
-it took a new lock it could never send another. The code forgets that
-heartbeat, as it should. Now the model does too (in `HostLock.tla` and in
-proof A), and both promises still hold.
+Replaying the runs found that the TLA+ model had drifted from the code.
+A host that fenced still counted a heartbeat, or a snapshot, it had sent
+under its old lock, so after it took a new lock it could never send
+another. The code forgets them, and uploads the world again when a
+snapshot was never confirmed. Fixing that in the model uncovered two
+more places where the model was behind the code, which a stuck host had
+hidden until then: the model built a snapshot on the host's base rather
+than on the newest snapshot its world holds, and it did not wait, after
+taking its lock back, for snapshots sent under the old lock to land. The
+code does both, and so does proof A, which tracks what each world holds.
+Now `HostLock.tla` does too, and TLC finds both promises still hold.
 
 ## Tests
 

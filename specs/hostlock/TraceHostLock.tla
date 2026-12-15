@@ -114,6 +114,22 @@ Offline(h, from, to, g) ==
     /\ st' = [st EXCEPT ![h].phase = to, ![h].takeBack = FALSE]
     /\ UNCHANGED <<now, locks, hb, snaps, forked>>
 
+\* The code's own test of its lease: younger than the fence time. The model
+\* fences a millisecond early, for clocks cut to whole milliseconds; a host
+\* may still act on a lease that old.
+Fresh(h) == now - st[h].lastOk < TraceFence
+
+\* HL!Release, but the host may be offline: the listing came back just
+\* before the connection dropped, and the request fails at once.
+ReleaseOn(h) ==
+    /\ st[h].phase = "flushing" /\ st[h].awake /\ Fresh(h)
+    /\ ~st[h].dirty /\ ~st[h].publishing /\ ~st[h].beating /\ now >= st[h].loadAt
+    /\ IF HL!Newer(st[h].gen)
+       THEN UNCHANGED msgs
+       ELSE HL!Send(HL!Request("release", h, st[h].gen))
+    /\ st' = [st EXCEPT ![h].phase = "idle"]
+    /\ UNCHANGED <<now, locks, hb, snaps, forked>>
+
 \* HostLock's Publish, as the code does it. The code publishes only a world
 \* that changed, so the step itself says players changed it (HL!Play), and
 \* the replay need not guess when. Before publishing, it reads the
@@ -123,13 +139,15 @@ Offline(h, from, to, g) ==
 PublishOn(h, id, parent) ==
     \* Awake, but maybe offline: then the request fails at once, and the
     \* listing before it came back just before the connection dropped.
-    /\ st[h].phase \in {"running", "flushing"} /\ st[h].awake /\ HL!Fresh(h)
+    /\ st[h].phase \in {"running", "flushing"} /\ st[h].awake /\ Fresh(h)
+    /\ now >= st[h].loadAt
     /\ ~st[h].publishing
     /\ parent = HL!Newest
     /\ id[1] = st[h].gen /\ id[2] > st[h].seq /\ ~HL!Newer(st[h].gen)
     /\ HL!Send([HL!Request("snap", h, st[h].gen) EXCEPT !.id = id, !.parent = parent])
     /\ st' = [st EXCEPT ![h].seq = id[2], ![h].dirty = FALSE,
-                        ![h].publishing = TRUE, ![h].base = parent]
+                        ![h].publishing = TRUE, ![h].base = parent,
+                        ![h].mine = @ \cup {id}]
     /\ UNCHANGED <<now, locks, hb, snaps, forked>>
 
 Sends(kind, h, g) == \E m \in msgs' : m.kind = kind /\ m.from = h /\ m.gen = g /\ m \notin msgs
@@ -198,10 +216,10 @@ Do(e) ==
          \* network.
          [] e.action = "Load" ->
               /\ HL!Newest = e.snap
-              /\ st[h].phase = "loading" /\ st[h].awake /\ HL!Fresh(h)
+              /\ st[h].phase = "loading" /\ st[h].awake /\ Fresh(h)
               /\ now >= st[h].loadAt
               /\ st' = [st EXCEPT ![h].phase = "running", ![h].base = HL!Newest,
-                                  ![h].dirty = FALSE]
+                                  ![h].dirty = FALSE, ![h].mine = {}]
               /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
          [] e.action = "Beat" ->
               \/ HL!Beat(h) /\ Sends("beat", h, g)
@@ -230,16 +248,16 @@ Do(e) ==
          [] e.action = "Stop" ->
               HL!Stop(h)
          [] e.action = "Release" ->
-              \/ HL!Release(h) /\ Sends("release", h, g)
+              \/ ReleaseOn(h) /\ Sends("release", h, g)
               \* Asked to stop before the server started: nothing was played,
               \* so there is nothing to upload first.
-              \/ /\ st[h].phase = "loading" /\ HL!Ready(h) /\ HL!Fresh(h)
+              \/ /\ st[h].phase = "loading" /\ HL!Ready(h) /\ Fresh(h)
                  /\ ~st[h].beating /\ now >= st[h].loadAt /\ ~HL!Newer(g)
                  /\ HL!Send(HL!Request("release", h, g))
                  /\ st' = [st EXCEPT ![h].phase = "idle"]
                  /\ UNCHANGED <<now, locks, hb, snaps, forked>>
          [] e.action = "ReleaseLost" ->
-              HL!Release(h) /\ HL!Newer(st[h].gen)
+              ReleaseOn(h) /\ HL!Newer(st[h].gen)
          [] e.action = "Released" ->
               Landed("release", h, g)
          \* The code fences when the lease it knows of runs out. That can be
@@ -248,7 +266,9 @@ Do(e) ==
          [] e.action = "SelfFence" ->
               \/ /\ st[h].phase \in HL!Leased /\ st[h].awake
                  /\ now - known[h] >= TraceFence - 1
-                 /\ st' = [st EXCEPT ![h].phase = "fenced", ![h].beating = FALSE]
+                 /\ st' = [st EXCEPT ![h].phase = "fenced", ![h].beating = FALSE,
+                                     ![h].publishing = FALSE,
+                                     ![h].dirty = @ \/ st[h].publishing]
                  /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
               \* Noticed twice: by the heartbeat and by an upload.
               \/ st[h].phase \in {"fenced", "retaking"} /\ UNCHANGED model

@@ -105,7 +105,7 @@ Init ==
                               base |-> First, dirty |-> FALSE, lastOk |-> 0,
                               awake |-> TRUE, online |-> TRUE,
                               beating |-> FALSE, publishing |-> FALSE,
-                              takeBack |-> FALSE, loadAt |-> 0]]
+                              takeBack |-> FALSE, loadAt |-> 0, mine |-> {}]]
     /\ forked = FALSE
 
 Serving(h) == st[h].phase = "running" /\ st[h].awake
@@ -142,7 +142,7 @@ Load(h) ==
     /\ st[h].phase = "loading" /\ Ready(h) /\ Fresh(h)
     /\ now >= st[h].loadAt
     /\ st' = [st EXCEPT ![h].phase = "running", ![h].base = Newest,
-                        ![h].dirty = FALSE]
+                        ![h].dirty = FALSE, ![h].mine = {}]
     /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
 
 \* Players change the world.
@@ -160,17 +160,24 @@ Beat(h) ==
             /\ st' = [st EXCEPT ![h].beating = TRUE]
     /\ UNCHANGED <<now, locks, hb, snaps, forked>>
 
-\* snapshot::upload: check for a newer lock, then publish a snapshot built
-\* on the host's base.
+\* What the world here holds: the snapshot it loaded, and every one it
+\* published since, whether or not it heard that it landed.
+Holds(h, id) == id = st[h].base \/ id \in st[h].mine
+
+\* snapshot::upload: check for a newer lock, read the newest snapshot, then
+\* publish a snapshot built on it, if the world here holds it. Under a live
+\* lease it always does; if not, the snapshot builds on the host's base,
+\* and NoFork says so.
 Publish(h) ==
     /\ st[h].phase \in {"running", "flushing"} /\ Ready(h) /\ Fresh(h)
-    /\ st[h].dirty /\ ~st[h].publishing /\ st[h].seq < MaxSeq
+    /\ st[h].dirty /\ ~st[h].publishing /\ st[h].seq < MaxSeq /\ now >= st[h].loadAt
     /\ IF Newer(st[h].gen)
        THEN st' = Lost(h) /\ UNCHANGED msgs
-       ELSE /\ Send([Request("snap", h, st[h].gen) EXCEPT
-                        !.id = <<st[h].gen, st[h].seq + 1>>, !.parent = st[h].base])
-            /\ st' = [st EXCEPT ![h].seq = @ + 1, ![h].dirty = FALSE,
-                                ![h].publishing = TRUE]
+       ELSE LET id == <<st[h].gen, st[h].seq + 1>>
+                parent == IF Holds(h, Newest) THEN Newest ELSE st[h].base
+            IN /\ Send([Request("snap", h, st[h].gen) EXCEPT !.id = id, !.parent = parent])
+               /\ st' = [st EXCEPT ![h].seq = @ + 1, ![h].dirty = FALSE,
+                                   ![h].publishing = TRUE, ![h].mine = @ \cup {id}]
     /\ UNCHANGED <<now, locks, hb, snaps, forked>>
 
 \* The player clicks Stop: the server stops; the world is uploaded next.
@@ -182,7 +189,7 @@ Stop(h) ==
 \* Lease::release: after the last upload, stop beating, then let go.
 Release(h) ==
     /\ st[h].phase = "flushing" /\ Ready(h) /\ Fresh(h)
-    /\ ~st[h].dirty /\ ~st[h].publishing /\ ~st[h].beating
+    /\ ~st[h].dirty /\ ~st[h].publishing /\ ~st[h].beating /\ now >= st[h].loadAt
     /\ IF Newer(st[h].gen)
        THEN UNCHANGED msgs
        ELSE Send(Request("release", h, st[h].gen))
@@ -193,8 +200,12 @@ Release(h) ==
 SelfFence(h) ==
     /\ SelfFencing /\ st[h].phase \in Leased /\ st[h].awake
     /\ now - st[h].lastOk >= Fence
-    \* Heartbeats are kept per lock: one still on its way no longer counts.
-    /\ st' = [st EXCEPT ![h].phase = "fenced", ![h].beating = FALSE]
+    \* Heartbeats and snapshots are kept per lock: one still on its way no
+    \* longer counts. A snapshot not yet confirmed may not have landed, so
+    \* the world counts as changed.
+    /\ st' = [st EXCEPT ![h].phase = "fenced", ![h].beating = FALSE,
+                        ![h].publishing = FALSE,
+                        ![h].dirty = @ \/ st[h].publishing]
     /\ UNCHANGED <<now, locks, hb, snaps, msgs, forked>>
 
 \* Back online after fencing. If nobody took a newer lock, take the next
@@ -259,9 +270,12 @@ ApplyLock(m) ==
                                        ![m.from].loadAt = IF st[m.from].takeBack
                                                           THEN m.sent + MaxDelay + 1
                                                           ELSE 0]
+                       \* Snapshots sent before the lease ran out may still
+                       \* land: wait for them before uploading again.
                        [] Waiting(m.from, "retaking") ->
                             [st EXCEPT ![m.from].phase = "flushing", ![m.from].gen = m.gen,
-                                       ![m.from].seq = 0, ![m.from].lastOk = m.sent]
+                                       ![m.from].seq = 0, ![m.from].lastOk = m.sent,
+                                       ![m.from].loadAt = m.sent + MaxDelay + 1]
                        [] OTHER -> st
        ELSE /\ UNCHANGED <<locks, hb>>
             /\ st' = CASE Waiting(m.from, "taking") ->
@@ -361,20 +375,20 @@ Symmetry == Permutations(Hosts)
 \*    it with counts the same as any older one;
 \*  - only the newest lock's heartbeat, and only the newest snapshot (names
 \*    never repeat: each lock has one holder, who numbers upward);
-\*  - of a snapshot a host builds on, only whether it is the newest: the
+\*  - of what a host's world holds, only whether it holds the newest: the
 \*    newest only moves forward, so an older one never becomes it again;
-\*  - nothing of what an idle host last held, and the settling wait only
-\*    while loading.
+\*  - nothing of what an idle host last held, and a settling wait only
+\*    while it lasts.
 Age(t, cap) == IF now - t > cap THEN cap + 1 ELSE now - t
 Seen(h) ==
     LET s == st[h] IN
     IF s.phase = "idle"
     THEN [awake |-> s.awake, online |-> s.online, beating |-> s.beating]
     ELSE [phase |-> s.phase, gen |-> s.gen, seq |-> s.seq,
-          onNewest |-> s.base = Newest, dirty |-> s.dirty,
+          holdsNewest |-> Holds(h, Newest), dirty |-> s.dirty,
           lastOk |-> Age(s.lastOk, Fence), awake |-> s.awake, online |-> s.online,
           beating |-> s.beating, publishing |-> s.publishing,
-          wait |-> IF s.phase = "loading" /\ s.loadAt > now THEN s.loadAt - now ELSE 0]
+          wait |-> IF s.loadAt > now THEN s.loadAt - now ELSE 0]
 View ==
     << locks,
        IF Highest = 0 THEN <<>> ELSE <<hb[Highest].released, Age(hb[Highest].at, Stale)>>,
