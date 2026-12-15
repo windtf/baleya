@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 /// <root>/servers/<id>/      one folder per server; the server runs here
 /// <root>/java/<major>/      managed Java runtimes
 /// <root>/cache/             downloaded installers and modpacks
+/// <root>/logs/              Baleya's own log, one file a day
 /// ```
 #[derive(Clone, Debug)]
 pub struct Dirs {
@@ -31,7 +32,7 @@ impl Dirs {
     }
 
     pub fn create_all(&self) -> Result<()> {
-        for dir in [self.servers(), self.java(), self.cache()] {
+        for dir in [self.servers(), self.java(), self.cache(), self.logs()] {
             std::fs::create_dir_all(&dir)
                 .with_context(|| format!("could not create {}", dir.display()))?;
         }
@@ -52,5 +53,9 @@ impl Dirs {
 
     pub fn cache(&self) -> PathBuf {
         self.root.join("cache")
+    }
+
+    pub fn logs(&self) -> PathBuf {
+        self.root.join("logs")
     }
 }

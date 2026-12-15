@@ -9,6 +9,7 @@
 // Shared pieces.
 pub mod http;
 pub mod ids;
+pub mod logs;
 pub mod paths;
 pub mod progress;
 pub mod remote;

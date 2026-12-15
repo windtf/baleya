@@ -344,6 +344,13 @@ impl AppState {
     pub fn new(launcher: Launcher) -> Self {
         let servers = instance::list(&launcher).unwrap_or_default();
         let prefs = Prefs::load(launcher.dirs().root());
+        // Said once, on the launch after a crash.
+        let crashed = baleya_core::logs::take_crash(launcher.dirs(), "baleya").map(|what| {
+            SharedString::from(format!(
+                "Baleya closed after an error last time: {what}. The details are in \
+                 the log; the Guide page has a button that opens it."
+            ))
+        });
         Self {
             launcher,
             page: Page::Servers,
@@ -351,7 +358,7 @@ impl AppState {
             sessions: HashMap::new(),
             jobs: Vec::new(),
             next_job: 0,
-            notice: None,
+            notice: crashed.map(|message| (message, true)),
             prefs,
             open_mods_for: None,
             quitting: false,
@@ -534,8 +541,11 @@ impl AppState {
         cx.notify();
     }
 
+    /// Shows an error to the user, and writes it to the log.
     pub fn notify_error(&mut self, message: impl Into<SharedString>) {
-        self.notice = Some((message.into(), true));
+        let message = message.into();
+        tracing::warn!("shown to the user: {message}");
+        self.notice = Some((message, true));
     }
 
     pub fn notify_info(&mut self, message: impl Into<SharedString>) {

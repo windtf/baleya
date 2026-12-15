@@ -22,7 +22,8 @@ src/microsoft/  sign-in and OneDrive: account, onedrive
 src/realm/      shared worlds: realm (mod.rs), host, hostlock, snapshot,
                 region, store
 src/net/        letting friends in: tunnel, join, handshake
-src/            shared pieces: http, ids, paths, progress, remote, util
+src/            shared pieces: http, ids, logs, paths, progress, remote,
+                util
 ```
 
 The modules, in the order a server needs them:
@@ -195,6 +196,16 @@ The modules, in the order a server needs them:
 - `runner`: starts the server, streams its console, sends commands, and stops
   it (sends `stop`, then kills it if it has not exited after 60 seconds).
 - `instance`, `properties`, `eula`: server folders and their files.
+
+**Logs.** `logs` writes Baleya's own log to `<data>/logs/`, one file a day
+for seven days, for the app (`baleya.*.log`) and the CLI (`baleya-cli.*.log`).
+Lines go straight to the file, not through a background thread, so the last
+lines before a crash survive. A panic is logged with its place and a
+backtrace. A panic on the main thread also leaves a note that the next
+launch reports, and on Windows, where release builds have no console, it
+shows a message box (`system/crash.rs`). Hosting logs each step it reports;
+server console lines stay in the server's own `logs/`. Nothing is sent
+anywhere.
 
 **`baleya`** (the app) runs the core on a small background Tokio runtime and
 awaits its results from GPUI tasks (`system/runtime.rs`). `state/` holds the

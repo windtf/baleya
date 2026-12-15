@@ -8,6 +8,7 @@ mod pages;
 mod state;
 /// Running in the background, and updating Baleya itself.
 mod system {
+    pub mod crash;
     pub mod runtime;
     pub mod update;
 }
@@ -27,19 +28,22 @@ fn main() {
     // Baleya's executable doubles as the watchdog that stops servers if
     // Baleya is force-quit.
     baleya_core::server::guard::run_watchdog_if_asked();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        )
-        .init();
-
-    let launcher = match baleya_core::Launcher::new() {
-        Ok(launcher) => launcher,
-        Err(error) => {
-            eprintln!("Baleya could not create its data folder: {error:#}");
-            std::process::exit(1);
-        }
-    };
+    let launcher =
+        match baleya_core::paths::Dirs::from_env().and_then(baleya_core::Launcher::with_dirs) {
+            Ok(launcher) => launcher,
+            Err(error) => {
+                system::crash::show(&format!(
+                    "Baleya could not create its data folder: {error:#}"
+                ));
+                std::process::exit(1);
+            }
+        };
+    // The log is on this computer only. Debug builds also print it.
+    let dirs = launcher.dirs();
+    if let Err(error) = baleya_core::logs::start(dirs, "baleya", cfg!(debug_assertions)) {
+        eprintln!("{error:#}");
+    }
+    baleya_core::logs::on_panic(dirs, "baleya", system::crash::show);
 
     gpui_kit::application()
         .with_assets(ui::assets::AppAssets)

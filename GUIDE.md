@@ -216,6 +216,13 @@ loader and the same mods as the realm. The **Mods** tab lists them.
 **Saving fails.** Baleya tries again by itself. If it keeps failing, check
 your internet connection and that your OneDrive isn't full.
 
+**Something else went wrong.** Baleya writes down what it does in a log on
+your computer, one file a day, and keeps the last seven days. To find it,
+open the **Guide** page and click **Open logs folder** at the top. If you
+ask for help, send the newest file. Baleya never sends the log anywhere by
+itself. It names your realms and the folders on your computer, so look it
+over before you share it.
+
 ## Command line
 
 Everything above also works from a terminal with `baleya-cli`. For example,

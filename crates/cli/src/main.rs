@@ -167,14 +167,13 @@ fn parse_loader(s: &str) -> Result<Loader> {
 #[tokio::main]
 async fn main() -> Result<()> {
     baleya_core::server::guard::run_watchdog_if_asked();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
     let cli = Cli::parse();
     let launcher = Launcher::new()?;
+    // The same log as the app's, in its own files; warnings also print.
+    if let Err(error) = baleya_core::logs::start(launcher.dirs(), "baleya-cli", true) {
+        eprintln!("{error:#}");
+    }
+    baleya_core::logs::on_panic(launcher.dirs(), "baleya-cli", |_| {});
 
     match cli.command {
         Command::Versions => {

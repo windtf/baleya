@@ -41,6 +41,19 @@ pub fn render(state: &Entity<AppState>, back: bool, cx: &mut App) -> impl IntoEl
                         ),
                     )
                 })
+                .child({
+                    // Something went wrong? The log says what Baleya did.
+                    let logs = state.read(cx).launcher().dirs().logs();
+                    div().flex().child(
+                        Button::new("open-logs")
+                            .small()
+                            .outline()
+                            .icon(Icon::new(Lucide::FolderOpen))
+                            .label("Open logs folder")
+                            .tooltip("Baleya's log of what it did, kept for seven days")
+                            .on_click(move |_, _, cx| cx.open_with_system(&logs)),
+                    )
+                })
                 .child(
                     TextView::markdown("guide-text", GUIDE)
                         .selectable(true)

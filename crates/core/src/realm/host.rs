@@ -64,6 +64,31 @@ pub enum HostEvent {
     Ended(Result<(), String>),
 }
 
+/// Writes what hosting does to Baleya's log, so a failed session can be
+/// pieced together afterwards. Console lines are not copied: the server
+/// keeps its own log, in `logs/` in its folder.
+fn log(realm: &str, event: &HostEvent) {
+    match event {
+        HostEvent::Status(text) => tracing::info!("{realm}: {text}"),
+        HostEvent::Progress(_) | HostEvent::Console(_) => {}
+        HostEvent::Ready { port } => tracing::info!("{realm}: the server is up on port {port}"),
+        HostEvent::Tunnel(host) => tracing::info!("{realm}: friends can join through {host}"),
+        HostEvent::TunnelDown(why) => tracing::warn!("{realm}: the tunnel is down: {why}"),
+        HostEvent::Saving => tracing::info!("{realm}: the server stopped; saving the world"),
+        HostEvent::Saved { files, bytes } => {
+            tracing::info!("{realm}: saved {files} changed files, {bytes} bytes sent")
+        }
+        HostEvent::SaveFailed(why) => tracing::warn!("{realm}: saving failed: {why}"),
+        HostEvent::Lost(by) => tracing::warn!(
+            "{realm}: {} took over hosting (lock {}); stopped without uploading",
+            by.name,
+            by.generation
+        ),
+        HostEvent::Ended(Ok(())) => tracing::info!("{realm}: hosting ended"),
+        HostEvent::Ended(Err(why)) => tracing::error!("{realm}: hosting ended: {why}"),
+    }
+}
+
 /// Settings for hosting.
 #[derive(Clone, Debug)]
 pub struct HostOptions {
@@ -194,9 +219,11 @@ pub async fn start(
     // Boxed as `Send` here, where the compiler can see it is.
     let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> =
         Box::pin(session.run(lease, stop_rx));
+    let name = realm.name.clone();
     tokio::spawn(async move {
-        let ended = run.await;
-        let _ = events.send(HostEvent::Ended(ended.map_err(|e| format!("{e:#}"))));
+        let ended = HostEvent::Ended(run.await.map_err(|e| format!("{e:#}")));
+        log(&name, &ended);
+        let _ = events.send(ended);
         let _ = done_tx.send(true);
     });
     Ok(Start::Hosting(hosting, rx))
@@ -279,6 +306,7 @@ fn is_saved_line(line: &str) -> bool {
 
 impl Session {
     fn say(&self, event: HostEvent) {
+        log(&self.realm.name, &event);
         let _ = self.events.send(event);
     }
 

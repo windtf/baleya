@@ -157,6 +157,11 @@ app, driven on a virtual display.
 
 Not yet tested by hand on macOS or Windows, though CI builds on both.
 
+Baleya's log is in `<data>/logs/` (`BALEYA_HOME` moves `<data>`). It
+records what Baleya does at the `info` level and warnings from libraries;
+`RUST_LOG=debug` records more. The CLI and debug builds of the app also
+print warnings to the terminal.
+
 Types and tests do different jobs. Types keep rules that would quietly
 corrupt data if broken, such as a path that leaves its folder or an upload
 by a host that lost its lock (see [ARCHITECTURE.md](ARCHITECTURE.md)).
