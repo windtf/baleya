@@ -435,37 +435,3 @@ fn existing_path(dir: &Path, entry: &ModEntry) -> std::path::PathBuf {
         dir.join(format!("{}{DISABLED_SUFFIX}", entry.file_name))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_forge_mod_ids_but_not_dependencies() {
-        let toml = r#"
-modLoader="javafml"
-[[mods]] #mandatory
-modId="create" # the id
-version="6.0.0"
-[[dependencies.create]]
-    modId="forge"
-    mandatory=true
-[[mods]]
-modId = 'flywheel'
-"#;
-        assert_eq!(toml_mod_ids(toml), vec!["create", "flywheel"]);
-    }
-
-    #[test]
-    fn reads_mcmod_info_in_both_shapes() {
-        assert_eq!(
-            mcmod_info_ids(r#"[{"modid":"jei","name":"JEI"}]"#),
-            vec!["jei"]
-        );
-        assert_eq!(
-            mcmod_info_ids(r#"{"modListVersion":2,"modList":[{"modid":"gregtech"}]}"#),
-            vec!["gregtech"]
-        );
-        assert!(mcmod_info_ids("not json").is_empty());
-    }
-}

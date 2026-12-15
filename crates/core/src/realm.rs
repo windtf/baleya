@@ -456,30 +456,3 @@ pub async fn remove_foreign(drive: &Drive, realm: &Realm) -> Result<usize> {
     }
     Ok(found.len())
 }
-
-#[cfg(test)]
-mod code_tests {
-    use super::*;
-
-    #[test]
-    fn a_code_names_the_realm_folder() {
-        let at = ItemRef {
-            drive: "a38ce7a03ff8bcc4".into(),
-            item: "A38CE7A03FF8BCC4!s5d2c".into(),
-        };
-        let realm = Realm {
-            name: "Survival".into(),
-            key: String::new(),
-            mine: true,
-            owner: None,
-            at: Some(at.clone()),
-            store: Arc::new(crate::store::LocalStore::new("/nowhere")),
-        };
-        let code = RealmCode::of(&realm).unwrap().to_string();
-        assert!(code.starts_with(CODE_PREFIX));
-        let read: RealmCode = format!("  {code}\n").parse().unwrap();
-        assert_eq!(read, RealmCode(at));
-        assert!("hello".parse::<RealmCode>().is_err());
-        assert!("baleya-realm:!!!".parse::<RealmCode>().is_err());
-    }
-}

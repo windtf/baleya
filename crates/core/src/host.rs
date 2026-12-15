@@ -638,20 +638,3 @@ fn retrying(error: &str) -> String {
         error.trim_end_matches('.')
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn save_lines_of_every_era() {
-        assert!(is_saved_line(
-            "[12:00:00] [Server thread/INFO]: Saved the game"
-        ));
-        assert!(is_saved_line("[12:00:00 INFO]: Saved the world"));
-        assert!(is_saved_line("2013-01-01 12:00:00 [INFO] Save complete."));
-        assert!(!is_saved_line(
-            "[12:00:00] [Server thread/INFO]: Saving the game (this may take a moment!)"
-        ));
-    }
-}

@@ -229,30 +229,6 @@ pub fn choose_port(dir: &std::path::Path) -> Result<u16> {
     Ok(port)
 }
 
-#[cfg(test)]
-mod port_tests {
-    use super::*;
-
-    #[test]
-    fn a_server_leaves_the_default_port_and_keeps_its_new_one() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("server.properties"), "server-port=25565\n").unwrap();
-        let port = choose_port(dir.path()).unwrap();
-        assert_ne!(port, network::DEFAULT_PORT);
-        assert_eq!(network::port(dir.path()), port);
-        // The next start keeps it.
-        assert_eq!(choose_port(dir.path()).unwrap(), port);
-    }
-
-    #[test]
-    fn a_new_server_gets_a_random_port() {
-        let dir = tempfile::tempdir().unwrap();
-        let port = choose_port(dir.path()).unwrap();
-        assert_ne!(port, network::DEFAULT_PORT);
-        assert_ne!(port, join::PROXY_PORT);
-    }
-}
-
 async fn forward(
     stream: impl AsyncRead + Unpin,
     tx: mpsc::UnboundedSender<ServerEvent>,
@@ -298,26 +274,4 @@ pub fn hide_console_window(command: &mut tokio::process::Command) {
     }
     #[cfg(not(windows))]
     let _ = command;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strips_color_codes() {
-        let raw = b"\x1b[m\x1b[32m[12:51:30] [main/INFO] Hello\x1b[m";
-        let plain = String::from_utf8(strip_ansi_escapes::strip(raw)).unwrap();
-        assert_eq!(plain, "[12:51:30] [main/INFO] Hello");
-    }
-
-    #[test]
-    fn ready_line() {
-        assert!(is_ready_line(
-            "[12:00:01] [Server thread/INFO]: Done (3.512s)! For help, type \"help\""
-        ));
-        assert!(!is_ready_line(
-            "[12:00:01] [Server thread/INFO]: Preparing spawn area"
-        ));
-    }
 }

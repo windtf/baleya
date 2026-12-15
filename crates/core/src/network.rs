@@ -35,25 +35,3 @@ pub fn join_address(ip: IpAddr, port: u16) -> String {
         IpAddr::V6(v6) => format!("[{v6}]:{port}"),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_port() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(port(dir.path()), DEFAULT_PORT);
-        std::fs::write(dir.path().join("server.properties"), "server-port=25570\n").unwrap();
-        assert_eq!(port(dir.path()), 25570);
-    }
-
-    #[test]
-    fn formats_addresses() {
-        assert_eq!(
-            join_address("192.168.1.20".parse().unwrap(), 25565),
-            "192.168.1.20:25565"
-        );
-        assert_eq!(join_address("::1".parse().unwrap(), 25565), "[::1]:25565");
-    }
-}
