@@ -14,6 +14,18 @@
 set -euo pipefail
 action=$1
 shift
+# Hide both accounts' names and emails in this job's log, whichever it
+# signs in: each shows up in the other's app, as who hosts.
+if [ "$action" = load ]; then
+    for var in BALEYA_ACCOUNT_A BALEYA_ACCOUNT_B; do
+        json="${!var:-}"
+        [ "${json:0:1}" = "{" ] || continue
+        for field in name email; do
+            value=$(printf '%s' "$json" | jq -r ".profile.$field // empty")
+            [ -n "$value" ] && echo "::add-mask::$value"
+        done
+    done
+fi
 for x in "$@"; do
     home="$RUNNER_TEMP/account-$(echo "$x" | tr 'A-Z' 'a-z')"
     case $action in
@@ -25,10 +37,6 @@ for x in "$@"; do
         fi
         mkdir -p "$home"
         printf '%s' "${!var}" > "$home/account.json"
-        for field in name email; do
-            value=$(jq -r ".profile.$field // empty" "$home/account.json")
-            [ -n "$value" ] && echo "::add-mask::$value"
-        done
         echo "BALEYA_ACCOUNT_$x=$home" >> "$GITHUB_ENV"
         ;;
     save)

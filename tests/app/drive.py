@@ -90,6 +90,14 @@ class Card:
         except Exception:  # Not every element supports Invoke.
             buttons[0].click_input()
 
+    def press_play(self):
+        """Presses Play, unless the card says Playing already."""
+        card = self.element()
+        if any(b.window_text() == "Playing" for b in card.descendants(control_type="Button")):
+            say("the card says Playing already")
+            return
+        self.press("Play")
+
     def agree_if_asked(self):
         """The first time a computer hosts, Baleya asks to accept the EULA."""
         deadline = time.time() + 10
@@ -140,13 +148,15 @@ def host_first(card):
     card.press("Stop")
     card.wait("the world is saved", lambda s: s == "Nobody is hosting", 10)
     card.wait("the friend hosts", lambda s: s.startswith("Hosted by"), 30)
-    card.press("Play")
+    # Still "Playing" from hosting: localhost:35565 follows the realm to
+    # whoever hosts it next, so a person would just play.
+    card.press_play()
     play("find", 15)
 
 
 def play_first(card):
     card.wait("the friend hosts", lambda s: s.startswith("Hosted by"), 45)
-    card.press("Play")
+    card.press_play()
     play("build", 15)
     card.wait("the friend has saved", lambda s: s == "Nobody is hosting", 15)
     card.press("Host")

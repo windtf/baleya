@@ -62,11 +62,19 @@ impl RealmStatus {
             RealmStatus::Nobody => "Nobody is hosting".into(),
             RealmStatus::You => "You're hosting".into(),
             RealmStatus::YouStarting => "You're starting it".into(),
-            RealmStatus::Starting(name) => format!("{name} is starting it"),
+            RealmStatus::Starting(name) => capitalized(&format!("{name} is starting it")),
             RealmStatus::Hosted(name) => format!("Hosted by {name}"),
-            RealmStatus::Saving(name) => format!("{name} is saving the world…"),
+            RealmStatus::Saving(name) => capitalized(&format!("{name} is saving the world…")),
         }
     }
+}
+
+/// The text with its first letter in capitals.
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 impl AppState {
@@ -331,7 +339,7 @@ impl AppState {
             Some(Holder::Nobody { .. }) => RealmStatus::Nobody,
             Some(Holder::Host { lock, heartbeat }) => {
                 let name = if self.profile().is_some_and(|me| me.id == lock.account) {
-                    "You (on another computer)".to_string()
+                    "your other computer".to_string()
                 } else {
                     lock.name.clone()
                 };
@@ -589,6 +597,7 @@ impl AppState {
                 ),
             ),
             HostEvent::Ended(result) => {
+                let released = result.is_ok();
                 // Hosting can end in an error (no tunnel, a failed upload)
                 // while the server itself stopped cleanly: that is no crash.
                 session.end(false);
@@ -614,6 +623,17 @@ impl AppState {
                         name: view.realm.name.clone(),
                         store: view.realm.store.clone(),
                     });
+                }
+                // A clean end released the lock. Say so at once: until the
+                // realm is read again, its card would show this computer's
+                // own lock, saving, as if another computer held it.
+                if released && let Some(view) = self.realms.iter_mut().find(|r| r.key() == key) {
+                    let last = match view.holder.take() {
+                        Some(Holder::Host { lock, .. }) => Some(lock),
+                        Some(Holder::Nobody { last }) => last,
+                        None => None,
+                    };
+                    view.holder = Some(Holder::Nobody { last });
                 }
                 self.refresh_realms(cx);
             }
