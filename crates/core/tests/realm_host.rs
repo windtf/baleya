@@ -569,9 +569,9 @@ async fn a_crashed_host_hands_over_its_last_save() {
     // The crash: Baleya stops mid-stride, without letting go, and the
     // server dies with it.
     let pid = hosting_a.pid().expect("the server runs");
+    let crashed = Moment::now();
     a_runtime.shutdown_background();
     kill(pid);
-    let crashed = Moment::now();
 
     // Nobody may host until A's lock goes stale; then B starts from A's
     // last upload.
@@ -582,7 +582,9 @@ async fn a_crashed_host_hands_over_its_last_save() {
         Start::Held { .. }
     ));
     let (hosting_b, mut events_b) = host_when_free(&b, &realm, "b", fast).await;
-    assert!(crashed.elapsed() >= FAST.stale_after);
+    // A's last heartbeat may have landed up to one beat before the crash,
+    // and the lock goes stale counting from that heartbeat.
+    assert!(crashed.elapsed() + FAST.beat_every >= FAST.stale_after);
     let HostEvent::Ready { port } =
         until(&mut events_b, |e| matches!(e, HostEvent::Ready { .. })).await
     else {
