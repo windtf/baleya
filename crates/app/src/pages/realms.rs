@@ -144,6 +144,8 @@ fn realm_card(
     let s = state.read(cx);
     let status = s.realm_status(view);
     let playing = s.playing.as_deref() == Some(view.key());
+    // A computer hosts one realm at a time.
+    let hosting_other = s.hosting.as_deref().is_some_and(|k| k != view.key());
     let config = view.local.as_ref().and_then(|id| s.server(id)).cloned();
     let progress = view
         .local
@@ -181,6 +183,10 @@ fn realm_card(
                 .primary()
                 .icon(Icon::new(Lucide::Play))
                 .label("Host")
+                .disabled(hosting_other)
+                .when(hosting_other, |b| {
+                    b.tooltip("You're hosting another realm. Stop it before hosting this one.")
+                })
                 .on_click(move |_, window, cx| host(&state, &key, window, cx))
                 .into_any_element()
         }

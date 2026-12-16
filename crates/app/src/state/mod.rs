@@ -328,6 +328,9 @@ pub struct AppState {
     polling: bool,
     /// The realm `localhost:35565` leads to.
     pub playing: Option<String>,
+    /// The one realm this computer hosts, from the click on Host until
+    /// hosting ends. A computer hosts one realm at a time.
+    pub hosting: Option<String>,
     /// Servers being uploaded as realms.
     pub uploading: std::collections::HashSet<ServerId>,
     /// A newer Baleya, if one was found.
@@ -372,6 +375,7 @@ impl AppState {
             realms_error: None,
             polling: false,
             playing: None,
+            hosting: None,
             uploading: Default::default(),
             update: UpdateState::None,
         }
