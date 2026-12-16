@@ -19,9 +19,6 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 
-/// How long a server gets to save and shut down after `stop` before it is killed.
-pub const STOP_TIMEOUT: Duration = Duration::from_secs(60);
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerEvent {
     /// One line of console output (stdout or stderr).
@@ -58,22 +55,15 @@ impl RunningServer {
         Ok(())
     }
 
-    /// Asks the server to save and shut down. Kills it if it has not exited
-    /// after [`STOP_TIMEOUT`].
+    /// Asks the server to save and shut down, and waits for nothing: it
+    /// takes as long as its save takes. Fails if the request cannot reach
+    /// the server's console; then only [`Self::kill`] can end it, and that
+    /// is for a person to choose.
     pub async fn stop(&self) -> Result<()> {
         if self.stopping.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        let sent = self.send("stop").await;
-        let kill = self.kill.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(STOP_TIMEOUT).await;
-            kill.notify_one();
-        });
-        if sent.is_err() {
-            self.kill();
-        }
-        Ok(())
+        self.send("stop").await
     }
 
     /// Ends the process immediately. Unsaved world changes are lost.

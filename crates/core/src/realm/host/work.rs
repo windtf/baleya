@@ -3,7 +3,7 @@
 //! and answers with what happened; none decides what to do next.
 
 use super::shell::Answer;
-use super::{Ctx, Sharing};
+use super::{Ask, Ctx, Sharing};
 use crate::ids::ManifestId;
 use crate::net::tunnel::{self, HostTunnel, Lent, ServerPort, Standing, TunnelEvent};
 use crate::realm::hostlock::{self, HostState};
@@ -373,4 +373,63 @@ mod tests {
             "[12:00:00] [Server thread/INFO]: Saving the game (this may take a moment!)"
         ));
     }
+}
+
+/// The server's process once it runs, and what to do to it as soon as it
+/// does: a stop or kill ordered while it was still starting would
+/// otherwise reach nothing.
+#[derive(Default)]
+pub(super) struct Process {
+    server: Option<RunningServer>,
+    asked: Option<Ask>,
+}
+
+impl Process {
+    pub(super) fn get(&self) -> Option<&RunningServer> {
+        self.server.as_ref()
+    }
+
+    pub(super) fn take(&mut self) -> Option<RunningServer> {
+        self.asked = None;
+        self.server.take()
+    }
+
+    pub(super) fn started(&mut self, server: RunningServer, ctx: &Arc<Ctx>) {
+        match self.asked {
+            Some(Ask::Force) => server.kill(),
+            Some(Ask::Stop) => ask_to_stop(&server, ctx),
+            None => {}
+        }
+        self.server = Some(server);
+    }
+
+    pub(super) fn stop(&mut self, ctx: &Arc<Ctx>) {
+        if self.asked.is_none() {
+            self.asked = Some(Ask::Stop);
+        }
+        if let Some(server) = &self.server {
+            ask_to_stop(server, ctx);
+        }
+    }
+
+    pub(super) fn kill(&mut self) {
+        self.asked = Some(Ask::Force);
+        if let Some(server) = &self.server {
+            server.kill();
+        }
+    }
+}
+
+/// Asks the server to stop. If the request cannot reach it, the person is
+/// told, and only they can end it.
+fn ask_to_stop(server: &RunningServer, ctx: &Arc<Ctx>) {
+    let (server, ctx) = (server.clone(), ctx.clone());
+    tokio::spawn(async move {
+        if server.stop().await.is_err() {
+            ctx.status(
+                "The server isn't answering. Force stop it to end it now; \
+                 play since the last save is lost.",
+            );
+        }
+    });
 }

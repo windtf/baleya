@@ -8,8 +8,8 @@
 //! but [`Clock::now`], and names no lease, lock number or staleness.
 
 use super::clock::Clock;
-use super::work::{self, Prepared, ShellTunnel};
-use super::{Ctx, HostEvent, HostOptions, Sharing};
+use super::work::{self, Prepared, Process, ShellTunnel};
+use super::{Ask, Ctx, HostEvent, HostOptions, Sharing};
 use crate::Launcher;
 use crate::net::tunnel::{ServerPort, TunnelEvent};
 use crate::progress::Reporter;
@@ -51,11 +51,11 @@ pub(super) struct Shell {
         mpsc::UnboundedSender<Answer>,
         mpsc::UnboundedReceiver<Answer>,
     ),
-    pub(super) stop: Option<watch::Receiver<bool>>,
+    pub(super) stop: Option<watch::Receiver<Option<Ask>>>,
     pub(super) adopt: Option<crate::ids::ServerId>,
     state: Arc<Mutex<LocalState>>,
     config: Option<instance::ServerConfig>,
-    pub(super) server: Option<RunningServer>,
+    pub(super) server: Process,
     console: Option<mpsc::UnboundedReceiver<ServerEvent>>,
     pub(super) server_tx: watch::Sender<Option<RunningServer>>,
     pub(super) server_rx: watch::Receiver<Option<RunningServer>>,
@@ -114,7 +114,7 @@ impl Shell {
             adopt: None,
             state: Arc::new(Mutex::new(state)),
             config: None,
-            server: None,
+            server: Process::default(),
             console: None,
             server_tx,
             server_rx,
@@ -141,12 +141,14 @@ impl Shell {
         while !done(&self.machine) {
             let deadline = self.machine.next_deadline();
             let wait = Duration::from_millis(deadline.saturating_sub(self.clock.now())).min(watch);
-            let stopped = async {
+            // What the person asked; nothing if the `Hosting` was dropped.
+            let asked = async {
                 match &mut self.stop {
-                    Some(stop) if !*stop.borrow() => {
-                        stop.changed().await.is_err() || *stop.borrow()
-                    }
-                    _ => std::future::pending().await,
+                    Some(stop) => match stop.changed().await {
+                        Ok(()) => *stop.borrow_and_update(),
+                        Err(_) => None,
+                    },
+                    None => std::future::pending().await,
                 }
             };
             let console = async {
@@ -158,7 +160,14 @@ impl Shell {
             tokio::select! {
                 Some(answer) = self.answers.1.recv() => self.take(answer),
                 line = console => self.on_console(line),
-                true = stopped => self.tell(Event::StopAsked),
+                asked = asked => match asked {
+                    Some(Ask::Force) => self.tell(Event::ForceStop),
+                    Some(Ask::Stop) => self.tell(Event::StopAsked),
+                    None => {
+                        self.stop = None;
+                        self.tell(Event::StopAsked);
+                    }
+                },
                 _ = tokio::time::sleep(wait) => self.tell(Event::Tick),
             }
         }
@@ -199,7 +208,7 @@ impl Shell {
 
     fn server_gone(&mut self) {
         self.console = None;
-        self.server = None;
+        self.server.take();
         let _ = self.server_tx.send(None);
         if let Some(code) = self.exit_code.filter(|c| *c != 0) {
             self.ctx
@@ -233,7 +242,7 @@ impl Shell {
             }
             Answer::Server(server, console) => {
                 let _ = self.server_tx.send(Some(server.clone()));
-                self.server = Some(server);
+                self.server.started(server, &self.ctx);
                 self.console = Some(console);
                 // Starting fixed the server's port.
                 self.tunnel_port.set(network::port(self.ctx.folder.dir()));
@@ -316,23 +325,15 @@ impl Shell {
                 let config = self.config.take();
                 self.spawn(work::start_server(ctx, config))
             }
-            Order::StopServer => {
-                if let Some(server) = self.server.clone() {
-                    tokio::spawn(async move { server.stop().await });
-                }
-            }
-            Order::KillServer => {
-                if let Some(server) = &self.server {
-                    server.kill();
-                }
-            }
+            Order::StopServer => self.server.stop(&self.ctx),
+            Order::KillServer => self.server.kill(),
             Order::OpenTunnel => {
                 self.tunnel_tag += 1;
                 let tag = self.tunnel_tag;
                 // A new tunnel leads to the server that runs now, if any.
                 let (port, open) = work::share(&self.sharing, tag, self.answers.0.clone());
                 self.tunnel_port = port;
-                if self.server.is_some() {
+                if self.server.get().is_some() {
                     self.tunnel_port.set(network::port(self.ctx.folder.dir()));
                 }
                 self.spawn(open)
@@ -349,7 +350,7 @@ impl Shell {
             }
             Order::CheckWorld => self.spawn(work::check_world(ctx, state)),
             Order::Stage { running, force } => {
-                let server = self.server.clone().filter(|_| running);
+                let server = self.server.get().cloned().filter(|_| running);
                 let saves = self.saves.subscribe();
                 self.spawn(work::stage(ctx, state, server, saves, force))
             }

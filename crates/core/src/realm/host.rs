@@ -152,7 +152,7 @@ impl Default for HostOptions {
 /// A realm this computer is hosting.
 #[derive(Clone)]
 pub struct Hosting {
-    stop: watch::Sender<bool>,
+    stop: watch::Sender<Option<Ask>>,
     server: watch::Receiver<Option<RunningServer>>,
     done: watch::Receiver<bool>,
     generation: Generation,
@@ -162,8 +162,23 @@ pub struct Hosting {
 impl Hosting {
     /// Stops the server, uploads, and releases the lock. Returns at once;
     /// [`HostEvent::Ended`] follows.
+    /// Asks hosting to stop: the server saves and stops, however long that
+    /// takes, then the world is uploaded and the realm handed back.
     pub fn stop(&self) {
-        let _ = self.stop.send(true);
+        self.stop.send_if_modified(|asked| {
+            let first = asked.is_none();
+            if first {
+                *asked = Some(Ask::Stop);
+            }
+            first
+        });
+    }
+
+    /// Ends the server now, without waiting for it to save: play since its
+    /// last save is lost. Only a person asks for this. What is on disk is
+    /// still uploaded, and the realm handed back.
+    pub fn force_stop(&self) {
+        let _ = self.stop.send(Some(Ask::Force));
     }
 
     /// Waits until hosting has ended.
@@ -259,7 +274,7 @@ pub async fn start(
         }
         None => {}
     }
-    let (stop, stop_rx) = watch::channel(false);
+    let (stop, stop_rx) = watch::channel(None);
     let (done_tx, done) = watch::channel(false);
     let hosting = Hosting {
         stop,
@@ -321,6 +336,14 @@ pub async fn publish(
     }
     shell.ended().await?;
     shell.published.context("nothing was uploaded")
+}
+
+/// What the person asked of hosting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ask {
+    Stop,
+    /// End the server now, without waiting for it to save.
+    Force,
 }
 
 /// What does not change while hosting.
@@ -401,8 +424,10 @@ impl Shell {
         if let Some(tunnel) = self.tunnel.take() {
             tunnel.close().await;
         }
+        // The machine ends only once the server is gone; if it is not, ask
+        // it to stop, and wait.
         if let Some(server) = self.server.take() {
-            server.kill();
+            let _ = server.stop().await;
             server.wait().await;
             let _ = self.server_tx.send(None);
         }

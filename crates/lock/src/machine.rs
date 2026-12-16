@@ -116,14 +116,6 @@ impl Timing {
         add(self.max_delay, extra)
     }
 
-    /// How long a fenced server may take to stop before it is killed: two
-    /// thirds of `max_delay`, so the kill still comes before the lease's
-    /// last requests could have landed.
-    pub fn kill_after(&self) -> (r: u64)
-        ensures 3 * r <= 2 * self.max_delay, r < self.max_delay || self.max_delay == 0,
-    {
-        (self.max_delay / 3) * 2
-    }
 }
 
 /// How hosting goes, besides the lock.
@@ -235,6 +227,9 @@ pub enum Event {
     Tick,
     /// The player asked to stop.
     StopAsked,
+    /// The player asked to end the server now, without waiting for it to
+    /// save. The only reason the machine ever kills it.
+    ForceStop,
     Locks { why: Why, newest: Option<Newest> },
     /// `denied`: refused (signed out, or removed from the realm); trying
     /// again will not help.
@@ -281,6 +276,11 @@ pub enum Event {
     TunnelFailed,
     ProbeOk,
     ProbeFailed,
+}
+
+/// No order in `orders` kills the server.
+pub open spec fn no_kill(orders: Seq<Order>) -> bool {
+    forall|i: int| 0 <= i < orders.len() ==> !(#[trigger] orders[i] is KillServer)
 }
 
 /// What the machine wants done.
@@ -443,8 +443,9 @@ pub enum Server {
     Off,
     Starting,
     Up,
-    /// Asked to stop; killed at `kill_at`.
-    Stopping { kill_at: u64 },
+    /// Asked to stop. It takes as long as it takes: a server that stops
+    /// disconnects its players first, then saves the world.
+    Stopping,
     Killed,
 }
 
@@ -715,10 +716,6 @@ impl LockMachine {
             Stage::Reconnecting { next_at } => at = min(at, next_at),
             _ => {}
         }
-        match self.server {
-            Server::Stopping { kill_at } => at = min(at, kill_at),
-            _ => {}
-        }
         match self.save {
             Save::Waiting { until } => at = min(at, until),
             // As poll_running looks: only while the server is up and no stop
@@ -757,6 +754,8 @@ impl LockMachine {
             final(self).now == if now > old(self).now { now } else { old(self).now },
             // Rule 4: a lease too old to act on never outlives a call.
             final(self).lease is Some ==> final(self).fresh_spec(),
+            // The server is killed only when the player asks.
+            !(event is ForceStop) ==> no_kill(orders@),
     {
         let mut orders: Vec<Order> = Vec::new();
         if now > self.now {
@@ -819,7 +818,7 @@ impl LockMachine {
     /// The lease ran out: stop serving at once and keep the world. It is
     /// uploaded only under a new lock, if nobody took one meanwhile.
     fn fence(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease is None,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease is None,
     {
         let lock = match self.lease {
             Some(lease) => lease.lock,
@@ -860,12 +859,15 @@ impl LockMachine {
                     Server::Off => {
                         self.stage = Stage::Reconnecting { next_at: self.now };
                     }
-                    Server::Stopping { kill_at: _ } | Server::Killed => {
+                    Server::Stopping | Server::Killed => {
                         self.stage = Stage::Fenced;
                     }
                     Server::Starting | Server::Up => {
                         self.stage = Stage::Fenced;
-                        self.stop_server_within(self.settings.timing.kill_after(), orders);
+                        // Control: kill it if it takes long to stop.
+                        #[cfg(feature = "control-kill-on-fence")]
+                        orders.push(Order::KillServer);
+                        self.stop_server(orders);
                     }
                 }
             }
@@ -879,9 +881,9 @@ impl LockMachine {
         }
     }
 
-    /// Someone took over: kill the server, upload nothing.
+    /// Someone took over: stop the server, upload nothing.
     fn lost(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.lease {
             Some(lease) => self.note(Action::Lost, lease.lock),
@@ -896,21 +898,20 @@ impl LockMachine {
     }
 
     fn end_after_server(&mut self, outcome: Outcome, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.server {
             Server::Off => self.finish(outcome, orders),
-            Server::Killed => self.stage = Stage::Ending { outcome },
-            _ => {
-                orders.push(Order::KillServer);
-                self.server = Server::Killed;
+            Server::Stopping | Server::Killed => self.stage = Stage::Ending { outcome },
+            Server::Starting | Server::Up => {
+                self.stop_server(orders);
                 self.stage = Stage::Ending { outcome };
             }
         }
     }
 
     fn finish(&mut self, outcome: Outcome, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease is None,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease is None,
     {
         match self.lease {
             // Let go of without releasing, as a crash does: the lock goes
@@ -935,7 +936,7 @@ impl LockMachine {
     /// Says what the host is doing, in the heartbeat. A lease too old to
     /// act on writes nothing; the next heartbeat says it.
     fn announce(&mut self, said: Said, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
     {
         self.said = said;
         match self.lease {
@@ -959,6 +960,7 @@ impl LockMachine {
     fn send_beat(&mut self, said: Said, orders: &mut Vec<Order>)
         requires old(self).fresh_spec(),
         ensures
+            no_kill(old(orders)@) ==> no_kill(final(orders)@),
             final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
             final(self).beat_out == old(self).beat_out,
     {
@@ -972,7 +974,7 @@ impl LockMachine {
     /// one was answered (the model's `beating`).
     fn beat(&mut self, orders: &mut Vec<Order>)
         requires old(self).fresh_spec(), old(self).beat_out == NEVER,
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
     {
         match self.lease {
             Some(lease) => {
@@ -987,7 +989,7 @@ impl LockMachine {
     /// Rule 1.
     fn send_take(&mut self, newest: Option<Newest>, lock: u64, back: bool, orders: &mut Vec<Order>)
         requires rule_take(old(self).settings.timing, newest, lock, back),
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
     {
         let _ = newest;
         self.note(Action::Take, lock);
@@ -998,7 +1000,7 @@ impl LockMachine {
     /// Rule 2.
     fn send_retake(&mut self, newest: Option<Newest>, lock: u64, orders: &mut Vec<Order>)
         requires rule_retake(newest, old(self).fenced, lock),
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
     {
         let _ = newest;
         self.note(Action::Retake, lock);
@@ -1029,7 +1031,7 @@ impl LockMachine {
     /// Reads the realm, once anything sent under a lock taken back landed.
     fn send_pull(&mut self, orders: &mut Vec<Order>)
         requires old(self).lease is Some, old(self).now >= old(self).load_at,
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
     {
         self.stage = Stage::Pulling;
         // Cloudflare takes minutes to route a new tunnel, so open it now,
@@ -1053,7 +1055,7 @@ impl LockMachine {
     /// Rule 5: start the server only on a fresh lease, once the realm is read.
     fn send_start(&mut self, orders: &mut Vec<Order>)
         requires old(self).fresh_spec(), old(self).stage == Stage::Pulling,
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
     {
         match self.lease {
             Some(lease) => self.note_snap(Action::Load, lease.lock, self.base, None),
@@ -1072,7 +1074,7 @@ impl LockMachine {
             old(self).fresh_spec(),
             old(self).stage == Stage::Running || old(self).stage == Stage::Flushing,
             id.lock == old(self).lease->0.lock, id.seq == old(self).seq + 1,
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
     {
         self.note_snap(Action::Publish, id.lock, Some(id), self.base);
         self.save = Save::Publishing { id };
@@ -1085,7 +1087,7 @@ impl LockMachine {
     fn send_release(&mut self, orders: &mut Vec<Order>)
         requires
             old(self).fresh_spec(), old(self).acked == old(self).seq, old(self).now >= old(self).load_at,
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
     {
         match self.lease {
             Some(lease) => {
@@ -1102,6 +1104,7 @@ impl LockMachine {
     fn hold(&mut self, lock: u64, sent: u64, back: bool, orders: &mut Vec<Order>)
         requires sent <= old(self).now,
         ensures
+            no_kill(old(orders)@) ==> no_kill(final(orders)@),
             final(self).now == old(self).now, final(self).settings == old(self).settings,
             final(self).lease == Some(Lease { lock, last_ok: sent }),
             final(self).load_at == if back { add_spec(sent as int, old(self).settings.timing.max_delay + 1) } else { 0 }
@@ -1130,7 +1133,7 @@ impl LockMachine {
     // -----------------------------------------------------------------------
 
     fn on(&mut self, event: Event, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures !(event is ForceStop) ==> (no_kill(old(orders)@) ==> no_kill(final(orders)@)), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match event {
             Event::Start => match self.stage {
@@ -1139,6 +1142,17 @@ impl LockMachine {
             },
             Event::Tick => {}
             Event::StopAsked => self.on_stop(orders),
+            Event::ForceStop => {
+                self.on_stop(orders);
+                match self.server {
+                    Server::Starting | Server::Up | Server::Stopping => {
+                        self.close_tunnel(orders);
+                        self.server = Server::Killed;
+                        orders.push(Order::KillServer);
+                    }
+                    Server::Off | Server::Killed => {}
+                }
+            }
             Event::Locks { why, newest } => match why {
                 Why::Take => self.on_locks_take(newest, orders),
                 Why::Beat => self.on_locks_beat(newest, orders),
@@ -1416,7 +1430,7 @@ impl LockMachine {
     }
 
     fn on_stop(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         self.stop_asked = true;
         match self.stage {
@@ -1428,14 +1442,14 @@ impl LockMachine {
     }
 
     fn look(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         self.stage = Stage::Looking;
         orders.push(Order::ListLocks { why: Why::Take });
     }
 
     fn on_locks_take(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.stage {
             Stage::Looking => {}
@@ -1464,7 +1478,7 @@ impl LockMachine {
     }
 
     fn on_lock_created(&mut self, lock: u64, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.stage {
             Stage::Taking { lock: want, sent, take_back } => {
@@ -1501,7 +1515,7 @@ impl LockMachine {
     }
 
     fn on_lock_exists(&mut self, lock: u64, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.stage {
             Stage::Taking { lock: want, sent: _, take_back: _ } => {
@@ -1530,7 +1544,7 @@ impl LockMachine {
     }
 
     fn on_lock_failed(&mut self, lock: u64, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.stage {
             Stage::Taking { lock: want, sent: _, take_back: _ } => {
@@ -1554,7 +1568,7 @@ impl LockMachine {
     }
 
     fn on_locks_beat(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         if !self.checking {
             return;
@@ -1575,7 +1589,7 @@ impl LockMachine {
     }
 
     fn on_locks_publish(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.save {
             Save::Confirming => {}
@@ -1646,7 +1660,7 @@ impl LockMachine {
     }
 
     fn on_locks_release(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.stage {
             Stage::Releasing { sent: false } => {}
@@ -1675,7 +1689,7 @@ impl LockMachine {
     }
 
     fn on_locks_retake(&mut self, newest: Option<Newest>, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.stage {
             Stage::Reconnecting { next_at: NEVER } => {}
@@ -1704,7 +1718,7 @@ impl LockMachine {
     }
 
     fn on_locks_failed(&mut self, why: Why, denied: bool, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match why {
             Why::Take => match self.stage {
@@ -1747,7 +1761,7 @@ impl LockMachine {
     /// The heartbeat was refused (signed out, or removed from the realm):
     /// beating again will not help.
     fn heartbeat_refused(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.stage {
             Stage::Settling { until: _ } | Stage::Pulling => {
@@ -1766,7 +1780,7 @@ impl LockMachine {
     // -----------------------------------------------------------------------
 
     fn begin_pull(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         if self.lease.is_some() && self.now >= self.load_at {
             self.send_pull(orders);
@@ -1774,7 +1788,7 @@ impl LockMachine {
     }
 
     fn pull_failed(&mut self, step: Step, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.stage {
             Stage::Pulling => {
@@ -1787,7 +1801,7 @@ impl LockMachine {
 
     /// The server is gone: exited, killed, or never started.
     fn on_server_gone(&mut self, never_started: bool, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         self.server = Server::Off;
         match self.stage {
@@ -1798,9 +1812,18 @@ impl LockMachine {
                     self.save = Save::Idle;
                     self.begin_release(orders);
                 } else {
-                    // Whatever runs (a check, a save) answers into nothing.
-                    self.save = Save::Idle;
-                    self.begin_flush(orders);
+                    match self.save {
+                        // A snapshot on its way may land: wait for its
+                        // answer, so the last save builds on it
+                        // (`poll_running` starts it then).
+                        Save::Publishing { id: _ } => {}
+                        // Whatever else runs (a check, a copy) answers into
+                        // nothing.
+                        _ => {
+                            self.save = Save::Idle;
+                            self.begin_flush(orders);
+                        }
+                    }
                 }
             }
             Stage::Fenced => {
@@ -1813,7 +1836,7 @@ impl LockMachine {
 
     /// The server stopped: save the world, then let go.
     fn begin_flush(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.lease {
             Some(lease) => {
@@ -1837,7 +1860,7 @@ impl LockMachine {
 
     /// Publishes the staged world as the next snapshot under the lease.
     fn publish(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         let running = match self.stage {
             Stage::Running | Stage::Flushing => true,
@@ -1864,7 +1887,7 @@ impl LockMachine {
     }
 
     fn save_done(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.stage {
             Stage::Flushing => {
@@ -1879,7 +1902,7 @@ impl LockMachine {
     }
 
     fn save_failed(&mut self, retry: bool, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         match self.stage {
             Stage::Flushing => {
@@ -1905,7 +1928,7 @@ impl LockMachine {
     }
 
     fn begin_release(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         self.stage = Stage::Releasing { sent: false };
         self.release_listed = false;
@@ -1915,7 +1938,7 @@ impl LockMachine {
     /// Checks for a newer lock before letting go, once no heartbeat is on
     /// its way: one landing after the release would undo it.
     fn list_release(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
             final(self).lease == old(self).lease, final(self).beat_out == old(self).beat_out,
     {
         match self.stage {
@@ -1941,16 +1964,16 @@ impl LockMachine {
     }
 
     fn set_aside(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         self.stage = Stage::SettingAside;
         orders.push(Order::SetAside);
     }
 
-    fn stop_server_within(&mut self, within: u64, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+    fn stop_server(&mut self, orders: &mut Vec<Order>)
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
     {
-        self.server = Server::Stopping { kill_at: add(self.now, within) };
+        self.server = Server::Stopping;
         orders.push(Order::Tell { news: News::Stopping });
         orders.push(Order::StopServer);
     }
@@ -1960,7 +1983,7 @@ impl LockMachine {
     // -----------------------------------------------------------------------
 
     fn open_tunnel(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
     {
         self.tunnel = Tunnel::Opening;
         orders.push(Order::Tell { news: News::OpeningTunnel });
@@ -1968,7 +1991,7 @@ impl LockMachine {
     }
 
     fn close_tunnel(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings, final(self).lease == old(self).lease,
     {
         match self.tunnel {
             Tunnel::Off | Tunnel::Waiting { until: _ } => {}
@@ -1978,7 +2001,7 @@ impl LockMachine {
     }
 
     fn tunnel_failed(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         self.tunnel_tries = add(self.tunnel_tries, 1);
         if self.tunnel_tries < TUNNEL_TRIES {
@@ -1997,7 +2020,7 @@ impl LockMachine {
 
     /// Does what is due by now.
     fn poll(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         let now = self.now;
         match self.lease {
@@ -2043,25 +2066,31 @@ impl LockMachine {
             Stage::Running => self.poll_running(orders),
             _ => {}
         }
-        match self.server {
-            Server::Stopping { kill_at } => {
-                if now >= kill_at {
-                    self.server = Server::Killed;
-                    orders.push(Order::KillServer);
-                }
-            }
-            _ => {}
-        }
     }
 
     fn poll_running(&mut self, orders: &mut Vec<Order>)
-        ensures final(self).now == old(self).now, final(self).settings == old(self).settings,
+        ensures no_kill(old(orders)@) ==> no_kill(final(orders)@), final(self).now == old(self).now, final(self).settings == old(self).settings,
     {
         let now = self.now;
         let idle = match self.save {
             Save::Idle => true,
             _ => false,
         };
+        // The server is gone, and the save that was on its way is answered:
+        // the last save.
+        match self.server {
+            Server::Off => {
+                match self.save {
+                    Save::Idle | Save::Waiting { until: _ } => {
+                        self.save = Save::Idle;
+                        self.begin_flush(orders);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            _ => {}
+        }
         if self.stop_asked {
             // Stop once no save is under way: the copy must not catch the
             // world mid-change.
@@ -2069,7 +2098,7 @@ impl LockMachine {
                 Server::Starting | Server::Up => {
                     if idle {
                         self.close_tunnel(orders);
-                        self.stop_server_within(NEVER, orders);
+                        self.stop_server(orders);
                     }
                 }
                 _ => {}

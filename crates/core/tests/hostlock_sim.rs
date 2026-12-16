@@ -150,6 +150,10 @@ enum Happening {
     StopAsked {
         host: usize,
     },
+    /// The player ends the server now, without waiting for it to save.
+    ForceStop {
+        host: usize,
+    },
     Crash {
         host: usize,
     },
@@ -273,6 +277,7 @@ impl World {
             return;
         }
         let orders = machine.handle(self.t, event);
+        let killed = orders.iter().any(|o| matches!(o, Order::KillServer));
         let logged = machine.take_log();
         let done = machine.outcome();
         let name = h.name.clone();
@@ -287,6 +292,9 @@ impl World {
         for order in orders {
             self.log.push(format!("{:>7} {name} -> {order:?}", self.t));
             self.carry_out(host, order);
+        }
+        if killed && !matches!(event, Event::ForceStop) {
+            self.fail(&format!("{name}'s server was killed without being asked"));
         }
         if let Some(outcome) = done {
             self.log
@@ -446,7 +454,12 @@ impl World {
                 );
             }
             Order::StopServer => {
-                let at = soon + self.dice.below(2_000);
+                // Some worlds take long to save; nothing may cut them short.
+                let at = if self.dice.one_in(4) {
+                    soon + self.dice.below(90_000)
+                } else {
+                    soon + self.dice.below(2_000)
+                };
                 self.at(
                     at,
                     Happening::Tell {
@@ -658,6 +671,7 @@ impl World {
                 }
             }
             Happening::StopAsked { host } => self.tell(host, Event::StopAsked),
+            Happening::ForceStop { host } => self.tell(host, Event::ForceStop),
             Happening::Start { host } => {
                 let h = &mut self.hosts[host];
                 if h.machine.is_none() && self.t < RUN {
@@ -728,6 +742,7 @@ impl World {
                 until: at + self.dice.below(40_000),
             },
             3 | 4 => Happening::Disconnect { host },
+            5 if self.dice.one_in(3) => Happening::ForceStop { host },
             _ => Happening::StopAsked { host },
         };
         self.at(at, happening);
