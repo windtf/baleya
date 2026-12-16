@@ -36,8 +36,28 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Until the owner has signed the test accounts in, every job is skipped,
+  # not failed.
+  ready:
+    runs-on: ubuntu-latest
+    outputs:
+      signed-in: ${{ steps.check.outputs.signed-in }}
+    steps:
+      - id: check
+        run: |
+          if [ -n "$A" ] && [ -n "$B" ]; then
+            echo "signed-in=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No test accounts yet: run \"Sign in a test account\" for A and B"
+          fi
+        env:
+          A: ${{ secrets.BALEYA_ACCOUNT_A }}
+          B: ${{ secrets.BALEYA_ACCOUNT_B }}
+
   a-hosts:
     name: A hosts, B builds (Windows)
+    needs: ready
+    if: needs.ready.outputs.signed-in == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -116,8 +136,8 @@ jobs:
   lock-race:
     name: Ten computers race for the lock
     # After the realm test, so the two never save A's sign-in at once.
-    needs: b-hosts
-    if: always()
+    needs: [ready, b-hosts]
+    if: always() && needs.ready.outputs.signed-in == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
