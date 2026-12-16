@@ -167,3 +167,9 @@ async fn trial_server_optimization_1_21_11() {
 async fn trial_cobblemon() {
     modrinth_pack_boots("mHMxXbIu", "fF4SbfGc").await;
 }
+
+#[tokio::test]
+#[ignore = "trial"]
+async fn trial_original_pack() {
+    modrinth_pack_boots("2wkV8mHp", "ar2PosLK").await;
+}
