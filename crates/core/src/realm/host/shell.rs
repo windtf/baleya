@@ -17,6 +17,7 @@ use crate::realm::Realm;
 use crate::realm::hostlock::Me;
 use crate::realm::snap_id;
 use crate::realm::snapshot::{LocalState, Manifest, Uploaded};
+use crate::server::folder::Folder;
 use crate::server::runner::{RunningServer, ServerEvent};
 use crate::server::{instance, network};
 use baleya_lock::{Event, LockMachine, Mode, Order, Settings, SnapId};
@@ -82,7 +83,7 @@ impl Shell {
         me: &Me,
         options: HostOptions,
         mode: Mode,
-        dir: PathBuf,
+        folder: Folder,
         events: mpsc::UnboundedSender<HostEvent>,
         reporter: Reporter,
     ) -> Self {
@@ -94,7 +95,7 @@ impl Shell {
             min_gap: ms(options.min_gap),
         };
         let (server_tx, server_rx) = watch::channel(None);
-        let state = LocalState::load(&dir);
+        let state = LocalState::load(folder.dir());
         let mut shell = Self {
             ctx: Arc::new(Ctx {
                 launcher: launcher.clone(),
@@ -102,7 +103,7 @@ impl Shell {
                 me: me.clone(),
                 timing: options.timing,
                 accept_eula: options.accept_eula,
-                dir,
+                folder,
                 events,
                 reporter,
             }),
@@ -184,7 +185,7 @@ impl Shell {
             }
             Some(ServerEvent::Ready) => {
                 self.ctx.say(HostEvent::Ready {
-                    port: network::port(&self.ctx.dir),
+                    port: network::port(self.ctx.folder.dir()),
                 });
                 self.tell(Event::ServerReady);
             }
@@ -235,7 +236,7 @@ impl Shell {
                 self.server = Some(server);
                 self.console = Some(console);
                 // Starting fixed the server's port.
-                self.tunnel_port.set(network::port(&self.ctx.dir));
+                self.tunnel_port.set(network::port(self.ctx.folder.dir()));
                 Event::ServerStarted
             }
             Answer::Tunnel(tag, Ok(opened)) if current(tag) => {
@@ -332,7 +333,7 @@ impl Shell {
                 let (port, open) = work::share(&self.sharing, tag, self.answers.0.clone());
                 self.tunnel_port = port;
                 if self.server.is_some() {
-                    self.tunnel_port.set(network::port(&self.ctx.dir));
+                    self.tunnel_port.set(network::port(self.ctx.folder.dir()));
                 }
                 self.spawn(open)
             }

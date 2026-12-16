@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use baleya_core::content::modpack::{self, ModpackInstall, ModpackSource};
 use baleya_core::content::source::{self, ProjectKind, SearchQuery, SortBy, Source};
 use baleya_core::ids::ServerId;
+use baleya_core::server::folder::Folder;
 use baleya_core::server::instance::{self, DEFAULT_MEMORY_MB};
 use baleya_core::server::runner::{self, ServerEvent};
 use baleya_core::{
@@ -365,7 +366,8 @@ async fn main() -> Result<()> {
             share,
         } => {
             let mut config = instance::load(&launcher, &server)?;
-            let (handle, mut events) = runner::start(&launcher, &mut config).await?;
+            let folder = Folder::take(&config.dir(&launcher), &format!("running {server}"))?;
+            let (handle, mut events) = runner::start(&launcher, &mut config, &folder).await?;
             let port = baleya_core::server::network::port(&config.dir(&launcher));
             eprintln!(">> listening on port {port}");
             // Kept alive until the process exits.

@@ -12,6 +12,7 @@
 
 use baleya_core::content::modpack::{self, ModpackInstall, ModpackSource};
 use baleya_core::content::source::Source;
+use baleya_core::server::folder::Folder;
 use baleya_core::server::instance::{self, ServerConfig};
 use baleya_core::server::runner::{self, ServerEvent};
 use baleya_core::{Launcher, Loader, NewServer, paths::Dirs, progress};
@@ -32,7 +33,8 @@ async fn boots(launcher: &Launcher, mut config: ServerConfig) {
         config.loader,
         config.loader_version.clone().unwrap_or_default()
     );
-    let (server, mut console) = runner::start(launcher, &mut config).await.unwrap();
+    let folder = Folder::take(&config.dir(launcher), "booting it").unwrap();
+    let (server, mut console) = runner::start(launcher, &mut config, &folder).await.unwrap();
     let ready = tokio::time::timeout(Duration::from_secs(600), async {
         while let Some(event) = console.recv().await {
             match event {

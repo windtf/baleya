@@ -144,6 +144,15 @@ async fn a_realm_moves_between_two_computers() {
         host::start(&b, &realm, &me("b"), options()).await.unwrap(),
         Start::Held { .. }
     ));
+    // Nor can A host it a second time, as from the command line while the
+    // app hosts: the second would download over the running world. The
+    // first keeps running: it saves below.
+    let twice = host::start(&a, &realm, &me("a"), options()).await;
+    let refused = twice
+        .err()
+        .expect("a second host on the same computer")
+        .to_string();
+    assert!(refused.contains("already hosting"), "{refused}");
     std::fs::write(hosting.dir().join("ops.json"), r#"[{"uuid":"00000000-0000-0000-0000-000000000001","name":"Alex","level":4,"bypassesPlayerLimit":false}]"#).unwrap();
     hosting.send("say hello from the test").await.unwrap();
     until(&mut events, |e| matches!(e, HostEvent::Saved { .. })).await;

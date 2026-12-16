@@ -10,6 +10,7 @@ use baleya_core::content::modpack::{self, ModpackInstall};
 use baleya_core::ids::ServerId;
 use baleya_core::net::join::{self, JoinTarget};
 use baleya_core::net::tunnel::{self, HostTunnel, TunnelEvent};
+use baleya_core::server::folder::Folder;
 use baleya_core::server::instance::{self, NewServer, ServerConfig};
 use baleya_core::server::runner::{self, RunningServer, ServerEvent};
 use baleya_core::server::stats::{self, PlayerEvent};
@@ -781,7 +782,9 @@ impl AppState {
         cx.notify();
 
         let started = runtime::run(async move {
-            let (handle, events) = runner::start(&launcher, &mut config).await?;
+            let doing = format!("running {}", config.name);
+            let folder = Folder::take(&config.dir(&launcher), &doing)?;
+            let (handle, events) = runner::start(&launcher, &mut config, &folder).await?;
             Ok((config, handle, events))
         });
         cx.spawn(async move |this, cx| {

@@ -31,6 +31,7 @@ use crate::progress::{Progress, Reporter};
 use crate::realm::hostlock::{self, HostState, LockInfo, Me, Timing};
 use crate::realm::snapshot::Manifest;
 use crate::realm::{self, Realm};
+use crate::server::folder::Folder;
 use crate::server::runner::RunningServer;
 use anyhow::{Context, Result, bail};
 use baleya_lock::{Mode, News, Outcome, Step};
@@ -215,6 +216,8 @@ pub async fn start(
     options: HostOptions,
 ) -> Result<Start> {
     let dir = realm::local_dir_or_new(launcher, realm)?;
+    // Before anything is downloaded into it.
+    let folder = Folder::take(&dir, &format!("hosting {}", realm.name))?;
     let (events, rx) = mpsc::unbounded_channel();
     let reporter: Reporter = {
         let events = events.clone();
@@ -228,7 +231,7 @@ pub async fn start(
         me,
         options,
         Mode::Host,
-        dir.clone(),
+        folder,
         events.clone(),
         reporter,
     );
@@ -270,6 +273,9 @@ pub async fn start(
     tokio::spawn(async move {
         shell.run_until(|m| m.outcome().is_some()).await;
         let ended = HostEvent::Ended(shell.ended().await.map_err(|e| format!("{e:#}")));
+        // Lets go of the folder before saying so, so hosting again can
+        // start at once.
+        drop(shell);
         log(&name, &ended);
         let _ = events.send(ended);
         let _ = done_tx.send(true);
@@ -287,6 +293,8 @@ pub async fn publish(
     reporter: &Reporter,
 ) -> Result<Manifest> {
     let dir = launcher.dirs().servers().join(server_id);
+    // A copy of a world its server is changing would be damaged.
+    let folder = Folder::take(&dir, &format!("uploading {server_id} as a realm"))?;
     let (events, _rx) = mpsc::unbounded_channel();
     let options = HostOptions {
         tunnel: Sharing::Off,
@@ -298,7 +306,7 @@ pub async fn publish(
         me,
         options,
         Mode::Adopt,
-        dir,
+        folder,
         events,
         reporter.clone(),
     );
@@ -322,7 +330,8 @@ struct Ctx {
     me: Me,
     timing: Timing,
     accept_eula: bool,
-    dir: PathBuf,
+    /// Held while hosting, so no other Baleya works in it meanwhile.
+    folder: Folder,
     events: mpsc::UnboundedSender<HostEvent>,
     reporter: Reporter,
 }

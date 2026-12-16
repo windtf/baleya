@@ -5,6 +5,7 @@
 //! when the server finishes loading, and the exit.
 
 use crate::progress;
+use crate::server::folder::Folder;
 use crate::server::instance::ServerConfig;
 use crate::server::properties::ServerProperties;
 use crate::util::now_unix;
@@ -121,12 +122,20 @@ pub fn java_args(config: &ServerConfig) -> Vec<String> {
     args
 }
 
-/// Starts the server. The EULA must already be accepted.
+/// Starts the server, in `folder`, which must be its own. The EULA must
+/// already be accepted. The folder stays held until the server exits.
 pub async fn start(
     launcher: &Launcher,
     config: &mut ServerConfig,
+    folder: &Folder,
 ) -> Result<(RunningServer, mpsc::UnboundedReceiver<ServerEvent>)> {
     let dir = config.dir(launcher);
+    if folder.dir() != dir {
+        bail!(
+            "Baleya holds {}, not this server's folder",
+            folder.dir().display()
+        );
+    }
     if !config.eula_accepted(launcher) {
         bail!("accept the Minecraft EULA before starting the server");
     }
@@ -179,6 +188,7 @@ pub async fn start(
 
     let kill = handle.kill.clone();
     let stdin = handle.stdin.clone();
+    let folder = folder.clone();
     tokio::spawn(async move {
         let status = tokio::select! {
             status = child.wait() => status,
@@ -192,6 +202,8 @@ pub async fn start(
             let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
         }
         stdin.lock().await.take();
+        // Before saying so, so whoever waits for the exit can take it.
+        drop(folder);
         let _ = exited_tx.send(true);
         let code = status.ok().and_then(|s| s.code());
         let _ = tx.send(ServerEvent::Exited(code));

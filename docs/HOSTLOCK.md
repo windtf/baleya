@@ -113,6 +113,14 @@ running (with the address friends join), or saving.
     crashing may still be on its way, and would land on top of the world
     it is about to download. So `take` waits 35 seconds
     (`Timing::settle`) before handing over a lease taken back that way.
+12. **A live lock of your own is taken back only after a crash.** The lock
+    cannot tell a crash from a second Baleya on the same computer (the app
+    and the command line share the account and the machine id), and a
+    second host would download over the world the first is running. So
+    hosting first takes the realm's folder (`server::folder`), an
+    operating-system file lock that a second Baleya cannot take while the
+    first lives, and that the operating system lets go of when it dies.
+    A live lock of your own then always means a crash.
 
 ## Holding the lock in code: a machine and a shell
 

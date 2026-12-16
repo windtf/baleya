@@ -18,6 +18,7 @@ pub mod util;
 /// Making and running a server on this computer.
 pub mod server {
     pub mod eula;
+    pub mod folder;
     pub mod guard;
     pub mod icons;
     pub mod instance;

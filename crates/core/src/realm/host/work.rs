@@ -73,19 +73,20 @@ pub(super) async fn pull(ctx: Arc<Ctx>) -> Answer {
 async fn prepare(ctx: &Ctx) -> Result<Prepared> {
     let pulled = snapshot::pull(
         &ctx.realm.store,
-        &ctx.dir,
+        ctx.folder.dir(),
         Some(&ctx.launcher),
         &ctx.reporter,
     )
     .await?;
-    if pulled.manifest.is_none() && !ctx.dir.join(instance::CONFIG_FILE).is_file() {
+    if pulled.manifest.is_none() && !ctx.folder.dir().join(instance::CONFIG_FILE).is_file() {
         bail!("this realm has no server yet");
     }
     if ctx.accept_eula {
-        eula::accept(&ctx.dir)?;
+        eula::accept(ctx.folder.dir())?;
     }
     let id = ctx
-        .dir
+        .folder
+        .dir()
         .file_name()
         .context("the server folder has no name")?
         .to_string_lossy()
@@ -115,7 +116,7 @@ pub(super) async fn adopt(
         let id = id.context("no server to upload")?;
         realm::link(&ctx.launcher, &id, &ctx.realm)?;
         let mut state = state.lock().await;
-        *state = LocalState::load(&ctx.dir);
+        *state = LocalState::load(ctx.folder.dir());
         state.remote = None;
         anyhow::Ok(true)
     };
@@ -130,7 +131,7 @@ pub(super) async fn start_server(ctx: Arc<Ctx>, config: Option<instance::ServerC
     let Some(mut config) = config else {
         return Answer::Failed(Event::ServerStartFailed, "the server is not ready".into());
     };
-    match runner::start(&ctx.launcher, &mut config).await {
+    match runner::start(&ctx.launcher, &mut config, &ctx.folder).await {
         Ok((server, console)) => Answer::Server(server, console),
         Err(error) => Answer::Failed(Event::ServerStartFailed, why(&error)),
     }
@@ -223,7 +224,7 @@ pub(super) async fn probe(tag: u64, host: Option<TunnelHost>) -> Answer {
 pub(super) async fn check_world(ctx: Arc<Ctx>, state: Arc<Mutex<LocalState>>) -> Answer {
     let state = state.lock().await;
     Answer::Event(Event::WorldChecked {
-        changed: snapshot::changed_since(&ctx.dir, &state),
+        changed: snapshot::changed_since(ctx.folder.dir(), &state),
     })
 }
 
@@ -263,7 +264,7 @@ async fn staged(
 ) -> Result<Option<Uploaded>> {
     let mut state = state.lock().await;
     let staged = match &server {
-        None => snapshot::stage(&ctx.dir, &mut state).await?,
+        None => snapshot::stage(ctx.folder.dir(), &mut state).await?,
         Some(server) => {
             let before = *saves.borrow_and_update();
             server.send("save-off").await?;
@@ -274,7 +275,7 @@ async fn staged(
                 })
                 .await;
                 match saved {
-                    Ok(true) => snapshot::stage(&ctx.dir, &mut state).await,
+                    Ok(true) => snapshot::stage(ctx.folder.dir(), &mut state).await,
                     Ok(false) => bail!("the server stopped while saving"),
                     Err(_) => bail!("the server did not finish saving within a minute"),
                 }
@@ -289,7 +290,7 @@ async fn staged(
     }
     let uploaded = snapshot::upload_files(
         &ctx.realm.store,
-        &ctx.dir,
+        ctx.folder.dir(),
         &state,
         staged,
         Some(&ctx.launcher),
@@ -318,7 +319,7 @@ pub(super) async fn publish(
         manifest_id(id),
         parent.map(manifest_id),
         &ctx.me.name,
-        &ctx.dir,
+        ctx.folder.dir(),
         &mut state,
     )
     .await;
@@ -342,7 +343,7 @@ pub(super) async fn prune(ctx: Arc<Ctx>) -> Answer {
 
 /// Copies the world here to a server of its own, unlinked from the realm.
 pub(super) async fn set_aside(ctx: Arc<Ctx>) -> Answer {
-    let dir = ctx.dir.clone();
+    let dir = ctx.folder.dir().to_path_buf();
     let aside = tokio::task::spawn_blocking(move || snapshot::set_aside(&dir)).await;
     match aside.map_err(anyhow::Error::from).and_then(|r| r) {
         Ok(aside) => Answer::SetAside(aside),

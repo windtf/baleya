@@ -226,6 +226,15 @@ The modules, in the order a server needs them:
 - `runner`: starts the server, streams its console, sends commands, and stops
   it (sends `stop`, then kills it if it has not exited after 60 seconds).
 - `instance`, `properties`, `eula`: server folders and their files.
+- `folder`: one Baleya at a time per server folder. Running a server,
+  hosting a realm, and uploading a server as a realm each first take the
+  folder (`Folder::take`), an operating-system file lock that the
+  operating system lets go of when the process dies, crash included;
+  `runner::start` and the host's shell cannot be called without one. A
+  second Baleya, such as the command line while the app hosts the same
+  realm, is refused and told who holds it. Different realms and servers
+  can run at once: the app allows one realm at a time, the command line
+  any number.
 
 **Logs.** `logs` writes Baleya's own log to `<data>/logs/`, one file a day
 for seven days, for the app (`baleya.*.log`) and the CLI (`baleya-cli.*.log`).
