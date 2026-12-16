@@ -200,7 +200,20 @@ with `cargo test -p baleya-core --test <name> -- --ignored`.
   a week, because Mojang and the loaders change their files without
   warning (`.github/workflows/servers.yml`).
 - `hostlock_live`: the host lock on real OneDrive (needs a signed-in
-  account in `BALEYA_HOME`).
+  account in `BALEYA_HOME`). Ten computers race for one realm's lock.
+- `onedrive_live`: a realm's whole life on real OneDrive, with two
+  Microsoft accounts, A and B, each a Baleya home with a signed-in
+  `account.json` (`BALEYA_ACCOUNT_A`, `BALEYA_ACCOUNT_B`). A makes a realm
+  and invites B; A hosts, and B joins and builds; then B hosts from
+  OneDrive and A finds the build. `BALEYA_LIVE_TUNNEL=off` plays straight
+  on each server, for a computer that cannot reach Cloudflare. CI
+  (`.github/workflows/onedrive.yml`) runs the first part on Windows and
+  the second on a fresh Ubuntu machine, once a week, with two old
+  accounts kept only for tests. Their sign-ins are the secrets
+  `BALEYA_ACCOUNT_A` and `BALEYA_ACCOUNT_B`; the "Sign in a test account"
+  workflow makes them, and every run writes back the newest one (a
+  sign-in lasts 90 days), with `BALEYA_SECRETS_TOKEN`, a token that may
+  write this repository's secrets.
 - `tunnel_live`, and `.github/workflows/tunnel.yml`: real Minecraft
   clients, from 1.4.7 to 1.21.1, join through a real Cloudflare tunnel.
 

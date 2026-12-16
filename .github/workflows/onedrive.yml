@@ -1,0 +1,140 @@
+name: OneDrive (live)
+
+# A realm's whole life on real OneDrive, with two test Microsoft accounts,
+# on two fresh machines, as friends play it (crates/core/tests/onedrive_live.rs):
+# on Windows, A makes a realm and invites B, A hosts, and B joins through
+# Cloudflare and builds. On Ubuntu, B hosts from OneDrive and A finds the
+# build. Beside it, ten computers race for one realm's lock on real
+# OneDrive. Each job keeps its accounts' newest sign-in (see
+# scripts/live-accounts.sh), so the weekly run keeps them signed in.
+#
+# Secrets: BALEYA_ACCOUNT_A and BALEYA_ACCOUNT_B (written by the "Sign in a
+# test account" workflow), and BALEYA_SECRETS_TOKEN (a token that may write
+# this repository's secrets). Forks get none, so this never runs on pull
+# requests.
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/core/src/microsoft/**
+      - crates/core/src/realm/**
+      - crates/core/src/net/**
+      - crates/core/tests/onedrive_live.rs
+      - crates/core/tests/hostlock_live.rs
+      - scripts/live-accounts.sh
+      - .github/workflows/onedrive.yml
+  schedule:
+    - cron: "41 5 * * 3"
+  workflow_dispatch:
+
+# The accounts are shared: one run at a time, and never cut one short.
+concurrency:
+  group: onedrive-live
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  a-hosts:
+    name: A hosts, B builds (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      # GitHub's Windows temp folder is C:\Users\RUNNER~1\..., and NeoForge
+      # reads "~" as a separator; keep the tests' folders free of it.
+      - name: A temp folder without a tilde
+        run: |
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install mineflayer
+        working-directory: tests/clients
+        run: npm ci --no-audit --no-fund
+      - name: Sign in A and B
+        run: scripts/live-accounts.sh load A B
+        env:
+          BALEYA_ACCOUNT_A: ${{ secrets.BALEYA_ACCOUNT_A }}
+          BALEYA_ACCOUNT_B: ${{ secrets.BALEYA_ACCOUNT_B }}
+      - name: A hosts, B builds
+        run: cargo test -p baleya-core --test onedrive_live a_hosts_and_b_builds -- --ignored --nocapture --exact
+        env:
+          BALEYA_LIVE_REALM: ci-${{ github.run_id }}-${{ github.run_attempt }}
+          BALEYA_LIVE_HANDOFF: ${{ runner.temp }}/handoff.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: handoff
+          path: ${{ runner.temp }}/handoff.json
+      - name: Keep the newest sign-ins
+        if: always()
+        run: scripts/live-accounts.sh save A B
+        env:
+          GH_TOKEN: ${{ secrets.BALEYA_SECRETS_TOKEN }}
+
+  b-hosts:
+    name: B hosts, A checks (Ubuntu)
+    needs: a-hosts
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install mineflayer
+        working-directory: tests/clients
+        run: npm ci --no-audit --no-fund
+      - uses: actions/download-artifact@v4
+        with:
+          name: handoff
+          path: ${{ runner.temp }}
+      - name: Sign in A and B
+        run: scripts/live-accounts.sh load A B
+        env:
+          BALEYA_ACCOUNT_A: ${{ secrets.BALEYA_ACCOUNT_A }}
+          BALEYA_ACCOUNT_B: ${{ secrets.BALEYA_ACCOUNT_B }}
+      - name: B hosts, A checks
+        run: cargo test -p baleya-core --test onedrive_live b_hosts_and_a_checks -- --ignored --nocapture --exact
+        env:
+          BALEYA_LIVE_HANDOFF: ${{ runner.temp }}/handoff.json
+      - name: Keep the newest sign-ins
+        if: always()
+        run: scripts/live-accounts.sh save A B
+        env:
+          GH_TOKEN: ${{ secrets.BALEYA_SECRETS_TOKEN }}
+
+  lock-race:
+    name: Ten computers race for the lock
+    # After the realm test, so the two never save A's sign-in at once.
+    needs: b-hosts
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Sign in A
+        run: scripts/live-accounts.sh load A
+        env:
+          BALEYA_ACCOUNT_A: ${{ secrets.BALEYA_ACCOUNT_A }}
+      - name: Race
+        run: BALEYA_HOME="$BALEYA_ACCOUNT_A" cargo test -p baleya-core --test hostlock_live -- --ignored --nocapture
+      - name: Clean up
+        if: always()
+        run: cargo test -p baleya-core --test onedrive_live clean_up -- --ignored --nocapture --exact
+      - name: Keep the newest sign-in
+        if: always()
+        run: scripts/live-accounts.sh save A
+        env:
+          GH_TOKEN: ${{ secrets.BALEYA_SECRETS_TOKEN }}

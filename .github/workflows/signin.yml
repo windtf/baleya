@@ -1,0 +1,42 @@
+name: Sign in a test account
+
+# Signs a test Microsoft account in for the OneDrive live tests, and saves
+# the sign-in as the secret BALEYA_ACCOUNT_A or BALEYA_ACCOUNT_B. Run it by
+# hand; the log shows a code to enter at microsoft.com/link, signed in as
+# that test account (never your own). The log then shows the first letters
+# of the name it signed in, so you can check it is the right account.
+# Needs the secret BALEYA_SECRETS_TOKEN, a token that may write this
+# repository's secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      account:
+        description: Which test account
+        type: choice
+        options: [A, B]
+
+jobs:
+  sign-in:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build -q -p baleya-cli
+      - name: Sign in (enter the code below at microsoft.com/link)
+        run: |
+          home="$RUNNER_TEMP/account"
+          # The code goes to stderr; "signed in as" (name and email) is dropped,
+          # since the log is public.
+          BALEYA_HOME="$home" target/debug/baleya-cli account login --device > /dev/null
+          name=$(jq -r '.profile.name' "$home/account.json")
+          email=$(jq -r '.profile.email // empty' "$home/account.json")
+          echo "::add-mask::$name"
+          [ -n "$email" ] && echo "::add-mask::$email"
+          echo "Signed in: ${name:0:3}… (${#name} letters)"
+      - name: Save as BALEYA_ACCOUNT_${{ inputs.account }}
+        run: gh secret set "BALEYA_ACCOUNT_${{ inputs.account }}" --repo "$GITHUB_REPOSITORY" < "$RUNNER_TEMP/account/account.json"
+        env:
+          GH_TOKEN: ${{ secrets.BALEYA_SECRETS_TOKEN }}
