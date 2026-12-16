@@ -331,6 +331,10 @@ pub struct AppState {
     /// The one realm this computer hosts, from the click on Host until
     /// hosting ends. A computer hosts one realm at a time.
     pub hosting: Option<String>,
+    /// The tunnel kept open while signed in, so hosting need not wait for
+    /// Cloudflare to route a new one. Its standing says whether friends can
+    /// reach this computer.
+    pub launcher_tunnel: Option<baleya_core::net::tunnel::LauncherTunnel>,
     /// Servers being uploaded as realms.
     pub uploading: std::collections::HashSet<ServerId>,
     /// A newer Baleya, if one was found.
@@ -376,6 +380,7 @@ impl AppState {
             polling: false,
             playing: None,
             hosting: None,
+            launcher_tunnel: None,
             uploading: Default::default(),
             update: UpdateState::None,
         }

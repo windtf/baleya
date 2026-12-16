@@ -19,6 +19,12 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// Lets the caller start core tasks that spawn on the core runtime, until
+/// the guard drops.
+pub fn enter() -> tokio::runtime::EnterGuard<'static> {
+    runtime().enter()
+}
+
 /// Runs `future` on the core runtime. The returned future can be awaited from
 /// GPUI tasks.
 pub fn run<F, T>(future: F) -> impl Future<Output = anyhow::Result<T>> + 'static

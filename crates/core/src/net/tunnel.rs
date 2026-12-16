@@ -20,7 +20,7 @@ use libcfd::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
@@ -72,6 +72,11 @@ impl ServerPort {
 
     pub fn set(&self, port: u16) {
         self.0.store(port, Ordering::Relaxed);
+    }
+
+    /// No server again: friends are told nobody is hosting.
+    fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
     }
 
     fn get(&self) -> Option<u16> {
@@ -155,6 +160,251 @@ pub async fn open(
         stop: Some(stop),
         task,
     })
+}
+
+// ---------------------------------------------------------------------------
+// The launcher's tunnel
+// ---------------------------------------------------------------------------
+
+/// How the launcher's tunnel stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Asking Cloudflare for a tunnel.
+    Opening,
+    /// Registered, but Cloudflare may not route it to this computer yet.
+    Checking { host: TunnelHost },
+    /// Cloudflare routes it to this computer: friends can reach it.
+    Ready { host: TunnelHost },
+    /// Closed or failed; it opens again after `retry_in`.
+    Down { why: String, retry_in: Duration },
+}
+
+/// One tunnel the launcher keeps open while someone is signed in, so that
+/// hosting need not wait the minutes Cloudflare can take to route a new
+/// one. It leads nowhere until a host borrows it ([`LauncherTunnel::lend`])
+/// and points it at a server. Its standing doubles as a check that this
+/// computer can host at all.
+#[derive(Clone)]
+pub struct LauncherTunnel(Arc<Keeper>);
+
+struct Keeper {
+    port: ServerPort,
+    standing: watch::Sender<Standing>,
+    lent: AtomicBool,
+    stop: Notify,
+    stopped: AtomicBool,
+}
+
+/// Checks, a few seconds apart, that must pass in a row before the tunnel
+/// is ready; and how often a ready tunnel is checked again.
+const CHECKS_NEEDED: u32 = 3;
+const CHECK_EVERY: Duration = Duration::from_secs(5);
+const RECHECK_EVERY: Duration = Duration::from_secs(60);
+/// Checks in a row that a tunnel which was routed may fail before its name
+/// counts as dead and a new tunnel replaces it. libcfd reconnects on its
+/// own and says so, but Cloudflare may no longer route the old name.
+const DEAD_AFTER: u32 = 3;
+/// Waits before opening again after a failure, growing so that an outage
+/// does not make every launcher retry at once.
+const REOPEN_AFTER: [Duration; 4] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
+
+impl LauncherTunnel {
+    /// Opens the tunnel and keeps it open until [`LauncherTunnel::close`].
+    /// Call inside a Tokio runtime.
+    pub fn start() -> Self {
+        let keeper = Arc::new(Keeper {
+            port: ServerPort::later(),
+            standing: watch::channel(Standing::Opening).0,
+            lent: AtomicBool::new(false),
+            stop: Notify::new(),
+            stopped: AtomicBool::new(false),
+        });
+        tokio::spawn(keep(keeper.clone()));
+        Self(keeper)
+    }
+
+    pub fn standing(&self) -> watch::Receiver<Standing> {
+        self.0.standing.subscribe()
+    }
+
+    /// How it stands now.
+    pub fn standing_now(&self) -> Standing {
+        self.0.standing.borrow().clone()
+    }
+
+    /// Lends the tunnel to a host, if Cloudflare routes it and no one else
+    /// has it. Dropping the loan points the tunnel at nothing again.
+    pub fn lend(&self) -> Option<Lent> {
+        let Standing::Ready { host } = self.0.standing.borrow().clone() else {
+            return None;
+        };
+        if self.0.lent.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Lent {
+            keeper: self.0.clone(),
+            host,
+        })
+    }
+
+    /// Closes the tunnel for good.
+    pub fn close(&self) {
+        self.0.stopped.store(true, Ordering::Release);
+        self.0.stop.notify_one();
+    }
+}
+
+#[cfg(test)]
+impl LauncherTunnel {
+    /// A launcher tunnel with no task behind it, standing as told.
+    fn standing_still(standing: Standing) -> Self {
+        Self(Arc::new(Keeper {
+            port: ServerPort::later(),
+            standing: watch::channel(standing).0,
+            lent: AtomicBool::new(false),
+            stop: Notify::new(),
+            stopped: AtomicBool::new(false),
+        }))
+    }
+}
+
+impl std::fmt::Debug for LauncherTunnel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("LauncherTunnel")
+            .field(&*self.0.standing.borrow())
+            .finish()
+    }
+}
+
+/// The launcher's tunnel, borrowed by a host.
+pub struct Lent {
+    keeper: Arc<Keeper>,
+    host: TunnelHost,
+}
+
+impl Lent {
+    pub fn tunnel_host(&self) -> &TunnelHost {
+        &self.host
+    }
+
+    /// Where the tunnel leads; set it once the server has a port.
+    pub fn port(&self) -> ServerPort {
+        self.keeper.port.clone()
+    }
+
+    /// Whether this loan's tunnel still stands: false once it closed, or
+    /// was replaced by a new tunnel with another address.
+    pub fn standing(&self) -> watch::Receiver<Standing> {
+        self.keeper.standing.subscribe()
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        self.keeper.port.clear();
+        self.keeper.lent.store(false, Ordering::Release);
+    }
+}
+
+/// Keeps the launcher's tunnel open, checked, and reopened after failures.
+async fn keep(keeper: Arc<Keeper>) {
+    let mut failures = 0usize;
+    while !keeper.stopped.load(Ordering::Acquire) {
+        keeper.standing.send_replace(Standing::Opening);
+        let why = match serve(&keeper, &mut failures).await {
+            Some(why) => why,
+            None => return,
+        };
+        let retry_in = REOPEN_AFTER[failures.min(REOPEN_AFTER.len() - 1)];
+        failures += 1;
+        tracing::info!("the launcher's tunnel is down ({why}); opening again in {retry_in:?}");
+        keeper
+            .standing
+            .send_replace(Standing::Down { why, retry_in });
+        tokio::select! {
+            _ = keeper.stop.notified() => return,
+            _ = tokio::time::sleep(retry_in) => {}
+        }
+    }
+}
+
+/// Opens one tunnel and serves it until it fails (`Some(why)`) or the
+/// launcher closes it (`None`).
+async fn serve(keeper: &Keeper, failures: &mut usize) -> Option<String> {
+    let (news_tx, mut news) = tokio::sync::mpsc::unbounded_channel();
+    let tunnel = match open(keeper.port.clone(), move |event| {
+        let _ = news_tx.send(event);
+    })
+    .await
+    {
+        Ok(tunnel) => tunnel,
+        Err(error) => return Some(format!("{error:#}")),
+    };
+    let host = tunnel.tunnel_host.clone();
+    keeper
+        .standing
+        .send_replace(Standing::Checking { host: host.clone() });
+    let mut passed = 0;
+    let mut failed = 0;
+    let mut was_ready = false;
+    let mut next = CHECK_EVERY;
+    let why = loop {
+        tokio::select! {
+            _ = keeper.stop.notified() => {
+                tunnel.close().await;
+                return None;
+            }
+            event = news.recv() => match event {
+                // Reconnected: check soon that the name still routes.
+                Some(TunnelEvent::Connected) => next = CHECK_EVERY,
+                Some(TunnelEvent::Failed(why)) => break why,
+                None => break "the tunnel stopped".to_string(),
+            },
+            _ = tokio::time::sleep(next) => {
+                match crate::net::join::reaches(&host).await {
+                    Ok(()) => {
+                        passed += 1;
+                        failed = 0;
+                    }
+                    Err(why) => {
+                        tracing::debug!("the launcher's tunnel is not reachable: {why}");
+                        passed = 0;
+                        failed += 1;
+                        // A name that routed and stopped is dead: a new
+                        // tunnel, not this one, can be reached again. A new
+                        // name that has not routed yet keeps its time, as a
+                        // replacement would only start Cloudflare's wait over.
+                        if was_ready && failed >= DEAD_AFTER {
+                            break format!("Cloudflare stopped routing {host}");
+                        }
+                    }
+                }
+                let ready = passed >= CHECKS_NEEDED || (was_ready && failed == 0);
+                if ready {
+                    was_ready = true;
+                    *failures = 0;
+                }
+                let standing = if ready {
+                    Standing::Ready { host: host.clone() }
+                } else {
+                    Standing::Checking { host: host.clone() }
+                };
+                keeper.standing.send_if_modified(|now| {
+                    let changed = *now != standing;
+                    *now = standing;
+                    changed
+                });
+                next = if ready && failed == 0 { RECHECK_EVERY } else { CHECK_EVERY };
+            }
+        }
+    };
+    tunnel.close().await;
+    Some(why)
 }
 
 /// How long Cloudflare's edge has to accept the tunnel before we give up.
@@ -342,6 +592,25 @@ impl StreamOrigin<WebSocketResponder> for ToServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_launcher_tunnel_is_lent_once_and_only_when_ready() {
+        let host = TunnelHost::parse("big-red-fox.trycloudflare.com").unwrap();
+        let tunnel = LauncherTunnel::standing_still(Standing::Checking { host: host.clone() });
+        // Not routed yet: hosting opens a tunnel of its own instead.
+        assert!(tunnel.lend().is_none());
+
+        tunnel.0.standing.send_replace(Standing::Ready { host });
+        let lent = tunnel.lend().expect("ready");
+        assert!(tunnel.lend().is_none(), "lent twice");
+        lent.port().set(25_000);
+        assert_eq!(tunnel.0.port.get(), Some(25_000));
+
+        // Handing it back points it at nothing, and frees it.
+        drop(lent);
+        assert_eq!(tunnel.0.port.get(), None);
+        assert!(tunnel.lend().is_some());
+    }
 
     #[test]
     fn reads_a_tunnel() {

@@ -180,3 +180,56 @@ async fn bytes_cross_a_real_tunnel() {
 
     host.close().await;
 }
+
+/// The launcher's tunnel gets routed before any server runs, so a server
+/// that borrows it is reachable as soon as it is up, not minutes later.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the internet and Cloudflare"]
+async fn a_launcher_tunnel_carries_a_server_at_once() {
+    let started = Instant::now();
+    let launcher = tunnel::LauncherTunnel::start();
+    let mut standing = launcher.standing();
+    // Cloudflare can take many minutes to route a new tunnel.
+    let ready_by = started + Duration::from_secs(720);
+    let lent = loop {
+        if let Some(lent) = launcher.lend() {
+            break lent;
+        }
+        assert!(
+            Instant::now() < ready_by,
+            "the launcher's tunnel never became ready: {:?}",
+            *standing.borrow()
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(30), standing.changed()).await;
+        println!("{:?}", *standing.borrow());
+    };
+    println!("ready after {:.1}s", started.elapsed().as_secs_f32());
+
+    // Only now does a server exist.
+    let server_port = echo_server().await;
+    lent.port().set(server_port);
+    let lent_at = Instant::now();
+
+    let target = JoinTarget::default();
+    assert!(target.set(lent.tunnel_host().share_code()));
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    tokio::spawn(join::serve(proxy, target));
+
+    let small = b"hello through the launcher's tunnel".to_vec();
+    let mut expected = handshake("localhost");
+    expected.extend_from_slice(&small);
+    assert_eq!(
+        through(proxy_port, &small, lent_at + Duration::from_secs(60)).await,
+        expected,
+        "bytes changed on the way"
+    );
+    println!(
+        "bytes through {:.1}s after the server got the tunnel",
+        lent_at.elapsed().as_secs_f32()
+    );
+
+    // Handed back, it leads nowhere again.
+    drop(lent);
+    launcher.close();
+}

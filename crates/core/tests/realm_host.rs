@@ -11,7 +11,8 @@
 //! needs Cloudflare: it plays through real tunnels, as friends do.
 
 use baleya_core::net::join::{self, Destination, JoinTarget};
-use baleya_core::realm::host::{self, HostEvent, HostOptions, Start};
+use baleya_core::net::tunnel;
+use baleya_core::realm::host::{self, HostEvent, HostOptions, Sharing, Start};
 use baleya_core::realm::hostlock::{Me, Timing};
 use baleya_core::realm::store::{Entry, Result as StoreResult, Store};
 use baleya_core::realm::trace::{self, Outside};
@@ -35,7 +36,7 @@ fn me(machine: &str) -> Me {
 
 fn options() -> HostOptions {
     HostOptions {
-        tunnel: false,
+        tunnel: Sharing::Off,
         accept_eula: true,
         timing: Timing::default(),
         check_every: Duration::from_secs(1),
@@ -332,7 +333,7 @@ async fn a_friend_follows_the_realm_through_the_tunnel() {
     let version = "1.21.1";
     let Playground { realm, a, b, _dirs } = playground("Tunnel realm", version).await;
     let tunneled = HostOptions {
-        tunnel: true,
+        tunnel: Sharing::Own,
         ..options()
     };
 
@@ -345,6 +346,10 @@ async fn a_friend_follows_the_realm_through_the_tunnel() {
         store: realm.store.clone(),
     });
     tokio::spawn(join::serve(listener, target));
+
+    // B's launcher keeps a tunnel open from the start, so Cloudflare
+    // routes it while A hosts.
+    let launcher_b = tunnel::LauncherTunnel::start();
 
     // Nobody hosts yet: the friend is told so.
     player(
@@ -379,24 +384,52 @@ async fn a_friend_follows_the_realm_through_the_tunnel() {
     )
     .await;
 
-    // B hosts, with a tunnel of its own. The friend joins the same address
-    // and lands on B, where the build still stands.
+    // B hosts through its launcher's tunnel, once Cloudflare routes it.
+    // The friend joins the same address and lands on B, where the build
+    // still stands.
+    let mut standing = launcher_b.standing();
+    let ready_by = std::time::Instant::now() + Duration::from_secs(720);
+    while !matches!(*standing.borrow(), tunnel::Standing::Ready { .. }) {
+        assert!(
+            std::time::Instant::now() < ready_by,
+            "B's launcher tunnel never became ready: {:?}",
+            *standing.borrow()
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(30), standing.changed()).await;
+    }
+    let through_launcher = HostOptions {
+        tunnel: Sharing::Launcher(launcher_b.clone()),
+        ..tunneled
+    };
     let Start::Hosting(hosting_b, mut events_b) =
-        host::start(&b, &realm, &me("b"), tunneled).await.unwrap()
+        host::start(&b, &realm, &me("b"), through_launcher)
+            .await
+            .unwrap()
     else {
         panic!("A released the realm");
     };
+    until(&mut events_b, |e| matches!(e, HostEvent::Ready { .. })).await;
+    let up = std::time::Instant::now();
     let HostEvent::Tunnel(tunnel_b) =
         until(&mut events_b, |e| matches!(e, HostEvent::Tunnel(_))).await
     else {
         unreachable!()
     };
+    println!(
+        "friends could join B {:.1}s after its server was up",
+        up.elapsed().as_secs_f32()
+    );
+    assert!(
+        up.elapsed() < Duration::from_secs(60),
+        "the launcher's tunnel should not make friends wait for Cloudflare"
+    );
     assert_ne!(tunnel_a, tunnel_b, "each host has its own tunnel");
     let mut check = vec!["check"];
     check.extend(at.iter().map(String::as_str));
     player_through_tunnel(gateway, version, &check).await;
     hosting_b.stop();
     until(&mut events_b, |e| matches!(e, HostEvent::Ended(_))).await;
+    launcher_b.close();
 }
 
 /// Lock times short enough that a takeover takes seconds, not minutes.

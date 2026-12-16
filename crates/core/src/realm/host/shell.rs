@@ -8,10 +8,10 @@
 //! but [`Clock::now`], and names no lease, lock number or staleness.
 
 use super::clock::Clock;
-use super::work::{self, Prepared};
-use super::{Ctx, HostEvent, HostOptions};
+use super::work::{self, Prepared, ShellTunnel};
+use super::{Ctx, HostEvent, HostOptions, Sharing};
 use crate::Launcher;
-use crate::net::tunnel::{HostTunnel, ServerPort, TunnelEvent};
+use crate::net::tunnel::{ServerPort, TunnelEvent};
 use crate::progress::Reporter;
 use crate::realm::Realm;
 use crate::realm::hostlock::Me;
@@ -33,7 +33,7 @@ pub(super) enum Answer {
     Failed(Event, String),
     Pulled(Box<Prepared>),
     Server(RunningServer, mpsc::UnboundedReceiver<ServerEvent>),
-    Tunnel(u64, Result<HostTunnel, String>),
+    Tunnel(u64, Result<ShellTunnel, String>),
     TunnelNews(u64, TunnelEvent),
     Probed(u64, Result<(), String>),
     Staged(Uploaded),
@@ -60,7 +60,8 @@ pub(super) struct Shell {
     pub(super) server_rx: watch::Receiver<Option<RunningServer>>,
     saves: watch::Sender<u64>,
     exit_code: Option<i32>,
-    pub(super) tunnel: Option<HostTunnel>,
+    pub(super) tunnel: Option<ShellTunnel>,
+    sharing: Sharing,
     /// Where the current tunnel leads: the tunnel opens before the server
     /// starts, and learns its port once it has.
     tunnel_port: ServerPort,
@@ -88,7 +89,7 @@ impl Shell {
         let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let settings = Settings {
             timing: options.timing.machine(),
-            tunnel: options.tunnel,
+            tunnel: !matches!(options.tunnel, Sharing::Off),
             check_every: ms(options.check_every),
             min_gap: ms(options.min_gap),
         };
@@ -119,6 +120,7 @@ impl Shell {
             saves: watch::channel(0).0,
             exit_code: None,
             tunnel: None,
+            sharing: options.tunnel,
             tunnel_port: ServerPort::later(),
             tunnel_tag: 0,
             uploaded: None,
@@ -303,7 +305,8 @@ impl Shell {
             | Order::WriteBeat { .. }
             | Order::Release { .. }
             | Order::DeleteOlderLocks { .. } => {
-                let said = work::host_state(&order, self.tunnel.as_ref());
+                let said =
+                    work::host_state(&order, self.tunnel.as_ref().map(ShellTunnel::tunnel_host));
                 self.spawn(work::lock(ctx, order, said))
             }
             Order::Pull => self.spawn(work::pull(ctx)),
@@ -325,16 +328,13 @@ impl Shell {
             Order::OpenTunnel => {
                 self.tunnel_tag += 1;
                 let tag = self.tunnel_tag;
-                let answers = self.answers.0.clone();
-                let news = move |news| {
-                    let _ = answers.send(Answer::TunnelNews(tag, news));
-                };
                 // A new tunnel leads to the server that runs now, if any.
-                self.tunnel_port = ServerPort::later();
+                let (port, open) = work::share(&self.sharing, tag, self.answers.0.clone());
+                self.tunnel_port = port;
                 if self.server.is_some() {
                     self.tunnel_port.set(network::port(&self.ctx.dir));
                 }
-                self.spawn(work::open_tunnel(self.tunnel_port.clone(), tag, news))
+                self.spawn(open)
             }
             Order::CloseTunnel => {
                 self.tunnel_tag += 1;
@@ -343,7 +343,7 @@ impl Shell {
                 }
             }
             Order::ProbeTunnel => {
-                let host = self.tunnel.as_ref().map(|t| t.tunnel_host.clone());
+                let host = self.tunnel.as_ref().map(|t| t.tunnel_host().clone());
                 self.spawn(work::probe(self.tunnel_tag, host))
             }
             Order::CheckWorld => self.spawn(work::check_world(ctx, state)),

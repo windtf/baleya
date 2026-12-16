@@ -84,6 +84,15 @@ The modules, in the order a server needs them:
   server, without WebSocket framing, which Cloudflare does not check. The
   tunnel itself is requested with cloudflared's user agent, because
   Cloudflare refuses others with a 429.
+  The app keeps one tunnel open in the background from sign-in
+  (`tunnel::LauncherTunnel`), so the minutes Cloudflare takes to route a
+  new tunnel pass before anyone hosts. It checks the tunnel from outside
+  (`join::reaches`: three passes, five seconds apart, then once a minute)
+  and shows the result on the realms page. A tunnel that worked and then
+  fails three checks in a row has a dead name; the app closes it and opens
+  a new one, waiting 10 s, 30 s, 2 min, then 5 min between tries. Only one
+  realm can borrow it at a time (`Lent`), and only while Cloudflare routes
+  it; hosting again just points it at the new server's port.
 - `join`: the friend's side. A proxy on `localhost:35565` reads the
   Minecraft handshake, opens the tunnel over TLS with the same upgrade, and
   then copies bytes both ways. If it cannot, it answers in the client's own
@@ -145,8 +154,12 @@ The modules, in the order a server needs them:
   ten seconds apart, it stops, saves and hands the realm back. It saves
   while running (`save-off`,
   `save-all flush`, copy, `save-on`, upload), and hands the realm back on
-  stop. Tested end to end with a real server and two "computers"
-  (`tests/realm_host.rs`).
+  stop. `HostOptions.tunnel` says how friends get in (`Sharing`): no
+  tunnel, a new one, or the launcher's. With the launcher's, the probes
+  pass as soon as the server is up. Tested end to end with a real server
+  and two "computers" (`tests/realm_host.rs`); the second hosts through a
+  launcher tunnel and must be reachable within a minute of its server
+  starting.
 - `hostlock`: one host per realm. OneDrive's only reliable "exactly one of
   you wins" operation is creating a file that must not exist yet; overwriting
   with `If-Match` let two writers win in tests. So hosts create numbered lock

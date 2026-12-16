@@ -5,7 +5,8 @@ use baleya_core::ids::ServerId;
 use baleya_core::microsoft::account::{Account, Profile};
 use baleya_core::microsoft::onedrive::Drive;
 use baleya_core::net::join::Destination;
-use baleya_core::realm::host::{self, HostEvent, HostOptions, Hosting, Start};
+use baleya_core::net::tunnel::LauncherTunnel;
+use baleya_core::realm::host::{self, HostEvent, HostOptions, Hosting, Sharing, Start};
 use baleya_core::realm::hostlock::{self, Holder, HostState, Me, Timing};
 use baleya_core::realm::{self, Realm};
 use std::time::Duration;
@@ -85,6 +86,7 @@ impl AppState {
         self.auth = Auth::SignedIn(account.profile().clone());
         self.drive = Some(Drive::new(Arc::new(account)));
         self.refresh_realms(cx);
+        self.start_launcher_tunnel(cx);
         // Check who hosts what, now and then.
         if !self.polling {
             self.polling = true;
@@ -167,6 +169,27 @@ impl AppState {
         .detach();
     }
 
+    /// Opens the launcher's tunnel, and redraws as its standing changes.
+    fn start_launcher_tunnel(&mut self, cx: &mut Context<Self>) {
+        if self.launcher_tunnel.is_some() {
+            return;
+        }
+        let tunnel = {
+            let _core = runtime::enter();
+            LauncherTunnel::start()
+        };
+        let mut standing = tunnel.standing();
+        self.launcher_tunnel = Some(tunnel);
+        cx.spawn(async move |this, cx| {
+            while standing.changed().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         if self.sessions.values().any(|s| s.live().is_some()) {
             self.notify_error("Stop your servers before signing out");
@@ -178,6 +201,9 @@ impl AppState {
         }
         self.auth = Auth::SignedOut;
         self.drive = None;
+        if let Some(tunnel) = self.launcher_tunnel.take() {
+            tunnel.close();
+        }
         self.realms.clear();
         self.playing = None;
         self.join_target.clear();
@@ -379,6 +405,10 @@ impl AppState {
         let realm = view.realm.clone();
         let options = HostOptions {
             accept_eula: true,
+            tunnel: self
+                .launcher_tunnel
+                .clone()
+                .map_or(Sharing::Own, Sharing::Launcher),
             ..HostOptions::default()
         };
         self.hosting = Some(key.to_string());
