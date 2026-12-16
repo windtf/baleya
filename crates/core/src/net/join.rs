@@ -110,6 +110,9 @@ enum JoinError {
     Offline,
     ServerNotAnswering,
     Unreachable(String),
+    /// This computer has no route to one of Cloudflare's addresses, such as
+    /// an IPv6 one on a network without IPv6.
+    NoRoute(String),
     Unexpected(String),
 }
 
@@ -144,7 +147,7 @@ impl JoinError {
                  Minecraft server did not answer. It may still be starting: try again \
                  in a moment."
                 .into(),
-            JoinError::Unreachable(detail) => {
+            JoinError::Unreachable(detail) | JoinError::NoRoute(detail) => {
                 format!("Could not reach Cloudflare ({detail}). Check your internet connection.")
             }
             JoinError::Unexpected(detail) => {
@@ -333,7 +336,7 @@ async fn connect_edge(
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addresses))
         .await
         .map_err(|_| JoinError::Unreachable("timed out".into()))?
-        .map_err(|e| JoinError::Unreachable(e.to_string()))?;
+        .map_err(|e| JoinError::NoRoute(e.to_string()))?;
     tcp.set_nodelay(true).ok();
     let name = rustls::pki_types::ServerName::try_from(host.as_str().to_string())
         .map_err(|e| JoinError::Unexpected(e.to_string()))?;
@@ -388,14 +391,17 @@ async fn open_tunnel_at(
 /// in a row.
 pub async fn probe(host: &TunnelHost) -> Result<(), String> {
     let tls = shared_tls();
-    let addresses = edge_addresses().await.map_err(|e| e.message())?;
-    for address in addresses {
-        let (mut upstream, _) = open_tunnel_at(host, tls.clone(), &[address])
-            .await
-            .map_err(|e| format!("{address}: {}", e.message()))?;
-        let _ = upstream.shutdown().await;
-    }
-    Ok(())
+    through_each_edge(|address| {
+        let tls = tls.clone();
+        async move {
+            let (mut upstream, _) = open_tunnel_at(host, tls, &[address])
+                .await
+                .map_err(Fail::from)?;
+            let _ = upstream.shutdown().await;
+            Ok(())
+        }
+    })
+    .await
 }
 
 /// Checks that Cloudflare routes `host` to this computer, through each of
@@ -404,31 +410,75 @@ pub async fn probe(host: &TunnelHost) -> Result<(), String> {
 /// Cloudflare answers `530` for a tunnel it does not route yet.
 pub async fn reaches(host: &TunnelHost) -> Result<(), String> {
     let tls = shared_tls();
-    let addresses = edge_addresses().await.map_err(|e| e.message())?;
-    for address in addresses {
-        let failed = |why: String| format!("{address}: {why}");
-        let mut stream = connect_edge(host, tls.clone(), &[address])
-            .await
-            .map_err(|e| failed(e.message()))?;
-        let request = format!(
-            "GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Baleya\r\nConnection: close\r\n\r\n"
-        );
-        stream
-            .write_all(request.as_bytes())
-            .await
-            .map_err(|e| failed(e.to_string()))?;
-        let (status, _) = tokio::time::timeout(CONNECT_TIMEOUT, read_response(&mut stream))
-            .await
-            .map_err(|_| failed("Cloudflare did not answer".into()))?
-            .map_err(|e| failed(e.to_string()))?;
-        let _ = stream.shutdown().await;
-        match status {
-            200 => {}
-            404 | 530 => return Err(failed("Cloudflare does not route the tunnel yet".into())),
-            other => return Err(failed(format!("Cloudflare answered {other}"))),
+    through_each_edge(|address| {
+        let tls = tls.clone();
+        async move {
+            let mut stream = connect_edge(host, tls, &[address])
+                .await
+                .map_err(Fail::from)?;
+            let request = format!(
+                "GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Baleya\r\nConnection: close\r\n\r\n"
+            );
+            stream
+                .write_all(request.as_bytes())
+                .await
+                .map_err(|e| Fail::Failed(e.to_string()))?;
+            let (status, _) = tokio::time::timeout(CONNECT_TIMEOUT, read_response(&mut stream))
+                .await
+                .map_err(|_| Fail::Failed("Cloudflare did not answer".into()))?
+                .map_err(|e| Fail::Failed(e.to_string()))?;
+            let _ = stream.shutdown().await;
+            match status {
+                200 => Ok(()),
+                404 | 530 => Err(Fail::Failed(
+                    "Cloudflare does not route the tunnel yet".into(),
+                )),
+                other => Err(Fail::Failed(format!("Cloudflare answered {other}"))),
+            }
+        }
+    })
+    .await
+}
+
+/// Why a check through one edge address failed.
+enum Fail {
+    /// This computer cannot connect to the address at all.
+    NoRoute(String),
+    Failed(String),
+}
+
+impl From<JoinError> for Fail {
+    fn from(error: JoinError) -> Self {
+        match error {
+            JoinError::NoRoute(why) => Fail::NoRoute(why),
+            other => Fail::Failed(other.message()),
         }
     }
-    Ok(())
+}
+
+/// Runs `check` through each of Cloudflare's edge addresses. A friend's
+/// join takes the first address that answers, so an address this computer
+/// cannot connect to at all, such as an IPv6 one on a network without IPv6,
+/// is skipped; every other one must pass, and at least one must.
+async fn through_each_edge<F, Fut>(check: F) -> Result<(), String>
+where
+    F: Fn(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<(), Fail>>,
+{
+    let addresses = edge_addresses().await.map_err(|e| e.message())?;
+    let mut no_route = None;
+    let mut passed = false;
+    for address in addresses {
+        match check(address).await {
+            Ok(()) => passed = true,
+            Err(Fail::NoRoute(why)) => no_route = Some(format!("{address}: {why}")),
+            Err(Fail::Failed(why)) => return Err(format!("{address}: {why}")),
+        }
+    }
+    match no_route {
+        Some(why) if !passed => Err(JoinError::Unreachable(why).message()),
+        _ => Ok(()),
+    }
 }
 
 fn shared_tls() -> Arc<rustls::ClientConfig> {
