@@ -155,3 +155,15 @@ async fn a_fabric_modpack_boots() {
 async fn a_neoforge_modpack_boots() {
     modrinth_pack_boots("2wkV8mHp", "ar2PosLK").await;
 }
+
+#[tokio::test]
+#[ignore = "trial"]
+async fn trial_server_optimization_1_21_11() {
+    modrinth_pack_boots("2wkV8mHp", "qylADQmH").await;
+}
+
+#[tokio::test]
+#[ignore = "trial"]
+async fn trial_cobblemon() {
+    modrinth_pack_boots("mHMxXbIu", "fF4SbfGc").await;
+}
