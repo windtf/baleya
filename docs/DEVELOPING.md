@@ -214,6 +214,17 @@ with `cargo test -p baleya-core --test <name> -- --ignored`.
   workflow makes them, and every run writes back the newest one (a
   sign-in lasts 90 days), with `BALEYA_SECRETS_TOKEN`, a token that may
   write this repository's secrets.
+- The app itself, on two computers (`.github/workflows/app.yml`, weekly
+  and by hand): two Windows machines each run the real Baleya app, one
+  signed in as A and one as B. `tests/app/drive.py` presses the app's
+  buttons through Windows UI Automation, the way a screen reader does,
+  and the headless player plays through each app's join address. A hosts;
+  B plays and builds; A stops; B hosts; A plays and finds the build. The
+  two computers follow each other only through what their own app shows.
+  So every element a test needs has a role and a name, which is also what
+  a screen reader needs: a realm card is a group named for the realm, and
+  its status line is text. `tests/app/dump.py` prints what Windows sees
+  of the window; the workflow runs it when a step fails.
 - `tunnel_live`, and `.github/workflows/tunnel.yml`: real Minecraft
   clients, from 1.4.7 to 1.21.1, join through a real Cloudflare tunnel.
 

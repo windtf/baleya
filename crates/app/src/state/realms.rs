@@ -50,9 +50,36 @@ pub enum RealmStatus {
     You,
     /// You host it, but friends cannot join yet.
     YouStarting,
-    Starting(String),
-    Hosted(String),
-    Saving(String),
+    Starting(Host),
+    Hosted(Host),
+    Saving(Host),
+}
+
+/// Who hosts a realm, when it is not this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Host {
+    /// You, signed in on another computer.
+    YourOtherComputer,
+    /// Someone else, by their name as they gave it: never recased.
+    Named(String),
+}
+
+impl Host {
+    /// As the subject of a sentence.
+    fn subject(&self) -> &str {
+        match self {
+            Host::YourOtherComputer => "Your other computer",
+            Host::Named(name) => name,
+        }
+    }
+
+    /// Anywhere else in a sentence.
+    fn object(&self) -> &str {
+        match self {
+            Host::YourOtherComputer => "your other computer",
+            Host::Named(name) => name,
+        }
+    }
 }
 
 impl RealmStatus {
@@ -62,19 +89,11 @@ impl RealmStatus {
             RealmStatus::Nobody => "Nobody is hosting".into(),
             RealmStatus::You => "You're hosting".into(),
             RealmStatus::YouStarting => "You're starting it".into(),
-            RealmStatus::Starting(name) => capitalized(&format!("{name} is starting it")),
-            RealmStatus::Hosted(name) => format!("Hosted by {name}"),
-            RealmStatus::Saving(name) => capitalized(&format!("{name} is saving the world…")),
+            RealmStatus::Starting(host) => format!("{} is starting it", host.subject()),
+            RealmStatus::Hosted(host) => format!("Hosted by {}", host.object()),
+            RealmStatus::Saving(host) => format!("{} is saving the world…", host.subject()),
         }
     }
-}
-
-/// The text with its first letter in capitals.
-fn capitalized(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
 }
 
 impl AppState {
@@ -339,9 +358,9 @@ impl AppState {
             Some(Holder::Nobody { .. }) => RealmStatus::Nobody,
             Some(Holder::Host { lock, heartbeat }) => {
                 let name = if self.profile().is_some_and(|me| me.id == lock.account) {
-                    "your other computer".to_string()
+                    Host::YourOtherComputer
                 } else {
-                    lock.name.clone()
+                    Host::Named(lock.name.clone())
                 };
                 match heartbeat.as_ref().map(|h| &h.state) {
                     Some(HostState::Saving) => RealmStatus::Saving(name),
