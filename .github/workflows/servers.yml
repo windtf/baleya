@@ -45,6 +45,16 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      # The tests build each server in the temp folder. On GitHub's Windows
+      # runners that is C:\Users\RUNNER~1\..., and NeoForge reads a "~" in
+      # a path as its separator for jars inside jars, so mods fail to load.
+      # Players' folders come from Windows with long names and no "~".
+      - name: A temp folder without a tilde
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build and start the server
