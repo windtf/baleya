@@ -217,6 +217,7 @@ pub async fn realm(launcher: &Launcher, action: RealmAction) -> Result<()> {
                 }
             });
             let mut stopping = false;
+            let mut forced = false;
             loop {
                 tokio::select! {
                     event = events.recv() => {
@@ -266,9 +267,19 @@ pub async fn realm(launcher: &Launcher, action: RealmAction) -> Result<()> {
                             }
                         }
                     }
-                    changed = ctrl_c.changed(), if !stopping => {
-                        if changed.is_ok() {
-                            eprintln!(">> stopping, saving and handing {realm} back…");
+                    changed = ctrl_c.changed(), if !forced => {
+                        if changed.is_err() {
+                            continue;
+                        }
+                        // The first Ctrl+C asks the server to save and stop,
+                        // and waits as long as that takes. Only a second one
+                        // ends it at once.
+                        if stopping {
+                            eprintln!(">> forcing the server to stop; play since the last save is lost");
+                            hosting.force_stop();
+                            forced = true;
+                        } else {
+                            eprintln!(">> stopping, saving and handing {realm} back… (Ctrl+C again to force)");
                             hosting.stop();
                             stopping = true;
                         }

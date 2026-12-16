@@ -431,6 +431,18 @@ impl ServerPage {
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.start_server(&id, cx)))
         };
 
+        // While the server is asked to stop, a person may end it at once.
+        let force = (status == RunStatus::Stopping).then(|| {
+            let state = state.clone();
+            let id = id.clone();
+            Button::new("force-stop")
+                .danger()
+                .icon(Icon::new(Lucide::OctagonX))
+                .label("Force stop")
+                .tooltip("End the server now. Play since the last save is lost.")
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.force_stop_server(&id, cx)))
+        });
+
         h_flex()
             .gap_4()
             .items_center()
@@ -470,7 +482,8 @@ impl ServerPage {
                             .tooltip("Open the server folder")
                             .on_click(move |_, _, cx| cx.open_with_system(&dir)),
                     )
-                    .child(primary),
+                    .child(primary)
+                    .children(force),
             )
     }
 

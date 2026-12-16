@@ -121,6 +121,13 @@ running (with the address friends join), or saving.
     operating-system file lock that a second Baleya cannot take while the
     first lives, and that the operating system lets go of when it dies.
     A live lock of your own then always means a crash.
+13. **Baleya never kills a server on its own.** Whenever hosting ends,
+    whether by Stop, by a fence or by a failure, the host sends the server
+    `stop` and waits as long as its save takes. A fenced server serves
+    nobody while it saves, because its tunnel closes first. Only a person
+    can end it at once (`Event::ForceStop`), and play since the last save
+    is then lost. If `stop` cannot reach the console, Baleya does nothing
+    else and says so, on every system alike.
 
 ## Holding the lock in code: a machine and a shell
 
@@ -191,8 +198,8 @@ new lock, so nothing is lost, unless someone else took over meanwhile;
 then that world is copied aside, not lost either.
 
 **And when the lock is lost?** That can now happen only to a computer that
-slept through its lease, or whose clock was stopped. It kills the server
-at once and uploads nothing; play since the last upload is in the server
+slept through its lease, or whose clock was stopped. It asks the server to
+stop, lets it save to disk, and uploads nothing; play since the last upload is in the server
 folder only. Minecraft itself writes the world to disk every five minutes,
 so a crash loses play since then.
 
@@ -314,7 +321,8 @@ timing that meets the rules, and then check the code that runs.
 - **B, the code** (`machine.rs`). Each guarded order above has its rule
   as a precondition, and Verus checks every call. `handle` ensures that a
   lease too old to act on never outlives a call, and `next_deadline` that
-  the shell wakes the machine before the lease runs out.
+  the shell wakes the machine before the lease runs out. It also ensures
+  that no answer to any event but `ForceStop` holds `KillServer` (rule 13).
 - **C, the whole** (`refine.rs`). Lemmas tie B to A: the timing the
   machine checks is the timing A rests on, an honest listing means the
   same as the model's store, and a rule the machine checks is the model's
@@ -340,6 +348,7 @@ runs them all and prints where each one fails.
 | `wake-unchecked` | start the server only on a fresh lease |
 | `lease-from-answer` | count the lease from the send time |
 | `publish-stale` | publish only under a fresh lease |
+| `kill-on-fence` | never kill a server unless a person asks |
 | `assert-false` | none: the checker runs at all |
 
 Run them with Verus (see [DEVELOPING.md](DEVELOPING.md)):
@@ -358,7 +367,7 @@ with faults chosen at random from a seed: requests land late or never,
 answers get lost, computers crash, sleep and lose their connection. After
 every step it checks both promises, and that no machine asks to be woken
 again at once. Its first runs
-found five bugs that the proofs did not, because each was about doing
+found six bugs that the proofs did not, because each was about doing
 something sensible, not about breaking a rule:
 
 - A snapshot whose answer came after a fence, or never came, was forgotten.
@@ -376,6 +385,10 @@ something sensible, not about breaking a rule:
 - A lease that ran out after the release was sent was taken for a fence,
   and the player was told the world was kept here. Everything was uploaded
   by then; hosting is simply done.
+- When the server ended while a snapshot was still publishing, as after a
+  force stop, the final save was built at once and reused that snapshot's
+  number, so one of the two was lost. Now the final save waits for the
+  publish in flight.
 
 Replaying the runs on the TLA+ model (since dropped; see "Watching the
 store") found that the model had drifted from the code.

@@ -414,6 +414,28 @@ async fn main() -> Result<()> {
                     }
                 }
             });
+            // The first Ctrl+C asks the server to save and stop, and waits
+            // as long as that takes. Only a second one ends it at once.
+            let signals = handle.clone();
+            tokio::spawn(async move {
+                let mut presses = 0;
+                while tokio::signal::ctrl_c().await.is_ok() {
+                    presses += 1;
+                    if presses == 1 {
+                        eprintln!(">> stopping and saving… (Ctrl+C again to force)");
+                        if let Err(error) = signals.stop().await {
+                            eprintln!(
+                                ">> the server isn't answering ({error:#}); Ctrl+C again to force it"
+                            );
+                        }
+                    } else {
+                        eprintln!(
+                            ">> forcing the server to stop; play since the last save is lost"
+                        );
+                        signals.kill();
+                    }
+                }
+            });
             let started = std::time::Instant::now();
             while let Some(event) = events.recv().await {
                 match event {

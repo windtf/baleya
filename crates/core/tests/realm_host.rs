@@ -61,6 +61,12 @@ impl Moment {
     }
 }
 
+/// The line Minecraft prints as it finishes a clean shutdown; a killed
+/// server never prints it.
+fn shut_down_cleanly(event: &HostEvent) -> bool {
+    matches!(event, HostEvent::Console(line) if line.contains("All dimensions are saved"))
+}
+
 async fn until(
     events: &mut UnboundedReceiver<HostEvent>,
     mut want: impl FnMut(&HostEvent) -> bool,
@@ -709,7 +715,13 @@ async fn a_host_cut_off_stops_in_time_and_saves_when_back() {
     // hosting: nobody could have started a second one.
     cut.store(true, Ordering::Relaxed);
     let cut_at = Moment::now();
-    until(&mut events_a, |e| matches!(e, HostEvent::Expired)).await;
+    // A asks its server to stop and lets it save; it never kills it.
+    let mut saved_by_server = false;
+    until(&mut events_a, |e| {
+        saved_by_server |= shut_down_cleanly(e);
+        matches!(e, HostEvent::Expired)
+    })
+    .await;
     assert!(cut_at.elapsed() < FAST.stale_after);
     assert!(matches!(
         host::start(&b, &realm, &me("b"), fast.clone())
@@ -721,8 +733,20 @@ async fn a_host_cut_off_stops_in_time_and_saves_when_back() {
     // The network comes back: A takes a new lock, saves, and lets go.
     tokio::time::sleep(Duration::from_secs(2)).await;
     cut.store(false, Ordering::Relaxed);
-    until(&mut events_a, |e| matches!(e, HostEvent::Saved { .. })).await;
-    until(&mut events_a, |e| matches!(e, HostEvent::Ended(_))).await;
+    until(&mut events_a, |e| {
+        saved_by_server |= shut_down_cleanly(e);
+        matches!(e, HostEvent::Saved { .. })
+    })
+    .await;
+    until(&mut events_a, |e| {
+        saved_by_server |= shut_down_cleanly(e);
+        matches!(e, HostEvent::Ended(_))
+    })
+    .await;
+    assert!(
+        saved_by_server,
+        "A's server should save and exit on its own"
+    );
 
     // B hosts next, and the block A's player built is there.
     let (hosting_b, mut events_b) = host_when_free(&b, &realm, "b", fast).await;

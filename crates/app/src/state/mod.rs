@@ -641,6 +641,19 @@ impl AppState {
         cx.notify();
     }
 
+    /// Ends the server now, without waiting for it to save. Only a person
+    /// asks for this; Baleya itself never kills a server.
+    pub fn force_stop_server(&mut self, id: &ServerId, cx: &mut Context<Self>) {
+        let Some(live) = self.sessions.get_mut(id).and_then(Session::live_mut) else {
+            return;
+        };
+        if live.stage != RealmStage::Saving {
+            live.stage = RealmStage::Stopping;
+        }
+        live.hosting.force_stop();
+        cx.notify();
+    }
+
     pub fn send_command(&mut self, id: &ServerId, command: String, cx: &mut Context<Self>) {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
@@ -696,11 +709,11 @@ impl AppState {
         cx.notify();
     }
 
-    /// Ends every server now, without saving. Baleya quits once they exited.
-    pub fn kill_all(&mut self, cx: &mut Context<Self>) {
+    /// Ends every server now, without waiting for it to save; worlds already
+    /// saved still go to OneDrive. Baleya quits once they have ended.
+    pub fn force_stop_all(&mut self, cx: &mut Context<Self>) {
         for hosting in self.sessions.values().filter_map(Session::hosting) {
-            // A realm still saves: its newest world is only here.
-            hosting.stop();
+            hosting.force_stop();
         }
         cx.notify();
     }
@@ -709,7 +722,8 @@ impl AppState {
     /// closing Baleya never leaves a server running in the background or loses
     /// world changes. Only for quitting that cannot wait, such as "Quit" from
     /// the macOS Dock; closing the window uses [`Self::begin_quit`] instead.
-    /// Servers still running after the stop timeout are killed.
+    /// It waits as long as saving takes: Baleya never kills a server on its
+    /// own.
     pub fn stop_all_and_wait(&mut self) {
         let hostings: Vec<baleya_core::realm::host::Hosting> = self
             .sessions
@@ -724,12 +738,7 @@ impl AppState {
             for hosting in &hostings {
                 hosting.stop();
             }
-            // Long enough to stop and upload a world, not forever.
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(300),
-                realms::wait_all(&hostings),
-            )
-            .await;
+            realms::wait_all(&hostings).await;
         });
     }
 

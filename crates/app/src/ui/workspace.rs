@@ -189,9 +189,11 @@ impl Workspace {
                                 Button::new("force-quit")
                                     .danger()
                                     .label("Quit now")
-                                    .tooltip("End the servers at once. Unsaved changes are lost.")
+                                    .tooltip(
+                                        "End the servers now. Play since the last save is lost.",
+                                    )
                                     .on_click(move |_, _, cx| {
-                                        state.update(cx, |s, cx| s.kill_all(cx))
+                                        state.update(cx, |s, cx| s.force_stop_all(cx))
                                     }),
                             ),
                     ),

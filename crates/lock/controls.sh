@@ -14,6 +14,8 @@ if [ $# -gt 0 ]; then
 else
     features=()
     for r in "${rules[@]}"; do features+=("control-$r" "model-control-$r"); done
+    # The model has no servers to kill, so this rule is the machine's alone.
+    features+=(control-kill-on-fence)
 fi
 bad=0
 for f in "${features[@]}"; do

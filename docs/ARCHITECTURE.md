@@ -228,7 +228,9 @@ The modules, in the order a server needs them:
   Java's shutdown hooks save the world. On Windows the server joins a job
   object that Windows ends with Baleya.
 - `runner`: starts the server, streams its console, sends commands, and stops
-  it (sends `stop`, then kills it if it has not exited after 60 seconds).
+  it: it sends `stop` and waits as long as the save takes. It kills the
+  process only when a person asks (Force stop, Quit now, or a second
+  Ctrl+C); Baleya never kills a server on its own.
 - `instance`, `properties`, `eula`: server folders and their files.
 - `folder`: one Baleya at a time per server folder. Running a server,
   hosting a realm, and uploading a server as a realm each first take the

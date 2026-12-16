@@ -120,6 +120,12 @@ the last changes, and the card then says *Nobody is hosting* again. Closing
 Baleya's window does the same thing: it stops the server, saves, and hands
 the realm back before it quits.
 
+Baleya never cuts a server off: it waits as long as the save takes. A big
+world can take a minute or two. If you can't wait, click **Force stop**
+while the button reads *Stopping…*. That ends the server at once, and play
+since the last save is lost. Baleya also offers it if the server stops
+answering.
+
 **If your computer crashes or loses its connection,** the realm stays
 yours for two minutes, in case you come back. After that, a friend can host
 it from the last save, which is at most about a minute old. When you host
