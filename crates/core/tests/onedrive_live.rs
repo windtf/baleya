@@ -160,21 +160,15 @@ async fn host_realm(
     (hosting, events, port)
 }
 
-#[tokio::test]
-#[ignore = "needs two signed-in Microsoft accounts, Node.js and Cloudflare"]
-async fn a_hosts_and_b_builds() {
-    let a = Person::load("BALEYA_ACCOUNT_A");
-    let b = Person::load("BALEYA_ACCOUNT_B");
-    let name = std::env::var("BALEYA_LIVE_REALM")
-        .unwrap_or_else(|_| format!("ci-local-{}", std::process::id()));
-
-    // A makes the realm from a flat, creative world that lets an offline
-    // test player build anywhere.
-    let realm_a = realm::create(&a.drive, &name).await.unwrap();
+/// A makes a realm from a flat, creative world that lets an offline test
+/// player build anywhere, and invites B; B adds it with its code, as a
+/// friend does. Returns the realm as A sees it, as B sees it, and its code.
+async fn make_realm(a: &Person, b: &Person, name: &str) -> (Realm, Realm, RealmCode) {
+    let realm_a = realm::create(&a.drive, name).await.unwrap();
     let config = instance::create(
         &a.launcher,
         NewServer {
-            name: name.clone(),
+            name: name.to_string(),
             game_version: VERSION.into(),
             loader: Loader::Vanilla,
             loader_version: None,
@@ -207,11 +201,22 @@ spawn-monsters=false
     .await
     .unwrap();
 
-    // A invites B, and B adds the realm with its code, as a friend does.
     realm::invite(&a.drive, &realm_a, &b.email()).await.unwrap();
     let code = RealmCode::of(&realm_a).unwrap();
     let realm_b = realm::join(&b.drive, &code).await.unwrap();
     assert!(!realm_b.mine);
+    (realm_a, realm_b, code)
+}
+
+#[tokio::test]
+#[ignore = "needs two signed-in Microsoft accounts, Node.js and Cloudflare"]
+async fn a_hosts_and_b_builds() {
+    let a = Person::load("BALEYA_ACCOUNT_A");
+    let b = Person::load("BALEYA_ACCOUNT_B");
+    let name = std::env::var("BALEYA_LIVE_REALM")
+        .unwrap_or_else(|_| format!("ci-local-{}", std::process::id()));
+
+    let (realm_a, realm_b, code) = make_realm(&a, &b, &name).await;
 
     // Nobody hosts yet: B is told so.
     let gateway_b = gateway(&realm_b).await;
@@ -271,6 +276,18 @@ async fn b_hosts_and_a_checks() {
     play(gateway_a, port, &check).await;
     hosting.stop();
     until(&mut events, |e| matches!(e, HostEvent::Ended(_))).await;
+}
+
+/// Readies a realm for the two-computer app test (`.github/workflows/app.yml`):
+/// A makes it and invites B, and B adds it. Then each computer's app takes
+/// over.
+#[tokio::test]
+#[ignore = "needs two signed-in Microsoft accounts"]
+async fn a_realm_for_the_app() {
+    let a = Person::load("BALEYA_ACCOUNT_A");
+    let b = Person::load("BALEYA_ACCOUNT_B");
+    let name = std::env::var("BALEYA_LIVE_REALM").expect("name the realm in BALEYA_LIVE_REALM");
+    make_realm(&a, &b, &name).await;
 }
 
 /// Deletes every test realm A owns, this run's and any a cancelled run

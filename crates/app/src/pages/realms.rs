@@ -186,6 +186,18 @@ fn realm_card(
         .as_ref()
         .and_then(|id| s.sessions.get(id))
         .and_then(|session| session.live()?.progress.clone());
+    // What a screen reader, or a test, reads for the card: its name, then
+    // who hosts it, and while you host, how many players are on.
+    let players = view
+        .local
+        .as_ref()
+        .and_then(|id| s.sessions.get(id))
+        .and_then(|session| Some(session.live()?.players.len()));
+    let spoken_status = match (&status, players) {
+        (RealmStatus::You, Some(1)) => format!("{}, 1 player online", status.label()),
+        (RealmStatus::You, Some(n)) => format!("{}, {n} players online", status.label()),
+        _ => status.label(),
+    };
     let run_status = view
         .local
         .as_ref()
@@ -278,6 +290,9 @@ fn realm_card(
 
     v_flex()
         .id(SharedString::from(format!("realm-{key}")))
+        .role(Role::Group)
+        .aria_label(name.clone())
+        .accessibility_id(format!("realm-{key}"))
         .w(px(300.))
         .p_4()
         .gap_3()
@@ -325,7 +340,15 @@ fn realm_card(
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(div().flex_none().size_2().rounded_full().bg(color))
-                        .child(div().truncate().child(status.label())),
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("realm-status-{key}")))
+                                .role(Role::Label)
+                                .aria_label(spoken_status)
+                                .accessibility_id(format!("realm-status-{key}"))
+                                .truncate()
+                                .child(status.label()),
+                        ),
                 )
                 .child(
                     h_flex()

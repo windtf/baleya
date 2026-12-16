@@ -6,6 +6,9 @@
 //     of itself, prints "PLACED x y z".
 //   node realm.mjs <host> <port> <version> check <x> <y> <z> [block]
 //     joins and checks the block at x y z (gold by default).
+//   node realm.mjs <host> <port> <version> find [block]
+//     joins and looks for the block (gold by default) within 16 blocks,
+//     for a player who does not know where it was built.
 //   node realm.mjs <host> <port> <version> kicked <words...>
 //     expects to be turned away with a message that contains the words.
 //
@@ -39,12 +42,18 @@ bot.on('kicked', (reason) => {
 });
 bot.on('error', (e) => fail(`error: ${e.message}`));
 
+// STAY=<seconds> keeps the player on that long after it passes, so a host
+// watching its player count sees the visit.
+const stay = Number(process.env.STAY ?? 0) * 1000;
+
 function done(message) {
   passed = true;
   console.log(message);
   console.log('PASS');
-  bot.quit();
-  setTimeout(() => process.exit(0), 500);
+  setTimeout(() => {
+    bot.quit();
+    setTimeout(() => process.exit(0), 500);
+  }, stay);
 }
 
 bot.once('spawn', async () => {
@@ -86,6 +95,11 @@ bot.once('spawn', async () => {
       const block = bot.blockAt(target);
       if (block?.name !== blockName) fail(`expected ${blockName} at ${target}, found ${block?.name}`);
       done(`FOUND ${blockName} at ${target}`);
+    } else if (mode === 'find') {
+      const blockName = at[0] ?? 'gold_block';
+      const block = bot.findBlock({ matching: bot.registry.blocksByName[blockName].id, maxDistance: 16 });
+      if (!block) fail(`no ${blockName} within 16 blocks of ${feet}`);
+      done(`FOUND ${blockName} at ${block.position}`);
     } else {
       fail(`unknown mode ${mode}`);
     }

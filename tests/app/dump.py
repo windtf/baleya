@@ -1,6 +1,5 @@
 """Prints what Windows UI Automation sees of Baleya's window: every element,
-its type, name and place. Then presses Settings, to check that a button can
-be pressed, and prints the window again.
+its type, name and place. The app test runs it when a step fails.
 
     python tests/app/dump.py
 """
@@ -34,16 +33,3 @@ def dump(element, depth=0):
 w = window()
 print("== the window, as Windows sees it")
 dump(w)
-buttons = [b for b in w.descendants(control_type="Button") if "Settings" in b.window_text()]
-if buttons:
-    print(f"== pressing {buttons[0].window_text()!r}")
-    try:
-        buttons[0].invoke()
-    except Exception as error:  # Not every element supports Invoke.
-        print(f"invoke failed ({error}); clicking instead")
-        buttons[0].click_input()
-    time.sleep(3)
-    print("== after pressing")
-    dump(w)
-else:
-    print("== no Settings button found")

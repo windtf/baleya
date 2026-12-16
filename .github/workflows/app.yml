@@ -1,0 +1,149 @@
+name: App (live, two computers)
+
+# Two friends, on two Windows computers, each in the real Baleya app, play one
+# realm through real OneDrive and real Cloudflare tunnels. A test presses the
+# app's buttons through Windows UI Automation, as a screen reader would, and
+# a headless Minecraft player plays through each app's join address
+# (tests/app/drive.py):
+#
+#   A hosts; B plays and builds; A stops and saves;
+#   B hosts; A plays and finds B's build; B stops and saves.
+#
+# The two computers follow each other only through what their own app shows.
+# Uses the OneDrive test accounts (see onedrive.yml), one run at a time.
+on:
+  schedule:
+    - cron: "17 6 * * 3"
+  workflow_dispatch:
+  push:
+    branches: [claude/app-ui-test]
+
+concurrency:
+  group: onedrive-live
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  REALM: ci-app-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  ready:
+    runs-on: ubuntu-latest
+    outputs:
+      signed-in: ${{ steps.check.outputs.signed-in }}
+    steps:
+      - id: check
+        run: |
+          if [ -n "$A" ] && [ -n "$B" ]; then
+            echo "signed-in=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No test accounts yet: run \"Sign in a test account\" for A and B"
+          fi
+        env:
+          A: ${{ secrets.BALEYA_ACCOUNT_A }}
+          B: ${{ secrets.BALEYA_ACCOUNT_B }}
+
+  realm:
+    name: A makes the realm and invites B
+    needs: ready
+    if: needs.ready.outputs.signed-in == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Sign in A and B
+        run: scripts/live-accounts.sh load A B
+        env:
+          BALEYA_ACCOUNT_A: ${{ secrets.BALEYA_ACCOUNT_A }}
+          BALEYA_ACCOUNT_B: ${{ secrets.BALEYA_ACCOUNT_B }}
+      - name: Make the realm
+        run: cargo test -p baleya-core --test onedrive_live a_realm_for_the_app -- --ignored --nocapture --exact
+        env:
+          BALEYA_LIVE_REALM: ${{ env.REALM }}
+      - name: Keep the newest sign-ins
+        if: always()
+        run: scripts/live-accounts.sh save A B
+        env:
+          GH_TOKEN: ${{ secrets.BALEYA_SECRETS_TOKEN }}
+
+  computer:
+    name: Computer ${{ matrix.who }}
+    needs: realm
+    strategy:
+      # One computer failing leaves the other waiting for it: stop both.
+      fail-fast: true
+      matrix:
+        include:
+          - who: A
+            part: host-first
+          - who: B
+            part: play-first
+    runs-on: windows-latest
+    timeout-minutes: 80
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install mineflayer
+        working-directory: tests/clients
+        run: npm ci --no-audit --no-fund
+      - name: Install pywinauto
+        run: python -m pip install --quiet pywinauto
+      - name: Build the app
+        run: cargo build -p baleya
+      - name: Sign in ${{ matrix.who }}
+        run: scripts/live-accounts.sh load ${{ matrix.who }}
+        env:
+          BALEYA_ACCOUNT_A: ${{ secrets.BALEYA_ACCOUNT_A }}
+          BALEYA_ACCOUNT_B: ${{ secrets.BALEYA_ACCOUNT_B }}
+      - name: Start Baleya
+        shell: pwsh
+        run: |
+          $env:BALEYA_HOME = [Environment]::GetEnvironmentVariable("BALEYA_ACCOUNT_${{ matrix.who }}")
+          Start-Process -FilePath target\debug\baleya.exe
+      - name: Play ${{ matrix.who }}'s part
+        run: python tests/app/drive.py ${{ matrix.part }} "$REALM"
+      - name: What Windows sees
+        if: failure()
+        run: python tests/app/dump.py
+      - name: Baleya's own log
+        if: always()
+        run: |
+          home_var="BALEYA_ACCOUNT_${{ matrix.who }}"
+          tail -n 60 "${!home_var}"/logs/* || true
+      - name: Keep the newest sign-in
+        if: always()
+        run: |
+          taskkill //IM baleya.exe //F || true
+          scripts/live-accounts.sh save ${{ matrix.who }}
+        env:
+          GH_TOKEN: ${{ secrets.BALEYA_SECRETS_TOKEN }}
+
+  clean-up:
+    needs: [ready, computer]
+    if: always() && needs.ready.outputs.signed-in == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Sign in A
+        run: scripts/live-accounts.sh load A
+        env:
+          BALEYA_ACCOUNT_A: ${{ secrets.BALEYA_ACCOUNT_A }}
+      - name: Delete the test realm
+        run: cargo test -p baleya-core --test onedrive_live clean_up -- --ignored --nocapture --exact
+      - name: Keep the newest sign-in
+        if: always()
+        run: scripts/live-accounts.sh save A
+        env:
+          GH_TOKEN: ${{ secrets.BALEYA_SECRETS_TOKEN }}
