@@ -1,6 +1,7 @@
 //! The app's own preferences, kept in `app.json` in Baleya's data folder.
 
 use crate::ui::appearance::Appearance;
+use baleya_core::ids::ServerId;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -12,9 +13,12 @@ pub struct Prefs {
     /// without asking again.
     #[serde(default)]
     pub eula_agreed: bool,
-    /// Servers made before realms were uploaded as realms.
+    /// The servers made before realms were listed for upload.
     #[serde(default)]
     pub migrated: bool,
+    /// Those not uploaded yet: tried again at each sign-in.
+    #[serde(default)]
+    pub to_migrate: Vec<ServerId>,
 }
 
 fn path(data_dir: &Path) -> PathBuf {

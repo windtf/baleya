@@ -20,10 +20,10 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> im
     let s = state.read(cx);
     let mine: Vec<RealmView> = s.realms.iter().filter(|r| r.realm.mine).cloned().collect();
     let shared: Vec<RealmView> = s.realms.iter().filter(|r| !r.realm.mine).cloned().collect();
-    let local_only: Vec<baleya_core::ServerConfig> = s
+    let backups: Vec<baleya_core::ServerConfig> = s
         .servers
         .iter()
-        .filter(|c| !s.is_realm_server(&c.id))
+        .filter(|c| s.is_backup(&c.id))
         .cloned()
         .collect();
     let loaded = s.realms_loaded;
@@ -80,9 +80,9 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> im
         .iter()
         .map(|r| realm_card(state, &launcher, r, window, cx))
         .collect();
-    let local_cards: Vec<AnyElement> = local_only
+    let backup_cards: Vec<AnyElement> = backups
         .iter()
-        .map(|c| local_card(state, &launcher, c, cx))
+        .map(|c| backup_card(state, &launcher, c, cx))
         .collect();
 
     v_flex()
@@ -134,8 +134,13 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> im
                 "When a friend invites you, paste the code they send you into Join a realm.",
             ))
         })
-        .when(!local_cards.is_empty(), |this| {
-            this.child(section("On this computer only", local_cards, ""))
+        .when(!backup_cards.is_empty(), |this| {
+            this.child(section("Backups", backup_cards, "")).child(
+                div().text_sm().text_color(theme.muted_foreground).child(
+                    "Worlds kept on this computer from realms you deleted or left, \
+                         or that were never uploaded. Make one a realm to play it again.",
+                ),
+            )
         })
 }
 
@@ -333,7 +338,9 @@ fn realm_card(
         .into_any_element()
 }
 
-fn local_card(
+/// A backup: a world kept here whose realm is gone. It does not run; it
+/// can become a realm again, or be deleted.
+fn backup_card(
     state: &Entity<AppState>,
     launcher: &baleya_core::Launcher,
     config: &baleya_core::ServerConfig,
@@ -341,9 +348,7 @@ fn local_card(
 ) -> AnyElement {
     let theme = cx.theme().clone();
     let id = config.id.clone();
-    let s = state.read(cx);
-    let uploading = s.uploading.contains(&id);
-    let signed_in = s.drive().is_some();
+    let uploading = state.read(cx).uploading.contains(&id);
     let icon = widgets::server_icon(launcher, Some(config), px(40.), cx);
     let open = {
         let (state, id) = (state.clone(), id.clone());
@@ -360,14 +365,26 @@ fn local_card(
             .label(if uploading {
                 "Uploading…"
             } else {
-                "Make a realm"
+                "Make it a realm"
             })
-            .disabled(uploading || !signed_in)
-            .tooltip("Upload it to your OneDrive, so friends you invite can play and host it")
+            .disabled(uploading)
+            .tooltip("Upload it to your OneDrive as a new realm, so you and friends can play it")
             .on_click(move |_, _, cx| state.update(cx, |s, cx| s.upload_as_realm(&id, cx)))
     };
+    let delete = {
+        let (state, id, name) = (state.clone(), id.clone(), config.name.clone());
+        Button::new(SharedString::from(format!("delete-{id}")))
+            .small()
+            .ghost()
+            .icon(Icon::new(Lucide::Trash))
+            .label("Delete")
+            .disabled(uploading)
+            .on_click(move |_, window, cx| {
+                crate::pages::server::confirm_delete(&state, &id, &name, window, cx)
+            })
+    };
     v_flex()
-        .id(SharedString::from(format!("local-{id}")))
+        .id(SharedString::from(format!("backup-{id}")))
         .w(px(300.))
         .p_4()
         .gap_3()
@@ -393,7 +410,9 @@ fn local_card(
         .child(
             h_flex()
                 .justify_end()
+                .gap_2()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(delete)
                 .child(upload),
         )
         .into_any_element()

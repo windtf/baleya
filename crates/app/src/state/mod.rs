@@ -9,14 +9,9 @@ use crate::system::runtime;
 use baleya_core::content::modpack::{self, ModpackInstall};
 use baleya_core::ids::ServerId;
 use baleya_core::net::join::{self, JoinTarget};
-use baleya_core::net::tunnel::{self, HostTunnel, TunnelEvent};
-use baleya_core::server::folder::Folder;
 use baleya_core::server::instance::{self, NewServer, ServerConfig};
-use baleya_core::server::runner::{self, RunningServer, ServerEvent};
 use baleya_core::server::stats::{self, PlayerEvent};
-use baleya_core::{
-    Launcher, Progress, Reporter, Source, content::mods, server::eula, server::network,
-};
+use baleya_core::{Launcher, Progress, Reporter, Source, content::mods};
 use gpui_kit::*;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -90,38 +85,9 @@ pub enum TunnelState {
     Off,
     /// Asking Cloudflare for a tunnel.
     Opening,
-    /// Has a share code; registering with Cloudflare.
-    Registering(SharedString),
     /// Friends can join with this share code.
     Ready(SharedString),
     Failed(SharedString),
-}
-
-/// What runs a live server. A server runs either on its own or as a hosted
-/// realm, never both.
-enum Runner {
-    /// Starting on its own; the process is not up yet.
-    Launching,
-    /// A server on this computer only, maybe shared through a tunnel.
-    Local {
-        server: RunningServer,
-        tunnel: Option<HostTunnel>,
-        stage: LocalStage,
-    },
-    /// A realm this computer hosts; its server and tunnel live inside.
-    Realm {
-        hosting: baleya_core::realm::host::Hosting,
-        stage: RealmStage,
-    },
-}
-
-/// How far a local server is. It has no tunnel stage and nothing to save
-/// to OneDrive, so it cannot be "opening" or "saving".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LocalStage {
-    Starting,
-    Running,
-    Stopping,
 }
 
 /// How far a hosted realm is.
@@ -139,7 +105,9 @@ pub enum RealmStage {
 /// A server while it runs. Players, the tunnel and the start time exist
 /// only here, so a stopped server cannot have any.
 pub struct Live {
-    runner: Runner,
+    /// The realm this computer hosts; its server and tunnel live inside.
+    hosting: baleya_core::realm::host::Hosting,
+    stage: RealmStage,
     /// When it started.
     pub since: Instant,
     /// The port it listens on, once known.
@@ -176,10 +144,11 @@ impl Session {
     }
 
     /// Starts a run.
-    fn start(&mut self, runner: Runner, tunnel: TunnelState) {
+    fn start(&mut self, hosting: baleya_core::realm::host::Hosting, tunnel: TunnelState) {
         self.end(false);
         self.run = Run::Live(Box::new(Live {
-            runner,
+            hosting,
+            stage: RealmStage::Starting,
             since: Instant::now(),
             port: None,
             players: BTreeSet::new(),
@@ -188,20 +157,9 @@ impl Session {
         }));
     }
 
-    /// Ends the run: a local server's tunnel closes.
+    /// Ends the run.
     fn end(&mut self, crashed: bool) {
-        let ended = std::mem::replace(&mut self.run, Run::Stopped { crashed });
-        if let Run::Live(live) = ended
-            && let Runner::Local {
-                tunnel: Some(tunnel),
-                ..
-            } = live.runner
-        {
-            runtime::spawn(async move {
-                tunnel.close().await;
-                Ok(())
-            });
-        }
+        self.run = Run::Stopped { crashed };
     }
 
     pub fn live(&self) -> Option<&Live> {
@@ -231,52 +189,33 @@ impl Session {
         self.live()?.port
     }
 
-    fn runner(&self) -> Option<&Runner> {
-        Some(&self.live()?.runner)
+    fn hosting(&self) -> Option<&baleya_core::realm::host::Hosting> {
+        Some(&self.live()?.hosting)
     }
 
     /// The Java process, while it runs.
     pub fn pid(&self) -> Option<u32> {
-        match &self.live()?.runner {
-            Runner::Launching => None,
-            Runner::Local { server, .. } => server.pid(),
-            Runner::Realm { hosting, .. } => hosting.pid(),
-        }
+        self.live()?.hosting.pid()
     }
 }
 
 impl Live {
     fn status(&self) -> RunStatus {
-        match &self.runner {
-            Runner::Launching => RunStatus::Starting,
-            Runner::Local { stage, .. } => match stage {
-                LocalStage::Starting => RunStatus::Starting,
-                LocalStage::Running => RunStatus::Running,
-                LocalStage::Stopping => RunStatus::Stopping,
-            },
-            Runner::Realm { stage, .. } => match stage {
-                RealmStage::Starting => RunStatus::Starting,
-                RealmStage::Opening => RunStatus::Opening,
-                RealmStage::Running => RunStatus::Running,
-                RealmStage::Stopping => RunStatus::Stopping,
-                RealmStage::Saving => RunStatus::Saving,
-            },
+        match self.stage {
+            RealmStage::Starting => RunStatus::Starting,
+            RealmStage::Opening => RunStatus::Opening,
+            RealmStage::Running => RunStatus::Running,
+            RealmStage::Stopping => RunStatus::Stopping,
+            RealmStage::Saving => RunStatus::Saving,
         }
     }
 
-    /// A hosted realm's stage; `None` for a local server.
-    pub fn realm_stage(&self) -> Option<RealmStage> {
-        match &self.runner {
-            Runner::Realm { stage, .. } => Some(*stage),
-            _ => None,
-        }
+    pub fn realm_stage(&self) -> RealmStage {
+        self.stage
     }
 
-    /// Moves a hosted realm on; does nothing to a local server.
     pub fn set_realm_stage(&mut self, to: RealmStage) {
-        if let Runner::Realm { stage, .. } = &mut self.runner {
-            *stage = to;
-        }
+        self.stage = to;
     }
 }
 
@@ -342,12 +281,6 @@ pub struct AppState {
     pub update: UpdateState,
 }
 
-async fn futures_wait(handles: &[RunningServer]) {
-    for handle in handles {
-        handle.wait().await;
-    }
-}
-
 impl AppState {
     pub fn new(launcher: Launcher) -> Self {
         let servers = instance::list(&launcher).unwrap_or_default();
@@ -408,94 +341,6 @@ impl AppState {
                     this.proxy_error = Some(format!("{error:#}").into());
                     cx.notify();
                 });
-            }
-        })
-        .detach();
-    }
-
-    /// Opens a tunnel to the running server `id`, on `port`.
-    pub fn open_tunnel(&mut self, id: &ServerId, cx: &mut Context<Self>) {
-        let Some(live) = self.sessions.get_mut(id).and_then(Session::live_mut) else {
-            return;
-        };
-        let Some(port) = live.port else {
-            return;
-        };
-        if !matches!(live.runner, Runner::Local { tunnel: None, .. }) {
-            return;
-        }
-        live.tunnel = TunnelState::Opening;
-        cx.notify();
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TunnelEvent>();
-        let opened = runtime::run(async move {
-            tunnel::open(port, move |event| {
-                let _ = tx.send(event);
-            })
-            .await
-        });
-        let id = id.clone();
-        cx.spawn(async move |this, cx| {
-            let result = opened.await;
-            let keep = this.update(cx, |this, cx| {
-                let live = this.sessions.get_mut(&id).and_then(Session::live_mut);
-                match (result, live) {
-                    (
-                        Ok(handle),
-                        Some(Live {
-                            runner: Runner::Local { tunnel, .. },
-                            tunnel: state,
-                            ..
-                        }),
-                    ) => {
-                        *state = TunnelState::Registering(handle.share_code.clone().into());
-                        *tunnel = Some(handle);
-                        cx.notify();
-                        true
-                    }
-                    (Ok(handle), _) => {
-                        // The server stopped meanwhile.
-                        runtime::spawn(async move {
-                            handle.close().await;
-                            Ok(())
-                        });
-                        false
-                    }
-                    (Err(error), live) => {
-                        if let Some(live) = live {
-                            live.tunnel = TunnelState::Failed(format!("{error:#}").into());
-                        }
-                        cx.notify();
-                        false
-                    }
-                }
-            });
-            if !matches!(keep, Ok(true)) {
-                return;
-            }
-            while let Some(event) = rx.recv().await {
-                let alive = this.update(cx, |this, cx| {
-                    let Some(live) = this.sessions.get_mut(&id).and_then(Session::live_mut) else {
-                        return;
-                    };
-                    let code = match &live.tunnel {
-                        TunnelState::Registering(code) | TunnelState::Ready(code) => code.clone(),
-                        _ => return,
-                    };
-                    live.tunnel = match event {
-                        TunnelEvent::Connected => TunnelState::Ready(code),
-                        TunnelEvent::Failed(error) => {
-                            if let Runner::Local { tunnel, .. } = &mut live.runner {
-                                *tunnel = None;
-                            }
-                            TunnelState::Failed(error.into())
-                        }
-                    };
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    break;
-                }
             }
         })
         .detach();
@@ -585,6 +430,25 @@ impl AppState {
         F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
         D: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     {
+        self.start_job_or(title, project, work, done, |_, _| {}, cx);
+    }
+
+    /// Like [`Self::start_job`], and `failed` runs if the work fails.
+    fn start_job_or<T, W, F, D, E>(
+        &mut self,
+        title: String,
+        project: Option<(Source, String)>,
+        work: W,
+        done: D,
+        failed: E,
+        cx: &mut Context<Self>,
+    ) where
+        T: Send + 'static,
+        W: FnOnce(Reporter) -> F,
+        F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+        D: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        E: FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    {
         let id = self.next_job;
         self.next_job += 1;
         self.jobs.push(Job {
@@ -641,6 +505,7 @@ impl AppState {
                             job.state = JobState::Failed(format!("{error:#}").into());
                         }
                         this.notify_error(format!("{title} failed: {error:#}"));
+                        failed(this, cx);
                     }
                 }
                 cx.notify();
@@ -747,169 +612,32 @@ impl AppState {
     // Running servers
     // -----------------------------------------------------------------------
 
+    /// Hosts the realm whose server is `id`. A backup, whose realm is gone
+    /// or not uploaded yet, cannot run: make it a realm first.
     pub fn start_server(&mut self, id: &ServerId, cx: &mut Context<Self>) {
         if self.status(id).is_live() {
             return;
         }
-        // A realm's server: host the realm.
         if let Some(key) = self.realm_of_server(id).map(|r| r.realm.key.clone()) {
             self.host_realm(&key, cx);
             return;
         }
-        if self.is_realm_server(id) && self.drive.is_some() && !self.realms_loaded {
+        if !self.realms_loaded {
             self.notify_error("Baleya is still loading your realms; try again in a moment");
-            cx.notify();
-            return;
+        } else {
+            self.notify_error("This is a backup. Make it a realm to play it again.");
         }
-        let Some(mut config) = self.server(id).cloned() else {
-            return;
-        };
-        let launcher = self.launcher.clone();
-        // Agreed once in Baleya: servers made before that, or imported, get
-        // their eula.txt now.
-        if self.prefs.eula_agreed
-            && !config.eula_accepted(&launcher)
-            && let Err(error) = eula::accept(&config.dir(&launcher))
-        {
-            self.notify_error(format!("Could not save eula.txt: {error}"));
-        }
-        let id = id.clone();
-        let session = self.sessions.entry(id.clone()).or_insert_with(Session::new);
-        session.start(Runner::Launching, TunnelState::Off);
-        session
-            .lines
-            .push_back(format!("Starting {}…", config.name).into());
         cx.notify();
-
-        let started = runtime::run(async move {
-            let doing = format!("running {}", config.name);
-            let folder = Folder::take(&config.dir(&launcher), &doing)?;
-            let (handle, events) = runner::start(&launcher, &mut config, &folder).await?;
-            Ok((config, handle, events))
-        });
-        cx.spawn(async move |this, cx| {
-            let (config, handle, mut events) = match started.await {
-                Ok(started) => started,
-                Err(error) => {
-                    let _ = this.update(cx, |this, cx| {
-                        if let Some(session) = this.sessions.get_mut(&id) {
-                            session.end(true);
-                            session
-                                .lines
-                                .push_back(format!("Could not start: {error:#}").into());
-                        }
-                        this.notify_error(format!("Could not start the server: {error:#}"));
-                        cx.notify();
-                    });
-                    return;
-                }
-            };
-            let _ = this.update(cx, |this, cx| {
-                let port = network::port(&config.dir(this.launcher()));
-                this.update_server(config, cx);
-                if let Some(live) = this.sessions.get_mut(&id).and_then(Session::live_mut) {
-                    live.runner = Runner::Local {
-                        server: handle,
-                        tunnel: None,
-                        stage: LocalStage::Starting,
-                    };
-                    live.port = Some(port);
-                }
-                // Share it over the internet right away, so the code is
-                // ready by the time the server is.
-                this.open_tunnel(&id, cx);
-            });
-
-            while let Some(event) = events.recv().await {
-                let mut batch = vec![event];
-                while let Ok(more) = events.try_recv() {
-                    batch.push(more);
-                }
-                let alive = this.update(cx, |this, cx| {
-                    let Some(session) = this.sessions.get_mut(&id) else {
-                        return;
-                    };
-                    for event in batch {
-                        match event {
-                            ServerEvent::Output(line) => {
-                                if let Some(live) = session.live_mut() {
-                                    match stats::player_event(&line) {
-                                        Some(PlayerEvent::Joined(name)) => {
-                                            live.players.insert(name);
-                                        }
-                                        Some(PlayerEvent::Left(name)) => {
-                                            live.players.remove(&name);
-                                        }
-                                        None => {}
-                                    }
-                                }
-                                session.lines.push_back(line.into());
-                                if session.lines.len() > CONSOLE_LIMIT {
-                                    session.lines.pop_front();
-                                }
-                            }
-                            ServerEvent::Ready => {
-                                if let Some(Live {
-                                    runner: Runner::Local { stage, .. },
-                                    ..
-                                }) = session.live_mut()
-                                {
-                                    *stage = LocalStage::Running;
-                                }
-                            }
-                            ServerEvent::Exited(code) => {
-                                let stopping = session.live().is_some_and(|live| {
-                                    matches!(
-                                        &live.runner,
-                                        Runner::Local { server, .. } if server.is_stopping()
-                                    )
-                                });
-                                session.end(code != Some(0) && !stopping);
-                                let code = code.map_or("none".to_string(), |c| c.to_string());
-                                session
-                                    .lines
-                                    .push_back(format!("Server stopped (exit code {code})").into());
-                            }
-                        }
-                    }
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     pub fn stop_server(&mut self, id: &ServerId, cx: &mut Context<Self>) {
         let Some(live) = self.sessions.get_mut(id).and_then(Session::live_mut) else {
             return;
         };
-        match &mut live.runner {
-            // Not up yet; nothing to stop.
-            Runner::Launching => {}
-            Runner::Realm { hosting, stage } => {
-                if *stage != RealmStage::Saving {
-                    *stage = RealmStage::Stopping;
-                }
-                hosting.stop();
-            }
-            Runner::Local { server, stage, .. } => {
-                let server = server.clone();
-                *stage = LocalStage::Stopping;
-                runtime::spawn(async move { server.stop().await });
-            }
+        if live.stage != RealmStage::Saving {
+            live.stage = RealmStage::Stopping;
         }
-        cx.notify();
-    }
-
-    pub fn kill_server(&mut self, id: &ServerId, cx: &mut Context<Self>) {
-        match self.sessions.get(id).and_then(Session::runner) {
-            Some(Runner::Realm { hosting, .. }) => hosting.stop(),
-            Some(Runner::Local { server, .. }) => server.kill(),
-            Some(Runner::Launching) | None => {}
-        }
+        live.hosting.stop();
         cx.notify();
     }
 
@@ -917,18 +645,11 @@ impl AppState {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
+        let Some(hosting) = session.hosting().cloned() else {
+            return;
+        };
         let line = format!("> {command}");
-        match session.runner() {
-            Some(Runner::Launching) | None => return,
-            Some(Runner::Realm { hosting, .. }) => {
-                let hosting = hosting.clone();
-                runtime::spawn(async move { hosting.send(&command).await });
-            }
-            Some(Runner::Local { server, .. }) => {
-                let server = server.clone();
-                runtime::spawn(async move { server.send(&command).await });
-            }
-        }
+        runtime::spawn(async move { hosting.send(&command).await });
         session.lines.push_back(line.into());
         cx.notify();
     }
@@ -977,13 +698,9 @@ impl AppState {
 
     /// Ends every server now, without saving. Baleya quits once they exited.
     pub fn kill_all(&mut self, cx: &mut Context<Self>) {
-        for session in self.sessions.values() {
-            match session.runner() {
-                // A realm still saves: its newest world is only here.
-                Some(Runner::Realm { hosting, .. }) => hosting.stop(),
-                Some(Runner::Local { server, .. }) => server.kill(),
-                Some(Runner::Launching) | None => {}
-            }
+        for hosting in self.sessions.values().filter_map(Session::hosting) {
+            // A realm still saves: its newest world is only here.
+            hosting.stop();
         }
         cx.notify();
     }
@@ -997,49 +714,22 @@ impl AppState {
         let hostings: Vec<baleya_core::realm::host::Hosting> = self
             .sessions
             .values()
-            .filter_map(|s| match s.runner()? {
-                Runner::Realm { hosting, .. } => Some(hosting.clone()),
-                _ => None,
-            })
+            .filter_map(Session::hosting)
+            .cloned()
             .collect();
-        if !hostings.is_empty() {
-            runtime::block_on(async move {
-                for hosting in &hostings {
-                    hosting.stop();
-                }
-                // Long enough to stop and upload a world, not forever.
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(300),
-                    realms::wait_all(&hostings),
-                )
-                .await;
-            });
-        }
-        let handles: Vec<RunningServer> = self
-            .sessions
-            .values()
-            .filter_map(|s| match s.runner()? {
-                Runner::Local { server, .. } => Some(server.clone()),
-                _ => None,
-            })
-            .collect();
-        if handles.is_empty() {
+        if hostings.is_empty() {
             return;
         }
         runtime::block_on(async move {
-            for handle in &handles {
-                let _ = handle.stop().await;
+            for hosting in &hostings {
+                hosting.stop();
             }
-            let all = futures_wait(&handles);
-            if tokio::time::timeout(runner::STOP_TIMEOUT, all)
-                .await
-                .is_err()
-            {
-                for handle in &handles {
-                    handle.kill();
-                }
-                futures_wait(&handles).await;
-            }
+            // Long enough to stop and upload a world, not forever.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(300),
+                realms::wait_all(&hostings),
+            )
+            .await;
         });
     }
 

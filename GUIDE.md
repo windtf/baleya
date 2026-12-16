@@ -162,6 +162,12 @@ The same window removes members, and **Delete realm** deletes the realm
 and its saves from your OneDrive. Click it twice to confirm. Copies on
 people's computers stay where they are.
 
+On your own computer, the copy becomes a **backup**, listed at the bottom
+of the Realms page. So does the copy of a realm you left, and a server
+that Baleya could not upload when you first signed in. A backup doesn't
+run. **Make it a realm** uploads it as a new realm, and **Delete** removes
+it from your computer for good.
+
 ## The server page
 
 Click a realm card to open its server page. It has up to three tabs.

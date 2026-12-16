@@ -195,9 +195,13 @@ The modules, in the order a server needs them:
     while waiting). The loop ends for one named reason, and that reason
     alone decides whether to save, hand back, or bail.
   - In the app, a server is stopped (and maybe crashed) or live. Only a
-    live server has a start time, players and a `Runner`. A `Runner` is a
-    local server or a hosted realm, never both, and each carries its own
-    stage: only a realm can be opening its tunnel or saving to OneDrive.
+    live server has a start time, players, and the `Hosting` of its realm,
+    with its stage. The app runs nothing but hosted realms: a server folder
+    whose realm is gone or was never uploaded is a backup
+    (`AppState::is_backup`), which can be made a realm again or deleted.
+    First sign-in lists the servers made before realms in
+    `Prefs::to_migrate`, and each leaves the list only once its upload
+    worked. The command line still runs any folder (`baleya run`).
   - `host::with_saves_paused` is the only way to pause the server's own
     saving while Baleya copies the world, and it always turns saving back
     on, however the copy ends.

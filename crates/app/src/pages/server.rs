@@ -376,10 +376,26 @@ impl ServerPage {
         let id = self.id.clone();
         let dir = config.dir(&launcher);
 
-        let is_realm = state.read(cx).is_realm_server(&id);
+        // A backup does not run: it can only become a realm again.
+        let backup = state.read(cx).is_backup(&id);
         // A computer hosts one realm at a time.
-        let hosting_other = is_realm && state.read(cx).hosting_other_than(&id);
-        let primary = if is_realm && matches!(status, RunStatus::Stopping | RunStatus::Saving) {
+        let hosting_other = state.read(cx).hosting_other_than(&id);
+        let primary = if backup {
+            let uploading = state.read(cx).uploading.contains(&id);
+            let state = state.clone();
+            let id = id.clone();
+            Button::new("upload")
+                .primary()
+                .icon(Icon::new(Lucide::CloudUpload))
+                .label(if uploading {
+                    "Uploading…"
+                } else {
+                    "Make it a realm"
+                })
+                .disabled(uploading)
+                .tooltip("This is a backup. Upload it as a new realm to play it again.")
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.upload_as_realm(&id, cx)))
+        } else if matches!(status, RunStatus::Stopping | RunStatus::Saving) {
             Button::new("stop")
                 .outline()
                 .icon(Icon::new(Lucide::CloudUpload))
@@ -392,38 +408,21 @@ impl ServerPage {
         } else if status.is_live() {
             let state = state.clone();
             let id = id.clone();
-            let stopping = status == RunStatus::Stopping;
             Button::new("stop")
                 .outline()
-                .icon(Icon::new(if stopping {
-                    Lucide::Skull
-                } else {
-                    Lucide::Square
-                }))
-                .label(if stopping { "Force stop" } else { "Stop" })
-                .tooltip(if stopping {
-                    "End the process now. Unsaved changes are lost."
-                } else {
-                    "Save the world and stop"
-                })
-                .on_click(move |_, _, cx| {
-                    state.update(cx, |s, cx| {
-                        if stopping {
-                            s.kill_server(&id, cx)
-                        } else {
-                            s.stop_server(&id, cx)
-                        }
-                    })
-                })
+                .icon(Icon::new(Lucide::Square))
+                .label("Stop")
+                .tooltip("Save the world and stop")
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.stop_server(&id, cx)))
         } else {
             let state = state.clone();
             let id = id.clone();
             Button::new("start")
                 .primary()
                 .icon(Icon::new(Lucide::Play))
-                .label(if is_realm { "Host" } else { "Start" })
+                .label("Host")
                 .disabled(hosting_other)
-                .when(is_realm && !hosting_other, |b| {
+                .when(!hosting_other, |b| {
                     b.tooltip("Host this realm: you run its server, and members join you")
                 })
                 .when(hosting_other, |b| {
@@ -963,26 +962,12 @@ impl ServerPage {
 
     fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.clone();
-        let id = self.id.clone();
         let name = state
             .read(cx)
-            .server(&id)
+            .server(&self.id)
             .map(|c| c.name.clone())
             .unwrap_or_default();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let state = state.clone();
-            let id = id.clone();
-            alert
-                .title(format!("Delete {name}?"))
-                .description("The server folder is deleted, including its worlds, mods and configs. This cannot be undone.")
-                .show_cancel(true)
-                .ok_text("Delete")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    state.update(cx, |s, cx| s.delete_server(&id, cx));
-                    true
-                })
-        });
+        confirm_delete(&state, &self.id, &name, window, cx);
     }
 
     fn settings_tab(&self, status: RunStatus, cx: &mut Context<Self>) -> AnyElement {
@@ -1291,4 +1276,29 @@ fn java_labels(choices: &[u32], recommended: Option<u32>) -> Vec<SharedString> {
             }
         })
         .collect()
+}
+
+/// Asks before deleting a server folder, which cannot be undone.
+pub fn confirm_delete(
+    state: &Entity<AppState>,
+    id: &ServerId,
+    name: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (state, id, name) = (state.clone(), id.clone(), name.to_string());
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let state = state.clone();
+        let id = id.clone();
+        alert
+            .title(format!("Delete {name}?"))
+            .description("The server folder is deleted, including its worlds, mods and configs. This cannot be undone.")
+            .show_cancel(true)
+            .ok_text("Delete")
+            .ok_variant(ButtonVariant::Danger)
+            .on_ok(move |_, _, cx| {
+                state.update(cx, |s, cx| s.delete_server(&id, cx));
+                true
+            })
+    });
 }

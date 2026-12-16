@@ -300,6 +300,13 @@ impl AppState {
         realm::linked_realm(&self.launcher.dirs().servers().join(server_id)).is_some()
     }
 
+    /// Whether a server folder is a backup: its realm was deleted or left,
+    /// or it was never uploaded. A backup does not run; it can be made a
+    /// realm again, or deleted. Known only once the realms have loaded.
+    pub fn is_backup(&self, server_id: &ServerId) -> bool {
+        self.realms_loaded && self.realm_of_server(server_id).is_none()
+    }
+
     /// Whether this computer hosts, or is getting ready to host, a realm
     /// other than the one whose server is `server_id`.
     pub fn hosting_other_than(&self, server_id: &ServerId) -> bool {
@@ -460,13 +467,7 @@ impl AppState {
             view.local = Some(id.clone());
         }
         let session = self.sessions.entry(id.clone()).or_insert_with(Session::new);
-        session.start(
-            Runner::Realm {
-                hosting,
-                stage: RealmStage::Starting,
-            },
-            TunnelState::Opening,
-        );
+        session.start(hosting, TunnelState::Opening);
         session.lines.push_back("Getting the realm ready…".into());
         self.reload_servers(cx);
         cx.notify();
@@ -545,7 +546,7 @@ impl AppState {
             }
             HostEvent::TunnelDown(error) => {
                 live.tunnel = TunnelState::Failed(error.into());
-                if live.realm_stage() == Some(RealmStage::Running) {
+                if live.realm_stage() == RealmStage::Running {
                     live.set_realm_stage(RealmStage::Opening);
                 }
             }
@@ -652,7 +653,8 @@ impl AppState {
         }
         let launcher = self.launcher.clone();
         let id = server_id.clone();
-        self.start_job(
+        let failed_id = server_id.clone();
+        self.start_job_or(
             format!("Uploading {name}"),
             None,
             move |reporter| async move {
@@ -666,27 +668,52 @@ impl AppState {
             },
             |this, (name, id): (String, ServerId), cx| {
                 this.uploading.remove(&id);
+                if this.prefs.to_migrate.contains(&id) {
+                    this.prefs.to_migrate.retain(|m| *m != id);
+                    this.save_prefs();
+                }
                 this.notify_info(format!("{name} is a realm now"));
                 this.refresh_realms(cx);
+            },
+            move |this, cx| {
+                this.uploading.remove(&failed_id);
+                cx.notify();
             },
             cx,
         );
     }
 
     /// Servers made before realms move into OneDrive, once, after signing in.
+    /// Uploads the servers still waiting to move. Each leaves the list only
+    /// once its upload worked, so a failed one is tried again at the next
+    /// sign-in. Backups of realms deleted later never join the list.
     fn migrate_servers(&mut self, cx: &mut Context<Self>) {
-        if self.prefs.migrated || self.drive.is_none() {
+        if self.drive.is_none() {
             return;
         }
-        self.prefs.migrated = true;
-        self.save_prefs();
-        let unlinked: Vec<ServerId> = self
-            .servers
+        if !self.prefs.migrated {
+            self.prefs.migrated = true;
+            self.prefs.to_migrate = self
+                .servers
+                .iter()
+                .filter(|s| !self.is_realm_server(&s.id))
+                .map(|s| s.id.clone())
+                .collect();
+            self.save_prefs();
+        }
+        // Gone, or uploaded meanwhile (by hand, or by an older Baleya).
+        let waiting: Vec<ServerId> = self
+            .prefs
+            .to_migrate
             .iter()
-            .filter(|s| !self.is_realm_server(&s.id))
-            .map(|s| s.id.clone())
+            .filter(|id| self.server(id).is_some() && !self.is_realm_server(id))
+            .cloned()
             .collect();
-        for id in unlinked {
+        if waiting.len() != self.prefs.to_migrate.len() {
+            self.prefs.to_migrate = waiting.clone();
+            self.save_prefs();
+        }
+        for id in waiting {
             self.upload_as_realm(&id, cx);
         }
     }
@@ -725,7 +752,7 @@ impl AppState {
     }
 
     /// Deletes one of your realms from OneDrive. Its server folder here stays,
-    /// as a server on this computer only.
+    /// as a backup.
     pub fn delete_realm(&mut self, key: &str, cx: &mut Context<Self>) {
         let (Some(drive), Some(view)) = (self.drive.clone(), self.realm(key).cloned()) else {
             return;
