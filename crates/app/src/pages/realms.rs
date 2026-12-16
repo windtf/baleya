@@ -344,7 +344,9 @@ fn realm_card(
                             div()
                                 .id(SharedString::from(format!("realm-status-{key}")))
                                 .role(Role::Label)
-                                .aria_label(spoken_status)
+                                // Screen readers read a label's text from
+                                // its value.
+                                .aria_value(spoken_status)
                                 .accessibility_id(format!("realm-status-{key}"))
                                 .truncate()
                                 .child(status.label()),
