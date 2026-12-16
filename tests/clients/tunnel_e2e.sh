@@ -53,7 +53,9 @@ wait_for "$WORK/host.log" ">> ready" 300
 if [ "$MODE" = "--direct" ]; then
   target_port=$SERVER_PORT
 else
-  wait_for "$WORK/host.log" ">> tunnel connected" 60
+  # Cloudflare publishes a new tunnel minutes after it connects; the host
+  # says so once its probes pass.
+  wait_for "$WORK/host.log" ">> friends can join" 600
   code=$(sed -n 's/^>> share code: //p' "$WORK/host.log" | tr -d '\r')
   echo "share code: $code"
   "$BIN" join "$code" > "$WORK/join.log" 2>&1 < /dev/null &

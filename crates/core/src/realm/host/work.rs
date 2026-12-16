@@ -2,30 +2,31 @@
 //! tunnel, copying and uploading the world. Each function runs one order
 //! and answers with what happened; none decides what to do next.
 
-use super::Ctx;
 use super::shell::Answer;
+use super::{Ctx, Sharing};
 use crate::ids::ManifestId;
-use crate::net::tunnel::{self, HostTunnel, TunnelEvent};
+use crate::net::tunnel::{self, HostTunnel, Lent, ServerPort, Standing, TunnelEvent};
 use crate::realm::hostlock::{self, HostState};
 use crate::realm::manifest_id;
 use crate::realm::snapshot::{self, LocalState, Manifest, Published, Uploaded};
 use crate::realm::{self};
 use crate::remote::RemoteError;
 use crate::server::runner::{self, RunningServer};
-use crate::{ids::TunnelHost, net::join, server::eula, server::instance, server::network};
+use crate::{ids::TunnelHost, net::join, server::eula, server::instance};
 use anyhow::{Context, Result, bail};
 use baleya_lock::{Event, Order, Said, SnapId};
+use futures_util::future::BoxFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 
 fn why(error: &anyhow::Error) -> String {
     format!("{error:#}")
 }
 
 /// What a heartbeat order says about this host.
-pub(super) fn host_state(order: &Order, tunnel: Option<&HostTunnel>) -> HostState {
+pub(super) fn host_state(order: &Order, tunnel: Option<&TunnelHost>) -> HostState {
     match order {
         Order::WriteBeat {
             said: Said::Saving, ..
@@ -35,7 +36,7 @@ pub(super) fn host_state(order: &Order, tunnel: Option<&HostTunnel>) -> HostStat
             ..
         } => match tunnel {
             Some(tunnel) => HostState::Running {
-                tunnel: tunnel.tunnel_host.clone(),
+                tunnel: tunnel.clone(),
             },
             None => HostState::Starting,
         },
@@ -135,13 +136,79 @@ pub(super) async fn start_server(ctx: Arc<Ctx>, config: Option<instance::ServerC
     }
 }
 
-pub(super) async fn open_tunnel(
-    ctx: Arc<Ctx>,
+/// The tunnel friends reach this host through.
+pub(crate) enum ShellTunnel {
+    /// Opened for this hosting.
+    Own(HostTunnel),
+    /// The launcher's, borrowed; dropping the loan hands it back.
+    Lent(Lent),
+}
+
+impl ShellTunnel {
+    pub(super) fn tunnel_host(&self) -> &TunnelHost {
+        match self {
+            ShellTunnel::Own(tunnel) => &tunnel.tunnel_host,
+            ShellTunnel::Lent(lent) => lent.tunnel_host(),
+        }
+    }
+
+    pub(super) async fn close(self) {
+        match self {
+            ShellTunnel::Own(tunnel) => tunnel.close().await,
+            ShellTunnel::Lent(lent) => drop(lent),
+        }
+    }
+}
+
+/// Opens the tunnel for one hosting: the launcher's, if Cloudflare routes
+/// it already, so friends can reach the server as soon as it is up; else a
+/// new one. Returns the port the tunnel leads to, still unset, and the task
+/// that opens it. Its answers carry `tag`.
+pub(super) fn share(
+    sharing: &Sharing,
     tag: u64,
-    news: impl Fn(TunnelEvent) + Send + Sync + 'static,
-) -> Answer {
-    let opened = tunnel::open(network::port(&ctx.dir), news).await;
-    Answer::Tunnel(tag, opened.map_err(|e| why(&e)))
+    answers: mpsc::UnboundedSender<Answer>,
+) -> (ServerPort, BoxFuture<'static, Answer>) {
+    let lent = match sharing {
+        Sharing::Launcher(launcher) => launcher.lend(),
+        Sharing::Own | Sharing::Off => None,
+    };
+    match lent {
+        Some(lent) => (lent.port(), Box::pin(keep_loan(lent, tag, answers))),
+        None => {
+            let news = move |news| {
+                let _ = answers.send(Answer::TunnelNews(tag, news));
+            };
+            let port = ServerPort::later();
+            let open = tunnel::open(port.clone(), news);
+            let open = async move {
+                let opened = open.await.map(ShellTunnel::Own);
+                Answer::Tunnel(tag, opened.map_err(|e| why(&e)))
+            };
+            (port, Box::pin(open))
+        }
+    }
+}
+
+/// Hands over a borrowed tunnel, already registered, and then reports it
+/// failed once the launcher's tunnel closes or changes its address, as an
+/// own tunnel's news would.
+async fn keep_loan(lent: Lent, tag: u64, answers: mpsc::UnboundedSender<Answer>) -> Answer {
+    let host = lent.tunnel_host().clone();
+    let mut standing = lent.standing();
+    // In order, as an own tunnel's: opened, then registered.
+    let _ = answers.send(Answer::Tunnel(tag, Ok(ShellTunnel::Lent(lent))));
+    let _ = answers.send(Answer::TunnelNews(tag, TunnelEvent::Connected));
+    loop {
+        let gone = match &*standing.borrow_and_update() {
+            Standing::Ready { host: now } | Standing::Checking { host: now } => *now != host,
+            Standing::Opening | Standing::Down { .. } => true,
+        };
+        if gone || standing.changed().await.is_err() {
+            let failed = TunnelEvent::Failed("the launcher's tunnel closed".into());
+            return Answer::TunnelNews(tag, failed);
+        }
+    }
 }
 
 /// Joins our own server through the tunnel's public address.

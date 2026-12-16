@@ -323,12 +323,13 @@ async fn edge_addresses() -> Result<Vec<std::net::SocketAddr>, JoinError> {
     Ok(addresses)
 }
 
-/// Like [`open_tunnel`], through the first of `addresses` that answers.
-async fn open_tunnel_at(
+/// A secure connection to Cloudflare, through the first of `addresses`
+/// that answers, for the tunnel `host`.
+async fn connect_edge(
     host: &TunnelHost,
     tls: Arc<rustls::ClientConfig>,
     addresses: &[std::net::SocketAddr],
-) -> Result<(Upstream, Vec<u8>), JoinError> {
+) -> Result<Upstream, JoinError> {
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addresses))
         .await
         .map_err(|_| JoinError::Unreachable("timed out".into()))?
@@ -336,10 +337,19 @@ async fn open_tunnel_at(
     tcp.set_nodelay(true).ok();
     let name = rustls::pki_types::ServerName::try_from(host.as_str().to_string())
         .map_err(|e| JoinError::Unexpected(e.to_string()))?;
-    let mut stream = tokio_rustls::TlsConnector::from(tls)
+    tokio_rustls::TlsConnector::from(tls)
         .connect(name, tcp)
         .await
-        .map_err(|e| JoinError::Unreachable(format!("secure connection failed: {e}")))?;
+        .map_err(|e| JoinError::Unreachable(format!("secure connection failed: {e}")))
+}
+
+/// Like [`open_tunnel`], through the first of `addresses` that answers.
+async fn open_tunnel_at(
+    host: &TunnelHost,
+    tls: Arc<rustls::ClientConfig>,
+    addresses: &[std::net::SocketAddr],
+) -> Result<(Upstream, Vec<u8>), JoinError> {
+    let mut stream = connect_edge(host, tls, addresses).await?;
 
     let request = format!(
         "GET / HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
@@ -377,9 +387,7 @@ async fn open_tunnel_at(
 /// online. The host says it is running only after this passes a few times
 /// in a row.
 pub async fn probe(host: &TunnelHost) -> Result<(), String> {
-    crate::net::tunnel::install_crypto_provider();
-    static TLS: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
-    let tls = TLS.get_or_init(|| Arc::new(tls_config())).clone();
+    let tls = shared_tls();
     let addresses = edge_addresses().await.map_err(|e| e.message())?;
     for address in addresses {
         let (mut upstream, _) = open_tunnel_at(host, tls.clone(), &[address])
@@ -388,6 +396,45 @@ pub async fn probe(host: &TunnelHost) -> Result<(), String> {
         let _ = upstream.shutdown().await;
     }
     Ok(())
+}
+
+/// Checks that Cloudflare routes `host` to this computer, through each of
+/// its edge addresses, with no server behind the tunnel needed: a plain web
+/// request that only Baleya's end of the tunnel answers with `200`.
+/// Cloudflare answers `530` for a tunnel it does not route yet.
+pub async fn reaches(host: &TunnelHost) -> Result<(), String> {
+    let tls = shared_tls();
+    let addresses = edge_addresses().await.map_err(|e| e.message())?;
+    for address in addresses {
+        let failed = |why: String| format!("{address}: {why}");
+        let mut stream = connect_edge(host, tls.clone(), &[address])
+            .await
+            .map_err(|e| failed(e.message()))?;
+        let request = format!(
+            "GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Baleya\r\nConnection: close\r\n\r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        let (status, _) = tokio::time::timeout(CONNECT_TIMEOUT, read_response(&mut stream))
+            .await
+            .map_err(|_| failed("Cloudflare did not answer".into()))?
+            .map_err(|e| failed(e.to_string()))?;
+        let _ = stream.shutdown().await;
+        match status {
+            200 => {}
+            404 | 530 => return Err(failed("Cloudflare does not route the tunnel yet".into())),
+            other => return Err(failed(format!("Cloudflare answered {other}"))),
+        }
+    }
+    Ok(())
+}
+
+fn shared_tls() -> Arc<rustls::ClientConfig> {
+    crate::net::tunnel::install_crypto_provider();
+    static TLS: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| Arc::new(tls_config())).clone()
 }
 
 /// Reads HTTP response headers. Returns the status code and the bytes after

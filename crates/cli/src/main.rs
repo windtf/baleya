@@ -372,7 +372,7 @@ async fn main() -> Result<()> {
             let _tunnel = if share {
                 let tunnel = baleya_core::net::tunnel::open(port, |event| match event {
                     baleya_core::net::tunnel::TunnelEvent::Connected => {
-                        eprintln!(">> tunnel connected: friends can join")
+                        eprintln!(">> tunnel connected; Cloudflare may take minutes to publish it")
                     }
                     baleya_core::net::tunnel::TunnelEvent::Failed(e) => {
                         eprintln!(">> tunnel failed: {e}")
@@ -380,6 +380,25 @@ async fn main() -> Result<()> {
                 })
                 .await?;
                 eprintln!(">> share code: {}", tunnel.share_code);
+                // Say friends can join only once they can: three probes in a
+                // row, five seconds apart, as a realm host does.
+                let host = tunnel.tunnel_host.clone();
+                tokio::spawn(async move {
+                    let started = std::time::Instant::now();
+                    let mut passed = 0;
+                    while passed < 3 {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        passed = if baleya_core::net::join::probe(&host).await.is_ok() {
+                            passed + 1
+                        } else {
+                            0
+                        };
+                    }
+                    eprintln!(
+                        ">> friends can join (after {}s)",
+                        started.elapsed().as_secs()
+                    );
+                });
                 Some(tunnel)
             } else {
                 None

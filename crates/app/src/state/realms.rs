@@ -5,7 +5,8 @@ use baleya_core::ids::ServerId;
 use baleya_core::microsoft::account::{Account, Profile};
 use baleya_core::microsoft::onedrive::Drive;
 use baleya_core::net::join::Destination;
-use baleya_core::realm::host::{self, HostEvent, HostOptions, Hosting, Start};
+use baleya_core::net::tunnel::LauncherTunnel;
+use baleya_core::realm::host::{self, HostEvent, HostOptions, Hosting, Sharing, Start};
 use baleya_core::realm::hostlock::{self, Holder, HostState, Me, Timing};
 use baleya_core::realm::{self, Realm};
 use std::time::Duration;
@@ -85,6 +86,7 @@ impl AppState {
         self.auth = Auth::SignedIn(account.profile().clone());
         self.drive = Some(Drive::new(Arc::new(account)));
         self.refresh_realms(cx);
+        self.start_launcher_tunnel(cx);
         // Check who hosts what, now and then.
         if !self.polling {
             self.polling = true;
@@ -167,6 +169,27 @@ impl AppState {
         .detach();
     }
 
+    /// Opens the launcher's tunnel, and redraws as its standing changes.
+    fn start_launcher_tunnel(&mut self, cx: &mut Context<Self>) {
+        if self.launcher_tunnel.is_some() {
+            return;
+        }
+        let tunnel = {
+            let _core = runtime::enter();
+            LauncherTunnel::start()
+        };
+        let mut standing = tunnel.standing();
+        self.launcher_tunnel = Some(tunnel);
+        cx.spawn(async move |this, cx| {
+            while standing.changed().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         if self.sessions.values().any(|s| s.live().is_some()) {
             self.notify_error("Stop your servers before signing out");
@@ -178,6 +201,9 @@ impl AppState {
         }
         self.auth = Auth::SignedOut;
         self.drive = None;
+        if let Some(tunnel) = self.launcher_tunnel.take() {
+            tunnel.close();
+        }
         self.realms.clear();
         self.playing = None;
         self.join_target.clear();
@@ -274,6 +300,15 @@ impl AppState {
         realm::linked_realm(&self.launcher.dirs().servers().join(server_id)).is_some()
     }
 
+    /// Whether this computer hosts, or is getting ready to host, a realm
+    /// other than the one whose server is `server_id`.
+    pub fn hosting_other_than(&self, server_id: &ServerId) -> bool {
+        self.hosting.as_deref().is_some_and(|key| {
+            self.realm(key)
+                .is_none_or(|view| view.local.as_ref() != Some(server_id))
+        })
+    }
+
     pub fn realm_status(&self, view: &RealmView) -> RealmStatus {
         if let Some(id) = &view.local
             && let Some(session) = self.sessions.get(id)
@@ -343,6 +378,16 @@ impl AppState {
         {
             return;
         }
+        if let Some(other) = &self.hosting {
+            let name = self
+                .realm(other)
+                .map_or_else(|| "another realm".to_string(), |v| v.realm.name.to_string());
+            self.notify_error(format!(
+                "You're already hosting {name}. Stop it before hosting another realm."
+            ));
+            cx.notify();
+            return;
+        }
         if !self.prefs.eula_agreed {
             self.notify_error("Agree to the Minecraft EULA first (when creating a server, or in a server's settings)");
             cx.notify();
@@ -360,8 +405,13 @@ impl AppState {
         let realm = view.realm.clone();
         let options = HostOptions {
             accept_eula: true,
+            tunnel: self
+                .launcher_tunnel
+                .clone()
+                .map_or(Sharing::Own, Sharing::Launcher),
             ..HostOptions::default()
         };
+        self.hosting = Some(key.to_string());
         self.notify_info(format!("Getting {} ready…", realm.name));
         cx.notify();
         let started =
@@ -374,10 +424,14 @@ impl AppState {
                     this.follow_hosting(key, hosting, events, cx)
                 }
                 Ok(Start::Held { lock, .. }) => {
+                    this.hosting = None;
                     this.notify_error(format!("{} is hosting it already", lock.name));
                     this.refresh_realms(cx);
                 }
-                Err(error) => this.notify_error(format!("Could not host: {error:#}")),
+                Err(error) => {
+                    this.hosting = None;
+                    this.notify_error(format!("Could not host: {error:#}"));
+                }
             });
         })
         .detach();
@@ -397,6 +451,9 @@ impl AppState {
             .file_name()
             .and_then(|n| ServerId::new(&n.to_string_lossy()))
         else {
+            // Cannot show it, so do not keep it: stop it and free the slot.
+            hosting.stop();
+            self.hosting = None;
             return;
         };
         if let Some(view) = self.realms.iter_mut().find(|r| r.realm.key == key) {
@@ -534,6 +591,9 @@ impl AppState {
                 // Hosting can end in an error (no tunnel, a failed upload)
                 // while the server itself stopped cleanly: that is no crash.
                 session.end(false);
+                if self.hosting.as_deref() == Some(key) {
+                    self.hosting = None;
+                }
                 match result {
                     Ok(()) => line(
                         session,

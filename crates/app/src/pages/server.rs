@@ -377,6 +377,8 @@ impl ServerPage {
         let dir = config.dir(&launcher);
 
         let is_realm = state.read(cx).is_realm_server(&id);
+        // A computer hosts one realm at a time.
+        let hosting_other = is_realm && state.read(cx).hosting_other_than(&id);
         let primary = if is_realm && matches!(status, RunStatus::Stopping | RunStatus::Saving) {
             Button::new("stop")
                 .outline()
@@ -420,8 +422,12 @@ impl ServerPage {
                 .primary()
                 .icon(Icon::new(Lucide::Play))
                 .label(if is_realm { "Host" } else { "Start" })
-                .when(is_realm, |b| {
+                .disabled(hosting_other)
+                .when(is_realm && !hosting_other, |b| {
                     b.tooltip("Host this realm: you run its server, and members join you")
+                })
+                .when(hosting_other, |b| {
+                    b.tooltip("You're hosting another realm. Stop it before hosting this one.")
                 })
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.start_server(&id, cx)))
         };

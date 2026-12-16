@@ -180,7 +180,11 @@ pub async fn realm(launcher: &Launcher, action: RealmAction) -> Result<()> {
             let found = realm::find(&drive, &realm).await?;
             let me = me(dirs, &drive)?;
             let options = HostOptions {
-                tunnel: !no_tunnel,
+                tunnel: if no_tunnel {
+                    host::Sharing::Off
+                } else {
+                    host::Sharing::Own
+                },
                 accept_eula,
                 ..HostOptions::default()
             };

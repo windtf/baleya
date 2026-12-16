@@ -4,6 +4,7 @@
 use crate::pages::servers;
 use crate::state::{AppState, Page, RealmStatus, RealmView, RunStatus};
 use crate::ui::widgets;
+use baleya_core::net::tunnel::Standing;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -28,6 +29,7 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> im
     let loaded = s.realms_loaded;
     let error = s.realms_error.clone();
     let launcher = s.launcher().clone();
+    let reach = s.launcher_tunnel.as_ref().map(|t| t.standing_now());
 
     let new_button = {
         let state = state.clone();
@@ -101,6 +103,9 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> im
             h_flex().gap_2().child(join_button).child(new_button),
             cx,
         ))
+        .when_some(reach, |this, standing| {
+            this.child(reach_line(&standing, &theme))
+        })
         .when_some(error, |this, error| {
             this.child(
                 div()
@@ -134,6 +139,30 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> im
         })
 }
 
+/// Whether friends can reach this computer, from the launcher's tunnel.
+fn reach_line(standing: &Standing, theme: &gpui_kit::component::Theme) -> AnyElement {
+    let (color, text) = match standing {
+        Standing::Ready { .. } => (theme.success, "Friends can reach this computer".to_string()),
+        Standing::Opening | Standing::Checking { .. } => (
+            theme.muted_foreground,
+            "Checking that friends can reach this computer…".to_string(),
+        ),
+        Standing::Down { why, retry_in } => (
+            theme.warning,
+            format!(
+                "Friends can't reach this computer right now: {}. Trying again in {}.",
+                why.trim_end_matches('.'),
+                crate::ui::format::duration(*retry_in)
+            ),
+        ),
+    };
+    div()
+        .text_sm()
+        .text_color(color)
+        .child(text)
+        .into_any_element()
+}
+
 fn realm_card(
     state: &Entity<AppState>,
     launcher: &baleya_core::Launcher,
@@ -144,6 +173,8 @@ fn realm_card(
     let s = state.read(cx);
     let status = s.realm_status(view);
     let playing = s.playing.as_deref() == Some(view.key());
+    // A computer hosts one realm at a time.
+    let hosting_other = s.hosting.as_deref().is_some_and(|k| k != view.key());
     let config = view.local.as_ref().and_then(|id| s.server(id)).cloned();
     let progress = view
         .local
@@ -181,6 +212,10 @@ fn realm_card(
                 .primary()
                 .icon(Icon::new(Lucide::Play))
                 .label("Host")
+                .disabled(hosting_other)
+                .when(hosting_other, |b| {
+                    b.tooltip("You're hosting another realm. Stop it before hosting this one.")
+                })
                 .on_click(move |_, window, cx| host(&state, &key, window, cx))
                 .into_any_element()
         }

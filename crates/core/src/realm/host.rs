@@ -109,11 +109,24 @@ fn log(realm: &str, event: &HostEvent) {
     }
 }
 
+/// How hosting lets friends in from the internet.
+#[derive(Clone, Debug, Default)]
+pub enum Sharing {
+    /// No tunnel: only this computer and its network can join.
+    Off,
+    /// A tunnel of its own, opened when hosting starts.
+    #[default]
+    Own,
+    /// The launcher's tunnel when Cloudflare already routes it, so friends
+    /// can join as soon as the server is up; else a tunnel of its own.
+    Launcher(crate::net::tunnel::LauncherTunnel),
+}
+
 /// Settings for hosting.
 #[derive(Clone, Debug)]
 pub struct HostOptions {
-    /// Share the server through a Cloudflare tunnel.
-    pub tunnel: bool,
+    /// How friends get in.
+    pub tunnel: Sharing,
     /// The host agreed to the Minecraft EULA.
     pub accept_eula: bool,
     pub timing: Timing,
@@ -126,7 +139,7 @@ pub struct HostOptions {
 impl Default for HostOptions {
     fn default() -> Self {
         Self {
-            tunnel: true,
+            tunnel: Sharing::Own,
             accept_eula: false,
             timing: Timing::default(),
             check_every: Duration::from_secs(10),
@@ -276,7 +289,7 @@ pub async fn publish(
     let dir = launcher.dirs().servers().join(server_id);
     let (events, _rx) = mpsc::unbounded_channel();
     let options = HostOptions {
-        tunnel: false,
+        tunnel: Sharing::Off,
         ..HostOptions::default()
     };
     let mut shell = Shell::new(
@@ -338,7 +351,7 @@ impl Shell {
             News::CheckingTunnel => ctx.status("Checking that friends can reach the tunnel"),
             News::TunnelUp => {
                 if let Some(tunnel) = &self.tunnel {
-                    ctx.say(HostEvent::Tunnel(tunnel.tunnel_host.clone()));
+                    ctx.say(HostEvent::Tunnel(tunnel.tunnel_host().clone()));
                 }
             }
             News::TunnelDown => {

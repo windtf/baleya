@@ -84,6 +84,15 @@ The modules, in the order a server needs them:
   server, without WebSocket framing, which Cloudflare does not check. The
   tunnel itself is requested with cloudflared's user agent, because
   Cloudflare refuses others with a 429.
+  The app keeps one tunnel open in the background from sign-in
+  (`tunnel::LauncherTunnel`), so the minutes Cloudflare takes to route a
+  new tunnel pass before anyone hosts. It checks the tunnel from outside
+  (`join::reaches`: three passes, five seconds apart, then once a minute)
+  and shows the result on the realms page. A tunnel that worked and then
+  fails three checks in a row has a dead name; the app closes it and opens
+  a new one, waiting 10 s, 30 s, 2 min, then 5 min between tries. Only one
+  realm can borrow it at a time (`Lent`), and only while Cloudflare routes
+  it; hosting again just points it at the new server's port.
 - `join`: the friend's side. A proxy on `localhost:35565` reads the
   Minecraft handshake, opens the tunnel over TLS with the same upgrade, and
   then copies bytes both ways. If it cannot, it answers in the client's own
@@ -129,18 +138,28 @@ The modules, in the order a server needs them:
   a packed copy of each region as last synced (`.baleya/synced`); readers
   apply the patches in order. Once a region's patches add up to its own
   size, the next save stores it whole again.
-- `host`: hosting a realm: takes the lock, downloads what changed, runs the
-  server, opens the tunnel, and only then marks the realm running, so
-  nobody sees a realm they cannot join. "Open" means more than registered:
-  Cloudflare's edges learn a new tunnel's route over seconds to a minute
-  and a half, so the host probes its own tunnel through every edge address
+- `host`: hosting a realm: takes the lock, opens the tunnel, downloads
+  what changed, runs the server, and marks the realm running only once
+  friends can reach it, so nobody sees a realm they cannot join. The tunnel
+  opens first because Cloudflare takes minutes to route it; that wait now
+  overlaps the download and the boot. It learns the server's port once the
+  server starts (`tunnel::ServerPort`), and until then tells anyone who
+  arrives that the server is still starting. "Open" means more than registered:
+  Cloudflare publishes a new tunnel's name and route some minutes after it
+  connects (two to eight in our runs), so the host probes its own tunnel
+  through every edge address
   (`join::probe`) and says it is running only after three probes in a row
-  pass, five seconds apart. If the tunnel fails three times,
+  pass, five seconds apart. After eight minutes it warns that friends
+  cannot reach the tunnel yet, and keeps probing. If the tunnel fails three times,
   ten seconds apart, it stops, saves and hands the realm back. It saves
   while running (`save-off`,
   `save-all flush`, copy, `save-on`, upload), and hands the realm back on
-  stop. Tested end to end with a real server and two "computers"
-  (`tests/realm_host.rs`).
+  stop. `HostOptions.tunnel` says how friends get in (`Sharing`): no
+  tunnel, a new one, or the launcher's. With the launcher's, the probes
+  pass as soon as the server is up. Tested end to end with a real server
+  and two "computers" (`tests/realm_host.rs`); the second hosts through a
+  launcher tunnel and must be reachable within a minute of its server
+  starting.
 - `hostlock`: one host per realm. OneDrive's only reliable "exactly one of
   you wins" operation is creating a file that must not exist yet; overwriting
   with `If-Match` let two writers win in tests. So hosts create numbered lock
