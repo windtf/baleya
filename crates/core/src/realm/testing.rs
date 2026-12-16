@@ -229,13 +229,18 @@ impl LockDriver {
             }
             Order::Pull => Some(match &mut self.world {
                 Some(world) => {
-                    match snapshot::pull(store, &world.dir, None, &progress::silent()).await {
-                        Ok(pulled) => {
-                            world.state = LocalState::load(&world.dir);
-                            Event::Pulled {
-                                base: pulled.manifest.map(|m| snap_id(m.id())),
-                            }
-                        }
+                    match snapshot::pull(
+                        store,
+                        &world.dir,
+                        &mut world.state,
+                        None,
+                        &progress::silent(),
+                    )
+                    .await
+                    {
+                        Ok(pulled) => Event::Pulled {
+                            base: pulled.manifest.map(|m| snap_id(m.id())),
+                        },
                         Err(_) => Event::PullFailed,
                     }
                 }

@@ -319,7 +319,7 @@ impl Shell {
                     work::host_state(&order, self.tunnel.as_ref().map(ShellTunnel::tunnel_host));
                 self.spawn(work::lock(ctx, order, said))
             }
-            Order::Pull => self.spawn(work::pull(ctx)),
+            Order::Pull => self.spawn(work::pull(ctx, state)),
             Order::Adopt => self.spawn(work::adopt(ctx, self.adopt.clone(), state)),
             Order::StartServer => {
                 let config = self.config.take();

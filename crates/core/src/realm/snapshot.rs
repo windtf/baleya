@@ -830,9 +830,13 @@ fn store_region(copy: &Path, last: Option<(FileEntry, region::Region)>) -> Resul
 /// Makes the server folder `dir` match the realm's newest snapshot:
 /// downloads what differs and deletes what the snapshot does not have.
 /// Returns that snapshot, or `None` for a realm never saved.
+///
+/// `state` is what this computer knows of the folder; the pull brings it
+/// up to date too, so the next save builds on the snapshot pulled.
 pub async fn pull(
     store: &SharedStore,
     dir: &Path,
+    state: &mut LocalState,
     launcher: Option<&Launcher>,
     reporter: &Reporter,
 ) -> Result<Pulled> {
@@ -840,7 +844,6 @@ pub async fn pull(
         return Ok(Pulled::default());
     };
     std::fs::create_dir_all(dir)?;
-    let mut state = LocalState::load(dir);
     // Nobody saved the realm since this computer last did: what is here is
     // the same or newer (changes made after the last upload, before a crash
     // or while not hosting). Keep it; the next save uploads it.
@@ -1233,7 +1236,8 @@ mod tests {
             .host()
             .await
             .expect("a quiet host's lock is free to take");
-        let pulled = pull(&store, b.path(), None, &quiet)
+        let mut state_b = LocalState::load(b.path());
+        let pulled = pull(&store, b.path(), &mut state_b, None, &quiet)
             .await
             .unwrap()
             .manifest
@@ -1262,13 +1266,18 @@ mod tests {
                 .len(),
             back.len()
         );
-        let state_b = LocalState::load(b.path());
         assert!(!changed_since(b.path(), &state_b));
+        // B's first save after a pull builds on what it pulled: nothing in
+        // it is new.
+        let staged = stage(b.path(), &mut state_b).await.unwrap();
+        assert_eq!(staged.new_bytes(), 0);
 
         // B's copy changes after its last save (say B crashed): pulling
         // again keeps B's newer copy instead of the older upload.
         write(b.path(), "world/level.dat", "level 3, not uploaded");
-        pull(&store, b.path(), None, &quiet).await.unwrap();
+        pull(&store, b.path(), &mut state_b, None, &quiet)
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(b.path().join("world/level.dat")).unwrap(),
             "level 3, not uploaded"
@@ -1291,7 +1300,15 @@ mod tests {
         // Pruning keeps what the newest snapshot needs.
         prune(&store, 1).await.unwrap();
         let c = tempfile::tempdir().unwrap();
-        pull(&store, c.path(), None, &quiet).await.unwrap();
+        pull(
+            &store,
+            c.path(),
+            &mut LocalState::load(c.path()),
+            None,
+            &quiet,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(c.path().join("world/level.dat")).unwrap(),
             "level 3, not uploaded"
@@ -1349,7 +1366,15 @@ mod tests {
         // Pruning keeps the base and both patches.
         prune(&store, 1).await.unwrap();
         let c = tempfile::tempdir().unwrap();
-        pull(&store, c.path(), None, &quiet).await.unwrap();
+        pull(
+            &store,
+            c.path(),
+            &mut LocalState::load(c.path()),
+            None,
+            &quiet,
+        )
+        .await
+        .unwrap();
         same(c.path(), &sample_changed(2));
 
         // Patches as big as the region itself: store it whole again.

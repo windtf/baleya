@@ -63,17 +63,18 @@ pub(super) struct Prepared {
 }
 
 /// Brings the server folder up to date and readies the server.
-pub(super) async fn pull(ctx: Arc<Ctx>) -> Answer {
-    match prepare(&ctx).await {
+pub(super) async fn pull(ctx: Arc<Ctx>, state: Arc<Mutex<LocalState>>) -> Answer {
+    match prepare(&ctx, &mut *state.lock().await).await {
         Ok(prepared) => Answer::Pulled(Box::new(prepared)),
         Err(error) => Answer::Failed(Event::PullFailed, why(&error)),
     }
 }
 
-async fn prepare(ctx: &Ctx) -> Result<Prepared> {
+async fn prepare(ctx: &Ctx, state: &mut LocalState) -> Result<Prepared> {
     let pulled = snapshot::pull(
         &ctx.realm.store,
         ctx.folder.dir(),
+        state,
         Some(&ctx.launcher),
         &ctx.reporter,
     )
