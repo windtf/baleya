@@ -1,0 +1,23 @@
+[package]
+name = "baleya-warp"
+description = "Experiment: hole punching between two consumer Cloudflare WARP users, all in user space"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+boringtun = { version = "0.7", default-features = false }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-udp"] }
+rumqttc = { version = "0.25", default-features = false, features = ["use-rustls"] }
+hkdf = "0.13"
+sha2 = "0.11"
+chacha20poly1305 = "0.11"
+rand = "0.9"
+ureq = { version = "3", features = ["json"] }

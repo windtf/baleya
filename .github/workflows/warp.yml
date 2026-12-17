@@ -1,0 +1,68 @@
+name: WARP hole punching (experiment)
+
+# Two separate machines, each with its own fresh WARP identity, try to open a
+# direct UDP path to each other by sweeping each other's 512-port block. They
+# meet on an encrypted MQTT topic derived from a seed this run makes.
+on:
+  workflow_dispatch:
+    inputs:
+      attempts:
+        description: Punch attempts per run
+        default: "5"
+      hold:
+        description: Seconds to keep each connected path alive
+        default: "60"
+  push:
+    branches: [claude/warp-punch]
+    paths: ["crates/warp/**", ".github/workflows/warp.yml"]
+
+concurrency:
+  group: warp-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  seed:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Make the shared seed
+        run: openssl rand -hex 32 > seed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seed
+          path: seed
+          retention-days: 1
+
+  peer:
+    needs: seed
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [a, b]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: warp
+          cache-on-failure: true
+      - name: Build
+        run: cargo build --release -p baleya-warp
+      - uses: actions/download-artifact@v4
+        with:
+          name: seed
+      - name: Punch
+        run: |
+          target/release/warp-punch --role ${{ matrix.role }} --seed-file seed \
+            --attempts ${{ inputs.attempts || '5' }} --hold ${{ inputs.hold || '60' }} \
+            --out results-${{ matrix.role }}.jsonl
+      - name: Results
+        if: always()
+        run: cat results-${{ matrix.role }}.jsonl 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.role }}
+          path: results-${{ matrix.role }}.jsonl
+          if-no-files-found: ignore
