@@ -9,6 +9,9 @@
 //! block at an agreed moment, and, if a two-way path is verified, pings over
 //! it for a while. One JSON line per attempt goes to --out.
 //!
+//! Before anything else, each role registers identities until it finds a
+//! stable one (see `stable_identity`).
+//!
 //! Role solo is the control. It copies the phone script that first worked:
 //! one identity, two inner sockets, each sweeping the public block they
 //! share. It needs no channel and ignores the seed.
@@ -28,6 +31,8 @@ const LEAD_MS: u64 = 4_000;
 /// phone script.
 const PASSES: u32 = 2;
 const LISTEN: Duration = Duration::from_secs(3);
+/// How many identities to try before giving up on a stable one.
+const MAX_TRIES: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Role {
@@ -327,6 +332,76 @@ fn solo(warp: &mut Warp, hold: Duration, line: &mut serde_json::Value) -> Result
     Ok(sweep.path.is_some())
 }
 
+/// Registers identities until one is stable or the tries run out.
+///
+/// A stable identity shows one public IP and one 512-port block to every
+/// destination. A scattered one spreads its flows over several exit IPs and
+/// blocks, so no one can tell a peer where its packets will come from. Each
+/// try registers, brings the tunnel up, and asks Cloudflare's STUN server and
+/// Google's from one socket and Cloudflare's from a second. A brand-new
+/// identity also sometimes never answers the handshake; that counts as a
+/// failed try too.
+fn stable_identity(name: &str, out: Option<&mut std::fs::File>) -> Result<Warp> {
+    let mut verdicts = Vec::new();
+    let mut found = None;
+    for attempt in 1..=MAX_TRIES {
+        say(format!(
+            "{name}: registering identity {attempt}/{MAX_TRIES}"
+        ));
+        let identity = register::register()?;
+        let mut warp = match Warp::connect(&identity) {
+            Ok(warp) => warp,
+            Err(e) => {
+                say(format!("  {e}"));
+                verdicts.push("no handshake".to_string());
+                continue;
+            }
+        };
+        warp.rebind();
+        warp.open_socket();
+        let first = stun::public_address_on(&mut warp, 0, stun::SERVER);
+        let second = stun::public_address_on(&mut warp, 0, stun::SECOND);
+        let other = stun::public_address_on(&mut warp, 1, stun::SERVER);
+        let (Ok(first), Ok(second), Ok(other)) = (first, second, other) else {
+            say("  a STUN request got no answer");
+            verdicts.push("no STUN answer".to_string());
+            continue;
+        };
+        let stable = first.ip() == second.ip()
+            && first.ip() == other.ip()
+            && block_of(first.port()) == block_of(second.port());
+        let verdict = format!(
+            "{}: socket 0 is {first} to Cloudflare and {second} to Google; socket 1 is {other} to Cloudflare",
+            if stable { "stable" } else { "scattered" }
+        );
+        say(format!("  {verdict}"));
+        verdicts.push(verdict);
+        if stable {
+            found = Some((attempt, warp));
+            break;
+        }
+    }
+    if let Some(f) = out {
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "setup": name,
+                "tries": verdicts.len(),
+                "stable": found.is_some(),
+                "verdicts": verdicts,
+            })
+        )?;
+    }
+    let Some((tries, warp)) = found else {
+        bail!("no stable identity in {MAX_TRIES} tries");
+    };
+    say(format!(
+        "{name}: stable identity after {tries} tries; WireGuard is up"
+    ));
+    Ok(warp)
+}
+
 fn main() -> Result<()> {
     let args = args()?;
     let name = match args.role {
@@ -338,24 +413,7 @@ fn main() -> Result<()> {
         Some(path) => Some(std::fs::File::create(path)?),
         None => None,
     };
-    // A brand-new identity sometimes never answers the handshake, so a
-    // failed one is swapped for another.
-    let mut tries = 0;
-    let mut warp = loop {
-        tries += 1;
-        say(format!("{name}: registering a fresh WARP identity"));
-        let identity = register::register()?;
-        say(format!(
-            "registered: inner address {}, endpoint {}",
-            identity.address, identity.endpoint
-        ));
-        match Warp::connect(&identity) {
-            Ok(warp) => break warp,
-            Err(e) if tries < 3 => say(format!("{e}; trying another identity")),
-            Err(e) => return Err(e),
-        }
-    };
-    say("WireGuard handshake with WARP done");
+    let mut warp = stable_identity(name, out.as_mut())?;
     let mut channel = match args.role {
         Role::Solo => None,
         Role::A => Some(Channel::open(&args.seed, 0)?),
