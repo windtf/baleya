@@ -70,14 +70,16 @@ impl Device for Queues {
     }
 }
 
-/// One WARP connection with one UDP socket on the inside.
+/// One WARP connection with one or more UDP sockets on the inside.
+///
+/// Sockets are numbered from 0 in the order they were opened.
 pub struct Warp {
     outer: UdpSocket,
     tunn: Tunn,
     queues: Queues,
     iface: Interface,
     sockets: SocketSet<'static>,
-    udp: SocketHandle,
+    udp: Vec<SocketHandle>,
     epoch: Instant,
     scratch: Vec<u8>,
     /// Packets lost because boringtun refused them (logged in totals).
@@ -128,12 +130,12 @@ impl Warp {
             queues,
             iface,
             sockets: SocketSet::new(Vec::new()),
-            udp: SocketHandle::default(),
+            udp: Vec::new(),
             epoch,
             scratch: vec![0; 65_536],
             dropped: 0,
         };
-        warp.udp = warp.sockets.add(new_socket());
+        warp.open_socket();
         warp.handshake()?;
         Ok(warp)
     }
@@ -160,16 +162,33 @@ impl Warp {
         bail!("no WireGuard handshake with WARP within 20 s")
     }
 
-    /// Opens a fresh inner socket on a new local port, so the next attempt
-    /// starts with fresh NAT mappings.
+    /// Closes every inner socket and opens one fresh one on a new local
+    /// port, so the next attempt starts with fresh NAT mappings.
     pub fn rebind(&mut self) -> u16 {
-        self.sockets.remove(self.udp);
-        self.udp = self.sockets.add(new_socket());
-        self.local_port()
+        for handle in self.udp.drain(..) {
+            self.sockets.remove(handle);
+        }
+        let sock = self.open_socket();
+        self.local_port(sock)
     }
 
-    pub fn local_port(&self) -> u16 {
-        self.sockets.get::<udp::Socket>(self.udp).endpoint().port
+    /// Opens one more inner socket on a port no other socket uses, and
+    /// returns its number.
+    pub fn open_socket(&mut self) -> usize {
+        let taken: Vec<u16> = (0..self.udp.len()).map(|i| self.local_port(i)).collect();
+        let mut socket = new_socket();
+        while taken.contains(&socket.endpoint().port) {
+            socket = new_socket();
+        }
+        self.udp.push(self.sockets.add(socket));
+        self.udp.len() - 1
+    }
+
+    pub fn local_port(&self, sock: usize) -> u16 {
+        self.sockets
+            .get::<udp::Socket>(self.udp[sock])
+            .endpoint()
+            .port
     }
 
     /// Moves packets in both directions until nothing is left to do.
@@ -215,11 +234,16 @@ impl Warp {
         }
     }
 
-    /// Queues one datagram to `to` through the tunnel.
+    /// Queues one datagram to `to` from socket 0.
     pub fn send(&mut self, to: SocketAddrV4, data: &[u8]) -> Result<()> {
+        self.send_on(0, to, data)
+    }
+
+    /// Queues one datagram to `to` from socket `sock`.
+    pub fn send_on(&mut self, sock: usize, to: SocketAddrV4, data: &[u8]) -> Result<()> {
         let endpoint = IpEndpoint::new(IpAddress::Ipv4(*to.ip()), to.port());
         for _ in 0..3 {
-            let socket = self.sockets.get_mut::<udp::Socket>(self.udp);
+            let socket = self.sockets.get_mut::<udp::Socket>(self.udp[sock]);
             match socket.send_slice(data, endpoint) {
                 Ok(()) => return Ok(()),
                 Err(udp::SendError::BufferFull) => self.pump(),
@@ -229,9 +253,14 @@ impl Warp {
         bail!("the inner send buffer stayed full")
     }
 
-    /// The next datagram that arrived through the tunnel, if any.
+    /// The next datagram that arrived on socket 0, if any.
     pub fn recv(&mut self) -> Option<(SocketAddrV4, Vec<u8>)> {
-        let socket = self.sockets.get_mut::<udp::Socket>(self.udp);
+        self.recv_on(0)
+    }
+
+    /// The next datagram that arrived on socket `sock`, if any.
+    pub fn recv_on(&mut self, sock: usize) -> Option<(SocketAddrV4, Vec<u8>)> {
+        let socket = self.sockets.get_mut::<udp::Socket>(self.udp[sock]);
         let mut buf = vec![0u8; MTU];
         let (n, meta) = socket.recv_slice(&mut buf).ok()?;
         buf.truncate(n);
@@ -240,12 +269,13 @@ impl Warp {
         Some((SocketAddrV4::new(ip, meta.endpoint.port), buf))
     }
 
-    /// Pumps for up to `wait`, returning as soon as a datagram arrives.
-    pub fn recv_timeout(&mut self, wait: Duration) -> Option<(SocketAddrV4, Vec<u8>)> {
+    /// Pumps for up to `wait`, returning as soon as a datagram arrives on
+    /// socket `sock`.
+    pub fn recv_timeout(&mut self, sock: usize, wait: Duration) -> Option<(SocketAddrV4, Vec<u8>)> {
         let deadline = Instant::now() + wait;
         loop {
             self.pump();
-            if let Some(got) = self.recv() {
+            if let Some(got) = self.recv_on(sock) {
                 return Some(got);
             }
             if Instant::now() >= deadline {

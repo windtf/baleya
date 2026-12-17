@@ -1,17 +1,21 @@
 //! One peer of the WARP hole-punching experiment.
 //!
-//! warp-punch --role a|b --seed-file PATH [--attempts N] [--hold SECS] [--out PATH]
+//! warp-punch --role a|b|solo --seed-file PATH [--attempts N] [--hold SECS] [--out PATH]
 //!
-//! Both peers run at the same time with the same seed. Each registers a fresh
+//! Roles a and b run at the same time with the same seed. Each registers a fresh
 //! WARP identity, brings the tunnel up in this process, and then, attempt by
 //! attempt: opens a new inner socket, asks STUN for its public address, swaps
 //! addresses over the encrypted MQTT channel, sweeps the other's 512-port
 //! block at an agreed moment, and, if a two-way path is verified, pings over
 //! it for a while. One JSON line per attempt goes to --out.
+//!
+//! Role solo is the control. It copies the phone script that first worked:
+//! one identity, two inner sockets, each sweeping the public block they
+//! share. It needs no channel and ignores the seed.
 
 use anyhow::{Context, Result, bail};
 use baleya_warp::channel::{Channel, Say};
-use baleya_warp::punch::Punch;
+use baleya_warp::punch::{Agent, Punch, Sweep};
 use baleya_warp::{block_of, now_ms, register, stun, tunnel::Warp};
 use std::io::Write;
 use std::net::SocketAddrV4;
@@ -20,9 +24,20 @@ use std::time::{Duration, Instant};
 /// Long enough for the NAT to forget the last sweep's mappings.
 const COOLDOWN: Duration = Duration::from_secs(70);
 const LEAD_MS: u64 = 4_000;
+/// Passes over the block, and how long to listen afterwards, as in the
+/// phone script.
+const PASSES: u32 = 2;
+const LISTEN: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    A,
+    B,
+    Solo,
+}
 
 struct Args {
-    me: u8,
+    role: Role,
     seed: Vec<u8>,
     attempts: u32,
     hold: Duration,
@@ -47,10 +62,11 @@ fn args() -> Result<Args> {
             other => bail!("unknown flag {other}"),
         }
     }
-    let me = match role.as_deref() {
-        Some("a") => 0,
-        Some("b") => 1,
-        _ => bail!("--role must be a or b"),
+    let role = match role.as_deref() {
+        Some("a") => Role::A,
+        Some("b") => Role::B,
+        Some("solo") => Role::Solo,
+        _ => bail!("--role must be a, b or solo"),
     };
     let text = std::fs::read_to_string(seed_file.context("--seed-file is required")?)?;
     let seed = (0..text.trim().len())
@@ -62,7 +78,7 @@ fn args() -> Result<Args> {
         bail!("the seed is too short");
     }
     Ok(Args {
-        me,
+        role,
         seed,
         attempts,
         hold: Duration::from_secs(hold),
@@ -161,14 +177,168 @@ fn idle(warp: &mut Warp, wait: Duration) {
     }
 }
 
+/// Asks both STUN servers where socket `sock` appears, and says so.
+fn locate(
+    warp: &mut Warp,
+    sock: usize,
+    label: &str,
+) -> Result<(SocketAddrV4, Option<SocketAddrV4>)> {
+    let local = warp.local_port(sock);
+    let mine = stun::public_address_on(warp, sock, stun::SERVER)?;
+    let second = stun::public_address_on(warp, sock, stun::SECOND).ok();
+    say(format!(
+        "{label}: inner port {local} appears as {mine} (block {}-{}) to Cloudflare, as {} to Google",
+        block_of(mine.port()),
+        block_of(mine.port()) + 511,
+        second.map_or("nothing".into(), |a| format!(
+            "{a} (block {}){}",
+            block_of(a.port()),
+            if *a.ip() == *mine.ip() && block_of(a.port()) == block_of(mine.port()) {
+                ", same IP and block"
+            } else {
+                ", DIFFERENT IP or block"
+            }
+        ))
+    ));
+    Ok((mine, second))
+}
+
+/// Writes the sweep's numbers into the attempt's line and the log.
+fn report(sweep: &Sweep, line: &mut serde_json::Value) {
+    say(format!(
+        "sweep: sent {} probes, received {} from {} distinct peer ports, {} self hits, {} from strangers",
+        sweep.probes_sent,
+        sweep.probes_received,
+        sweep.ports_heard_from,
+        sweep.self_hits,
+        sweep.strangers
+    ));
+    for sample in &sweep.stranger_samples {
+        say(format!("  stranger: {sample}"));
+    }
+    line["probes_sent"] = sweep.probes_sent.into();
+    line["probes_received"] = sweep.probes_received.into();
+    line["ports_heard_from"] = sweep.ports_heard_from.into();
+    line["self_hits"] = sweep.self_hits.into();
+    line["strangers"] = sweep.strangers.into();
+    line["stranger_samples"] = sweep.stranger_samples.clone().into();
+    line["connected"] = sweep.path.is_some().into();
+    line["ms_to_connect"] = sweep.ms_to_connect.into();
+}
+
+/// Pings over a verified path and writes the result into the line.
+fn keep(punch: &mut Punch, sweep: &Sweep, hold: Duration, line: &mut serde_json::Value) {
+    let Some(path) = sweep.path else {
+        say("no verified path");
+        return;
+    };
+    say(format!(
+        "CONNECTED in {} ms: peer {} <-> our public port {}",
+        sweep.ms_to_connect.unwrap_or(0),
+        path.peer,
+        path.mine
+    ));
+    let (pings, pongs, mut rtts) = punch.hold(path, hold);
+    rtts.sort_by(f64::total_cmp);
+    let median = rtts.get(rtts.len() / 2).copied();
+    say(format!(
+        "held {} s: {pongs}/{pings} pings answered, rtt min {:?} median {:?} max {:?} ms",
+        hold.as_secs(),
+        rtts.first(),
+        median,
+        rtts.last()
+    ));
+    line["path_peer"] = path.peer.to_string().into();
+    line["path_mine"] = path.mine.into();
+    line["pings"] = pings.into();
+    line["pongs"] = pongs.into();
+    line["rtt_min_ms"] = rtts.first().copied().into();
+    line["rtt_median_ms"] = median.into();
+    line["rtt_max_ms"] = rtts.last().copied().into();
+}
+
+/// One attempt of the two-runner experiment. Returns whether it connected.
+fn duel(
+    warp: &mut Warp,
+    channel: &mut Channel,
+    me: u8,
+    attempt: u32,
+    hold: Duration,
+    line: &mut serde_json::Value,
+) -> Result<bool> {
+    warp.rebind();
+    let (mine, second) = locate(warp, 0, "us")?;
+    line["mine"] = mine.to_string().into();
+    line["mine_second"] = second.map(|a| a.to_string()).into();
+    let peer = meet(channel, warp, attempt, mine)?;
+    say(format!(
+        "peer is at {peer} (block {}-{})",
+        block_of(peer.port()),
+        block_of(peer.port()) + 511
+    ));
+    line["peer_addr"] = peer.to_string().into();
+    let (start_ms, token) = agree(channel, warp, me, attempt)?;
+    say(format!(
+        "sweeping in {} ms",
+        start_ms.saturating_sub(now_ms())
+    ));
+    let mut punch = Punch {
+        warp,
+        agents: vec![Agent { sock: 0, me }],
+        token,
+        peer_ip: *peer.ip(),
+        peer_block: block_of(peer.port()),
+    };
+    let sweep = punch.sweep(start_ms, PASSES, LISTEN);
+    report(&sweep, line);
+    keep(&mut punch, &sweep, hold, line);
+    let _ = channel.say(Say::Done {
+        attempt,
+        connected: sweep.path.is_some(),
+    });
+    Ok(sweep.path.is_some())
+}
+
+/// One attempt of the one-runner control. Returns whether it connected.
+fn solo(warp: &mut Warp, hold: Duration, line: &mut serde_json::Value) -> Result<bool> {
+    warp.rebind();
+    warp.open_socket();
+    let (first, first_second) = locate(warp, 0, "socket A")?;
+    let (other, other_second) = locate(warp, 1, "socket B")?;
+    line["mine"] = first.to_string().into();
+    line["mine_second"] = first_second.map(|a| a.to_string()).into();
+    line["other"] = other.to_string().into();
+    line["other_second"] = other_second.map(|a| a.to_string()).into();
+    if first.ip() != other.ip() || block_of(first.port()) != block_of(other.port()) {
+        say("the two sockets got different IPs or blocks; skipping the sweep");
+        line["connected"] = false.into();
+        return Ok(false);
+    }
+    let mut punch = Punch {
+        warp,
+        agents: vec![Agent { sock: 0, me: 0 }, Agent { sock: 1, me: 1 }],
+        token: rand::random(),
+        peer_ip: *first.ip(),
+        peer_block: block_of(first.port()),
+    };
+    let sweep = punch.sweep(now_ms(), PASSES, LISTEN);
+    report(&sweep, line);
+    keep(&mut punch, &sweep, hold, line);
+    Ok(sweep.path.is_some())
+}
+
 fn main() -> Result<()> {
     let args = args()?;
-    let name = if args.me == 0 { "A" } else { "B" };
+    let name = match args.role {
+        Role::A => "A",
+        Role::B => "B",
+        Role::Solo => "solo",
+    };
     let mut out = match &args.out {
         Some(path) => Some(std::fs::File::create(path)?),
         None => None,
     };
-    say(format!("peer {name}: registering a fresh WARP identity"));
+    say(format!("{name}: registering a fresh WARP identity"));
     let identity = register::register()?;
     say(format!(
         "registered: inner address {}, endpoint {}",
@@ -176,85 +346,27 @@ fn main() -> Result<()> {
     ));
     let mut warp = Warp::connect(&identity)?;
     say("WireGuard handshake with WARP done");
-    let mut channel = Channel::open(&args.seed, args.me)?;
-    say("MQTT channel open");
+    let mut channel = match args.role {
+        Role::Solo => None,
+        Role::A => Some(Channel::open(&args.seed, 0)?),
+        Role::B => Some(Channel::open(&args.seed, 1)?),
+    };
+    if channel.is_some() {
+        say("MQTT channel open");
+    }
 
     let mut connected = 0;
     for attempt in 1..=args.attempts {
         say(format!("=== attempt {attempt}/{} ===", args.attempts));
-        let local = warp.rebind();
-        let mine = stun::public_address(&mut warp)?;
-        say(format!(
-            "inner port {local} appears as {mine} (block {}-{})",
-            block_of(mine.port()),
-            block_of(mine.port()) + 511
-        ));
-        let peer = meet(&mut channel, &mut warp, attempt, mine)?;
-        say(format!(
-            "peer is at {peer} (block {}-{})",
-            block_of(peer.port()),
-            block_of(peer.port()) + 511
-        ));
-        let (start_ms, token) = agree(&mut channel, &mut warp, args.me, attempt)?;
-        say(format!(
-            "sweeping in {} ms",
-            start_ms.saturating_sub(now_ms())
-        ));
-        let mut punch = Punch {
-            warp: &mut warp,
-            me: args.me,
-            token,
-            peer_ip: *peer.ip(),
-            peer_block: block_of(peer.port()),
+        let mut line = serde_json::json!({ "attempt": attempt, "peer": name });
+        let ok = match channel.as_mut() {
+            Some(channel) => {
+                let me = if args.role == Role::A { 0 } else { 1 };
+                duel(&mut warp, channel, me, attempt, args.hold, &mut line)?
+            }
+            None => solo(&mut warp, args.hold, &mut line)?,
         };
-        let sweep = punch.sweep(start_ms, 3, Duration::from_secs(6));
-        say(format!(
-            "sweep: sent {} probes, received {} from {} distinct ports",
-            sweep.probes_sent, sweep.probes_received, sweep.ports_heard_from
-        ));
-        let mut line = serde_json::json!({
-            "attempt": attempt,
-            "peer": name,
-            "mine": mine.to_string(),
-            "peer_addr": peer.to_string(),
-            "probes_sent": sweep.probes_sent,
-            "probes_received": sweep.probes_received,
-            "ports_heard_from": sweep.ports_heard_from,
-            "connected": sweep.path.is_some(),
-            "ms_to_connect": sweep.ms_to_connect,
-        });
-        if let Some(path) = sweep.path {
-            connected += 1;
-            say(format!(
-                "CONNECTED in {} ms: peer {} <-> our public port {}",
-                sweep.ms_to_connect.unwrap_or(0),
-                path.peer,
-                path.mine
-            ));
-            let (pings, pongs, mut rtts) = punch.hold(path, args.hold);
-            rtts.sort_by(f64::total_cmp);
-            let median = rtts.get(rtts.len() / 2).copied();
-            say(format!(
-                "held {} s: {pongs}/{pings} pings answered, rtt min {:?} median {:?} max {:?} ms",
-                args.hold.as_secs(),
-                rtts.first(),
-                median,
-                rtts.last()
-            ));
-            line["path_peer"] = path.peer.to_string().into();
-            line["path_mine"] = path.mine.into();
-            line["pings"] = pings.into();
-            line["pongs"] = pongs.into();
-            line["rtt_min_ms"] = rtts.first().copied().into();
-            line["rtt_median_ms"] = median.into();
-            line["rtt_max_ms"] = rtts.last().copied().into();
-        } else {
-            say("no verified path");
-        }
-        let _ = channel.say(Say::Done {
-            attempt,
-            connected: sweep.path.is_some(),
-        });
+        connected += u32::from(ok);
         if let Some(f) = out.as_mut() {
             writeln!(f, "{line}")?;
         }
@@ -267,7 +379,7 @@ fn main() -> Result<()> {
         }
     }
     say(format!(
-        "SUMMARY peer {name}: connected in {connected} of {} attempts (tunnel errors: {})",
+        "SUMMARY {name}: connected in {connected} of {} attempts (tunnel errors: {})",
         args.attempts, warp.dropped
     ));
     Ok(())

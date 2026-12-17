@@ -7,6 +7,9 @@ use std::time::Duration;
 
 const COOKIE: u32 = 0x2112_A442;
 pub const SERVER: &str = "stun.cloudflare.com:3478";
+/// A second server on another network, to see whether a socket keeps the
+/// same public IP and block toward different destinations.
+pub const SECOND: &str = "stun.l.google.com:19302";
 
 /// A STUN binding request with the given transaction id.
 pub fn request(id: [u8; 12]) -> Vec<u8> {
@@ -44,9 +47,14 @@ pub fn mapped(reply: &[u8], id: [u8; 12]) -> Option<SocketAddrV4> {
     None
 }
 
-/// Where the tunnel's current inner socket appears on the internet.
+/// Where inner socket 0 appears to the Cloudflare STUN server.
 pub fn public_address(warp: &mut Warp) -> Result<SocketAddrV4> {
-    let server = SERVER
+    public_address_on(warp, 0, SERVER)
+}
+
+/// Where inner socket `sock` appears to the STUN server `server`.
+pub fn public_address_on(warp: &mut Warp, sock: usize, server: &str) -> Result<SocketAddrV4> {
+    let server = server
         .to_socket_addrs()
         .context("resolving the STUN server")?
         .find_map(|a| match a {
@@ -56,11 +64,12 @@ pub fn public_address(warp: &mut Warp) -> Result<SocketAddrV4> {
         .context("the STUN server has no IPv4 address")?;
     for _ in 0..4 {
         let id: [u8; 12] = rand::random();
-        warp.send(server, &request(id))?;
+        warp.send_on(sock, server, &request(id))?;
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while let Some((from, reply)) =
-            warp.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-        {
+        while let Some((from, reply)) = warp.recv_timeout(
+            sock,
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        ) {
             if from == server
                 && let Some(address) = mapped(&reply, id)
             {
