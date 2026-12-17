@@ -338,13 +338,23 @@ fn main() -> Result<()> {
         Some(path) => Some(std::fs::File::create(path)?),
         None => None,
     };
-    say(format!("{name}: registering a fresh WARP identity"));
-    let identity = register::register()?;
-    say(format!(
-        "registered: inner address {}, endpoint {}",
-        identity.address, identity.endpoint
-    ));
-    let mut warp = Warp::connect(&identity)?;
+    // A brand-new identity sometimes never answers the handshake, so a
+    // failed one is swapped for another.
+    let mut tries = 0;
+    let mut warp = loop {
+        tries += 1;
+        say(format!("{name}: registering a fresh WARP identity"));
+        let identity = register::register()?;
+        say(format!(
+            "registered: inner address {}, endpoint {}",
+            identity.address, identity.endpoint
+        ));
+        match Warp::connect(&identity) {
+            Ok(warp) => break warp,
+            Err(e) if tries < 3 => say(format!("{e}; trying another identity")),
+            Err(e) => return Err(e),
+        }
+    };
     say("WireGuard handshake with WARP done");
     let mut channel = match args.role {
         Role::Solo => None,
